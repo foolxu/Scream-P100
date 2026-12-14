@@ -26,6 +26,12 @@ patch('engine-q4e/src/q4e_pf_read.cuh',
       'T* dmal(size_t n, const char* who = __builtin_FUNCTION()) {',
       'T* dmal(size_t n, const char* who = "dmal") {', 'dmal')
 
+# MSVC rejects `decltype(lambda_param)::value` as a template argument here (C2672).
+# std::is_same with the same types is a constant expression on both compilers.
+patch('engine-q4e/src/q4e.cu',
+      'constexpr bool B = decltype(b16)::value;',
+      'constexpr bool B = std::is_same<decltype(b16), std::true_type>::value;', 'router_B')
+
 for tag, st in edits:
     print(f'{tag}: {st}')
 sys.exit(0 if all(st == 'ok' for _, st in edits) else 1)
