@@ -42,8 +42,9 @@ jobs:
       - name: "Step B: apply minimum port patch (3 sites)"
         shell: pwsh
         run: |
-          python "$env:GITHUB_WORKSPACE\.github\patch_q4e_win.py" "$env:GITHUB_WORKSPACE"
-          if ($LASTEXITCODE -ne 0) { Write-Host "PATCH FAILED"; exit 1 }
+          python "$env:GITHUB_WORKSPACE\.github\patch_q4e_win.py" "$env:GITHUB_WORKSPACE" | Tee-Object -FilePath patch.log
+          if ($LASTEXITCODE -ne 0) { Write-Host "PATCH_FAILED"; exit 1 }
+          Write-Host "PATCH_OK"
 
       - name: "Step C: compile patched source + POSIX shim"
         shell: pwsh
@@ -80,4 +81,5 @@ jobs:
           path: |
             step_a.log
             step_b.log
+            patch.log
           if-no-files-found: warn
