@@ -1,0 +1,80 @@
+name: Probe q4e MSVC compile
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [q4e-win-probe]
+
+jobs:
+  probe:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: q4e-win-probe
+
+      - name: Install CUDA 12.4.1
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: '12.4.1'
+          method: local
+
+      - name: Setup MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Show toolchain
+        shell: pwsh
+        run: |
+          nvcc --version
+          cl 2>&1 | Select-Object -First 2
+
+      - name: "Step A: compile as-is (the first wall)"
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          nvcc -O3 -std=c++17 -arch=sm_60 -ccbin cl.exe -diag-suppress 177 `
+            -allow-unsupported-compiler -I engine-q4e/src `
+            -c -o q4e_A.obj engine-q4e/src/q4e.cu 2>&1 | Tee-Object -FilePath step_a.log
+          Write-Host "STEP_A_EXIT=$LASTEXITCODE"
+
+      - name: "Step B: compile with POSIX shim (code-level errors)"
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          nvcc -O3 -std=c++17 -arch=sm_60 -ccbin cl.exe -diag-suppress 177 `
+            -allow-unsupported-compiler `
+            -I .github/win-shim -I engine-q4e/src `
+            -include .github/win-shim/q4e_win_compat.h `
+            -c -o q4e_B.obj engine-q4e/src/q4e.cu 2>&1 | Tee-Object -FilePath step_b.log
+          Write-Host "STEP_B_EXIT=$LASTEXITCODE"
+
+      - name: Summarize errors
+        if: always()
+        shell: pwsh
+        run: |
+          foreach ($f in @('step_a.log','step_b.log')) {
+            Write-Host "===== $f ====="
+            if (Test-Path $f) {
+              $lines = Get-Content $f
+              $errs = $lines | Select-String -Pattern ': error' -SimpleMatch:$false
+              Write-Host ("error lines: {0}" -f $errs.Count)
+              $errs | Select-Object -First 25 | ForEach-Object { Write-Host $_.Line.Trim() }
+              Write-Host "--- distinct messages ---"
+              $errs | ForEach-Object {
+                $t = $_.Line.Trim()
+                if ($t -match '(error\s+\w*\d+|error:.*)') { $matches[0] }
+              } | Group-Object | Sort-Object Count -Descending | Select-Object -First 15 |
+                ForEach-Object { Write-Host ("x{0}  {1}" -f $_.Count, $_.Name) }
+            } else { Write-Host "(no log)" }
+          }
+
+      - name: Upload probe logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: q4e-msvc-probe-logs
+          path: |
+            step_a.log
+            step_b.log
+          if-no-files-found: warn
