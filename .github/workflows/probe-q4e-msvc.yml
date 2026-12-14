@@ -35,16 +35,27 @@ jobs:
           python "$env:GITHUB_WORKSPACE\.github\patch_q4e_win.py" "$env:GITHUB_WORKSPACE" | Tee-Object -FilePath patch.log
           Write-Host "PATCH_DONE"
 
-      - name: Compile q4e.cu (device obj + host obj)
+      - name: Compile (device O3, host default)
         shell: pwsh
         continue-on-error: true
         run: |
           $src = "$env:GITHUB_WORKSPACE\engine-q4e\src"
           $shim = "$env:GITHUB_WORKSPACE\.github\win-shim"
-          nvcc -O3 -std=c++17 -arch=sm_60 -ccbin cl.exe -diag-suppress 177 -diag-suppress 221 -allow-unsupported-compiler -I $shim -I $src -include "$shim\q4e_win_compat.h" -c -o q4e.obj "$src\q4e.cu" 2>&1 | Tee-Object -FilePath build.log
-          Write-Host "NVCC_EXIT=$LASTEXITCODE"
-          if (Test-Path q4e.obj) { Write-Host "OBJ_OK $((Get-Item q4e.obj).Length) bytes" }
-          Get-Content build.log | Where-Object { $_ -match 'error' } | Select-Object -First 40 | ForEach-Object { Write-Host $_.Trim() }
+          nvcc -O3 -std=c++17 -arch=sm_60 -ccbin cl.exe -diag-suppress 177 -diag-suppress 221 -allow-unsupported-compiler -I $shim -I $src -include "$shim\q4e_win_compat.h" -c -o q4e_h.obj "$src\q4e.cu" 2>&1 | Tee-Object -FilePath build_hostopt.log
+          Write-Host "HOSTOPT_EXIT=$LASTEXITCODE"
+          if (Test-Path q4e_h.obj) { Write-Host "HOSTOPT_OBJ $((Get-Item q4e_h.obj).Length) bytes" }
+          Get-Content build_hostopt.log | Where-Object { $_ -match 'error' } | Select-Object -First 15 | ForEach-Object { Write-Host $_.Trim() }
+
+      - name: Compile (device O3, host /Od)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $src = "$env:GITHUB_WORKSPACE\engine-q4e\src"
+          $shim = "$env:GITHUB_WORKSPACE\.github\win-shim"
+          nvcc -O3 -std=c++17 -arch=sm_60 -ccbin cl.exe -diag-suppress 177 -diag-suppress 221 -allow-unsupported-compiler -Xcompiler /Od -I $shim -I $src -include "$shim\q4e_win_compat.h" -c -o q4e_od.obj "$src\q4e.cu" 2>&1 | Tee-Object -FilePath build_hostod.log
+          Write-Host "HOSTOD_EXIT=$LASTEXITCODE"
+          if (Test-Path q4e_od.obj) { Write-Host "HOSTOD_OBJ $((Get-Item q4e_od.obj).Length) bytes" }
+          Get-Content build_hostod.log | Where-Object { $_ -match 'error' } | Select-Object -First 15 | ForEach-Object { Write-Host $_.Trim() }
 
       - name: Upload
         if: always()
@@ -52,7 +63,7 @@ jobs:
         with:
           name: q4e-win-build
           path: |
-            build.log
+            build_hostopt.log
+            build_hostod.log
             patch.log
-            q4e.obj
           if-no-files-found: warn
