@@ -1,4 +1,4 @@
-name: Probe nvcc MSVC STL crash
+name: Isolate cudafe crash
 
 on:
   workflow_dispatch:
@@ -23,54 +23,35 @@ jobs:
       - name: Setup MSVC
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Show toolchain
-        shell: pwsh
-        run: |
-          nvcc --version | Select-Object -Last 2
-          cl 2>&1 | Select-Object -First 1
-
-      - name: Minimal STL probes (written without BOM)
-        shell: pwsh
-        continue-on-error: true
-        run: |
-          $enc = New-Object System.Text.UTF8Encoding($false)
-          function Write-TU($path, $text) { [System.IO.File]::WriteAllText($path, $text, $enc) }
-          $cases = [ordered]@{
-            '01_empty'      = "int main(){ return 0; }"
-            '02_map'        = "#include <map>`nint main(){ std::map<int,int> m; m[1]=2; return 0; }"
-            '03_iostream'   = "#include <iostream>`nint main(){ std::cout << 1; return 0; }"
-            '04_optional'   = "#include <optional>`nint main(){ std::optional<int> o; return o.has_value(); }"
-            '05_functional' = "#include <functional>`nint main(){ std::function<int()> f; return 0; }"
-            '06_string_vec' = "#include <string>`n#include <vector>`nint main(){ std::vector<std::string> v; return 0; }"
-            '07_thread'     = "#include <thread>`n#include <atomic>`n#include <mutex>`nint main(){ std::atomic<int> a{0}; return a.load(); }"
-          }
-          foreach ($k in $cases.Keys) {
-            Write-TU (Join-Path $PWD "$k.cu") $cases[$k]
-            nvcc -O3 -std=c++17 -arch=sm_60 -ccbin cl.exe -diag-suppress 177 -allow-unsupported-compiler -c -o "$k.obj" "$k.cu" 2>&1 | Out-File -FilePath "$k.log" -Encoding ascii
-            $code = $LASTEXITCODE
-            $crashed = (Select-String -Path "$k.log" -Pattern 'died with status' -Quiet)
-            Write-Host ("PROBE {0,-14} exit={1,-3} cudafeCrashed={2}" -f $k, $code, $crashed)
-          }
-
-      - name: gguf_min.hpp repro without BOM
+      - name: Isolate
         shell: pwsh
         continue-on-error: true
         run: |
           $enc = New-Object System.Text.UTF8Encoding($false)
           $src = "$env:GITHUB_WORKSPACE\engine-q4e\src"
           $shim = "$env:GITHUB_WORKSPACE\.github\win-shim"
-          [System.IO.File]::WriteAllText((Join-Path $PWD 'gg1.cu'), "#include `"gguf_min.hpp`"`nint main(){return 0;}", $enc)
-          nvcc -O3 -std=c++17 -arch=sm_60 -ccbin cl.exe -diag-suppress 177 -allow-unsupported-compiler -I $shim -I $src -include "$shim\q4e_win_compat.h" -c -o gg1.obj gg1.cu 2>&1 | Out-File -FilePath gg1.log -Encoding ascii
-          Write-Host "GG1_EXIT=$LASTEXITCODE"
-          Write-Host ("GG1_CRASH=" + (Select-String -Path gg1.log -Pattern 'died with status' -Quiet))
-          Get-Content gg1.log | Select-Object -First 12
+          function Run($tag, $code, $extra) {
+            $tu = "$tag.cu"
+            [System.IO.File]::WriteAllText((Join-Path $PWD $tu), $code, $enc)
+            $argv = @('-O3','-std=c++17','-arch=sm_60','-ccbin','cl.exe','-diag-suppress','177','-allow-unsupported-compiler') + $extra + @('-c','-o',"$tag.obj",$tu)
+            & nvcc @argv 2>&1 | Out-File -FilePath "$tag.log" -Encoding ascii
+            $c = $LASTEXITCODE
+            $cr = (Select-String -Path "$tag.log" -Pattern 'died with status' -Quiet)
+            $e = (Select-String -Path "$tag.log" -Pattern ': error').Count
+            Write-Host ("ISO {0,-24} exit={1,-3} crash={2,-5} errors={3}" -f $tag, $c, $cr, $e)
+          }
+          Run 'A_header_only'   "#include `"gguf_min.hpp`"`nint main(){return 0;}" @('-I',$src)
+          Run 'B_shim_only'     "int main(){return 0;}" @('-I',$shim,'-include',"$shim\q4e_win_compat.h")
+          Run 'C_header_plus_shim' "#include `"gguf_min.hpp`"`nint main(){return 0;}" @('-I',$shim,'-I',$src,'-include',"$shim\q4e_win_compat.h")
+          Run 'D_serve_only'    "#include `"q4e_serve.hpp`"`nint main(){return 0;}" @('-I',$src)
+          $hdr = Get-Content "$src\gguf_min.hpp" -Raw
+          $noCmt = ($hdr -split "`n" | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
+          Run 'E_no_comments'   ($noCmt + "`nint main(){return 0;}") @('-I',$src)
 
-      - name: Upload logs
+      - name: Upload
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: msvc-stl-probe-logs
-          path: |
-            *.cu.log
-            gg1.log
+          name: isolate-logs
+          path: '*.log'
           if-no-files-found: warn
