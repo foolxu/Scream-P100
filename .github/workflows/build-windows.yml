@@ -1,0 +1,45 @@
+name: Build Scream-P100 (Windows sm_60)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [windows-rebuild]
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: windows-rebuild
+
+      - name: Install CUDA 12.4.1 toolkit (Windows)
+        uses: Jimver/cuda-toolkit@v0.2.36
+        id: cuda
+        with:
+          cuda: '12.4.1'
+          method: local
+
+      - name: Show toolchain versions
+        shell: pwsh
+        run: |
+          Write-Host "CUDA_PATH = $env:CUDA_PATH"
+          & "$env:CUDA_PATH\bin\nvcc.exe" --version
+          cmake --version
+          git --version
+
+      - name: Build strata-split-2 q35 (sm_60)
+        shell: pwsh
+        run: |
+          $env:CUDA = $env:CUDA_PATH
+          .\build.ps1 -Model q35 -Jobs 4
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload built exe
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: strata-split-2-q35-win-sm60
+          path: build-q35\split\strata-split-2.exe
+          if-no-files-found: warn
