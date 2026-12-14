@@ -29,7 +29,7 @@ jobs:
           nvcc --version
           cl 2>&1 | Select-Object -First 2
 
-      - name: "Step A: compile as-is (the first wall)"
+      - name: "Step A: compile as-is (baseline)"
         shell: pwsh
         continue-on-error: true
         run: |
@@ -39,18 +39,25 @@ jobs:
             Tee-Object -FilePath step_a.log
           Write-Host "STEP_A_EXIT=$LASTEXITCODE"
 
-      - name: "Step B: compile with POSIX shim (code-level errors)"
+      - name: "Step B: apply minimum port patch (3 sites)"
+        shell: pwsh
+        run: |
+          python "$env:GITHUB_WORKSPACE\.github\patch_q4e_win.py" "$env:GITHUB_WORKSPACE"
+          if ($LASTEXITCODE -ne 0) { Write-Host "PATCH FAILED"; exit 1 }
+
+      - name: "Step C: compile patched source + POSIX shim"
         shell: pwsh
         continue-on-error: true
         run: |
           $shim = "$env:GITHUB_WORKSPACE\.github\win-shim"
-          nvcc -O3 -std=c++17 -arch=sm_60 -ccbin cl.exe -diag-suppress 177 `
+          nvcc -O3 -std=c++17 -arch=sm_60 -ccbin cl.exe -diag-suppress 177 -diag-suppress 221 `
             -allow-unsupported-compiler `
             -I $shim -I "$env:GITHUB_WORKSPACE\engine-q4e\src" `
             -include "$shim\q4e_win_compat.h" `
             -c -o q4e_B.obj "$env:GITHUB_WORKSPACE\engine-q4e\src\q4e.cu" 2>&1 |
             Tee-Object -FilePath step_b.log
-          Write-Host "STEP_B_EXIT=$LASTEXITCODE"
+          Write-Host "STEP_C_EXIT=$LASTEXITCODE"
+          if (Test-Path q4e_B.obj) { Write-Host "OBJ_OK $((Get-Item q4e_B.obj).Length) bytes" }
 
       - name: Summarize errors
         if: always()
@@ -59,17 +66,8 @@ jobs:
           foreach ($f in @('step_a.log','step_b.log')) {
             Write-Host "===== $f ====="
             if (-not (Test-Path $f)) { Write-Host "(no log)"; continue }
-            $lines = Get-Content $f
-            $errs = $lines | Where-Object { $_ -match 'error' -and $_ -notmatch '^\s*(nvcc|cl|cmd)' }
-            Write-Host ("raw lines mentioning 'error': {0}" -f $errs.Count)
-            Write-Host "--- distinct error codes / messages ---"
-            $errs | ForEach-Object {
-              if ($_ -match '((fatal error|error)\s+([A-Z]+\d+):?\s*(.*))') {
-                "{0}: {1}" -f $matches[3], ($matches[4] -replace '\s+',' ').Trim()
-              } elseif ($_ -match '(error\s*:.*)') { $matches[1].Trim() } else { $null }
-            } | Where-Object { $_ } | Group-Object | Sort-Object Count -Descending |
-              Select-Object -First 40 | ForEach-Object { Write-Host ("x{0,-3} {1}" -f $_.Count, $_.Name) }
-            Write-Host "--- first 30 error lines (raw) ---"
+            $errs = Get-Content $f | Where-Object { $_ -match 'error' }
+            Write-Host ("error lines: {0}" -f $errs.Count)
             $errs | Select-Object -First 30 | ForEach-Object { Write-Host $_.Trim() }
             Write-Host ""
           }
