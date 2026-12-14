@@ -29,7 +29,7 @@ jobs:
           nvcc --version
           cl 2>&1 | Select-Object -First 2
 
-      - name: "Step A: compile as-is (baseline)"
+      - name: "Step A: baseline (unpatched)"
         shell: pwsh
         continue-on-error: true
         run: |
@@ -39,28 +39,45 @@ jobs:
             Tee-Object -FilePath step_a.log
           Write-Host "STEP_A_EXIT=$LASTEXITCODE"
 
-      - name: "Step B: apply minimum port patch (3 sites)"
+      - name: "Step B: patch 3 builtin sites"
         shell: pwsh
         run: |
           python "$env:GITHUB_WORKSPACE\.github\patch_q4e_win.py" "$env:GITHUB_WORKSPACE" | Tee-Object -FilePath patch.log
-          if ($LASTEXITCODE -ne 0) { Write-Host "PATCH_FAILED"; exit 1 }
-          Write-Host "PATCH_OK"
+          Write-Host "PATCH_DONE"
 
-      - name: "Step C: compile patched source + POSIX shim"
+      - name: "Step C: bisect headers (which one kills cudafe++)"
         shell: pwsh
         continue-on-error: true
         run: |
+          $src = "$env:GITHUB_WORKSPACE\engine-q4e\src"
+          $shim = "$env:GITHUB_WORKSPACE\.github\win-shim"
+          $hdrs = @('q4e_fast.cuh','q4e_kern.cuh','q4e_win.cuh','q4e_pf.cuh','q4e_iq.cuh','q4e_pf_read.cuh','q4e_serve.hpp','gguf_min.hpp')
+          foreach ($h in $hdrs) {
+            $tu = "bisect_$($h -replace '[\.]','_').cu"
+            Set-Content -Path $tu -Value "#include `"$h`"`nint main(){return 0;}" -Encoding utf8
+            $o = "$tu.log"
+            nvcc -O3 -std=c++17 -arch=sm_60 -ccbin cl.exe -diag-suppress 177 -diag-suppress 221 `
+              -allow-unsupported-compiler -I $shim -I $src -include "$shim\q4e_win_compat.h" `
+              -c -o "$tu.obj" $tu 2>&1 | Out-File -FilePath $o -Encoding utf8
+            $code = $LASTEXITCODE
+            $crashed = (Select-String -Path $o -Pattern 'died with status' -Quiet)
+            $errs = (Select-String -Path $o -Pattern ': error').Count
+            Write-Host ("BISECT {0,-20} exit={1,-3} cudafeCrashed={2,-5} errors={3}" -f $h, $code, $crashed, $errs)
+          }
+
+      - name: "Step D: full TU, patched + shim"
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $src = "$env:GITHUB_WORKSPACE\engine-q4e\src"
           $shim = "$env:GITHUB_WORKSPACE\.github\win-shim"
           nvcc -O3 -std=c++17 -arch=sm_60 -ccbin cl.exe -diag-suppress 177 -diag-suppress 221 `
-            -allow-unsupported-compiler `
-            -I $shim -I "$env:GITHUB_WORKSPACE\engine-q4e\src" `
-            -include "$shim\q4e_win_compat.h" `
-            -c -o q4e_B.obj "$env:GITHUB_WORKSPACE\engine-q4e\src\q4e.cu" 2>&1 |
-            Tee-Object -FilePath step_b.log
-          Write-Host "STEP_C_EXIT=$LASTEXITCODE"
+            -allow-unsupported-compiler -I $shim -I $src -include "$shim\q4e_win_compat.h" `
+            -c -o q4e_B.obj "$src\q4e.cu" 2>&1 | Tee-Object -FilePath step_b.log
+          Write-Host "STEP_D_EXIT=$LASTEXITCODE"
           if (Test-Path q4e_B.obj) { Write-Host "OBJ_OK $((Get-Item q4e_B.obj).Length) bytes" }
 
-      - name: Summarize errors
+      - name: Summarize
         if: always()
         shell: pwsh
         run: |
@@ -69,11 +86,10 @@ jobs:
             if (-not (Test-Path $f)) { Write-Host "(no log)"; continue }
             $errs = Get-Content $f | Where-Object { $_ -match 'error' }
             Write-Host ("error lines: {0}" -f $errs.Count)
-            $errs | Select-Object -First 30 | ForEach-Object { Write-Host $_.Trim() }
-            Write-Host ""
+            $errs | Select-Object -First 20 | ForEach-Object { Write-Host $_.Trim() }
           }
 
-      - name: Upload probe logs
+      - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -82,4 +98,5 @@ jobs:
             step_a.log
             step_b.log
             patch.log
+            bisect_*.cu.log
           if-no-files-found: warn
