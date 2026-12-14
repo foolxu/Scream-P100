@@ -1,4 +1,4 @@
-name: Isolate cudafe crash
+name: Build q4e on Windows (final)
 
 on:
   workflow_dispatch:
@@ -6,7 +6,7 @@ on:
     branches: [q4e-win-probe]
 
 jobs:
-  probe:
+  build:
     runs-on: windows-2022
     steps:
       - name: Checkout
@@ -23,35 +23,36 @@ jobs:
       - name: Setup MSVC
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Isolate
+      - name: Show toolchain
+        shell: pwsh
+        run: |
+          nvcc --version | Select-Object -Last 2
+          cl 2>&1 | Select-Object -First 1
+
+      - name: Apply minimum port patch
+        shell: pwsh
+        run: |
+          python "$env:GITHUB_WORKSPACE\.github\patch_q4e_win.py" "$env:GITHUB_WORKSPACE" | Tee-Object -FilePath patch.log
+          Write-Host "PATCH_DONE"
+
+      - name: Compile q4e.cu (device obj + host obj)
         shell: pwsh
         continue-on-error: true
         run: |
-          $enc = New-Object System.Text.UTF8Encoding($false)
           $src = "$env:GITHUB_WORKSPACE\engine-q4e\src"
           $shim = "$env:GITHUB_WORKSPACE\.github\win-shim"
-          function Run($tag, $code, $extra) {
-            $tu = "$tag.cu"
-            [System.IO.File]::WriteAllText((Join-Path $PWD $tu), $code, $enc)
-            $argv = @('-O3','-std=c++17','-arch=sm_60','-ccbin','cl.exe','-diag-suppress','177','-allow-unsupported-compiler') + $extra + @('-c','-o',"$tag.obj",$tu)
-            & nvcc @argv 2>&1 | Out-File -FilePath "$tag.log" -Encoding ascii
-            $c = $LASTEXITCODE
-            $cr = (Select-String -Path "$tag.log" -Pattern 'died with status' -Quiet)
-            $e = (Select-String -Path "$tag.log" -Pattern ': error').Count
-            Write-Host ("ISO {0,-24} exit={1,-3} crash={2,-5} errors={3}" -f $tag, $c, $cr, $e)
-          }
-          Run 'A_header_only'   "#include `"gguf_min.hpp`"`nint main(){return 0;}" @('-I',$src)
-          Run 'B_shim_only'     "int main(){return 0;}" @('-I',$shim,'-include',"$shim\q4e_win_compat.h")
-          Run 'C_header_plus_shim' "#include `"gguf_min.hpp`"`nint main(){return 0;}" @('-I',$shim,'-I',$src,'-include',"$shim\q4e_win_compat.h")
-          Run 'D_serve_only'    "#include `"q4e_serve.hpp`"`nint main(){return 0;}" @('-I',$src)
-          $hdr = Get-Content "$src\gguf_min.hpp" -Raw
-          $noCmt = ($hdr -split "`n" | Where-Object { $_ -notmatch '^\s*//' }) -join "`n"
-          Run 'E_no_comments'   ($noCmt + "`nint main(){return 0;}") @('-I',$src)
+          nvcc -O3 -std=c++17 -arch=sm_60 -ccbin cl.exe -diag-suppress 177 -diag-suppress 221 -allow-unsupported-compiler -I $shim -I $src -include "$shim\q4e_win_compat.h" -c -o q4e.obj "$src\q4e.cu" 2>&1 | Tee-Object -FilePath build.log
+          Write-Host "NVCC_EXIT=$LASTEXITCODE"
+          if (Test-Path q4e.obj) { Write-Host "OBJ_OK $((Get-Item q4e.obj).Length) bytes" }
+          Get-Content build.log | Where-Object { $_ -match 'error' } | Select-Object -First 40 | ForEach-Object { Write-Host $_.Trim() }
 
       - name: Upload
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: isolate-logs
-          path: '*.log'
+          name: q4e-win-build
+          path: |
+            build.log
+            patch.log
+            q4e.obj
           if-no-files-found: warn
