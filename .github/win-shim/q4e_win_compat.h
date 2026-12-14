@@ -27,3 +27,11 @@ int setenv(const char* name, const char* value, int overwrite);
 #endif
 
 #endif // _MSC_VER
+
+// ---- v4: the likely cause of cudafe++ dying with 0xC0000409 ----
+// q4e.cu:858/864 and q4e_pf_read.cuh:30 use GCC's __builtin_FUNCTION() as a default
+// argument (host-side only). MSVC has no such builtin; __FUNCSIG__ is the equivalent.
+// Defined as a function-like macro so cudafe++'s preprocessor rewrites it before parsing.
+#ifndef __builtin_FUNCTION
+#define __builtin_FUNCTION() __FUNCSIG__
+#endif
