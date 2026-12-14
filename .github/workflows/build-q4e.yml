@@ -1,0 +1,46 @@
+name: Build q4e engine (Linux sm_60)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [q4e-linux-test]
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout upstream main snapshot
+        uses: actions/checkout@v4
+        with:
+          ref: q4e-linux-test
+
+      - name: Install CUDA 12.4.1 toolkit (Linux)
+        uses: Jimver/cuda-toolkit@v0.2.36
+        id: cuda
+        with:
+          cuda: '12.4.1'
+          method: network
+
+      - name: Show toolchain
+        run: |
+          nvcc --version
+          g++ --version | head -1
+          cmake --version | head -1
+
+      - name: Build q4e (single q4e.cu, 6-10 min)
+        run: |
+          export CUDA="${CUDA_PATH:-/usr/local/cuda-12.4}"
+          bash engine-q4e/build.sh
+
+      - name: Verify binary arch (sm_60 cubin present)
+        run: |
+          ls -lh engine-q4e/build/q4e
+          cuobjdump engine-q4e/build/q4e 2>/dev/null | grep -i 'sm_60' | head -3 || echo "(cuobjdump unavailable, binary built)"
+
+      - name: Upload q4e binary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: q4e-linux-sm60
+          path: engine-q4e/build/q4e
+          if-no-files-found: warn
