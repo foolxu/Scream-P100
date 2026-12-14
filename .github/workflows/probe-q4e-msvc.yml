@@ -1,4 +1,4 @@
-name: Probe q4e MSVC compile
+name: Probe nvcc MSVC STL crash
 
 on:
   workflow_dispatch:
@@ -8,6 +8,10 @@ on:
 jobs:
   probe:
     runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        msvc: ['14.44', '14.38']
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -20,83 +24,70 @@ jobs:
           cuda: '12.4.1'
           method: local
 
-      - name: Setup MSVC
+      - name: Setup MSVC ${{ matrix.msvc }}
         uses: ilammy/msvc-dev-cmd@v1
+        with:
+          toolset: ${{ matrix.msvc }}
 
       - name: Show toolchain
         shell: pwsh
         run: |
-          nvcc --version
-          cl 2>&1 | Select-Object -First 2
+          nvcc --version | Select-Object -Last 2
+          cl 2>&1 | Select-Object -First 1
 
-      - name: "Step A: baseline (unpatched)"
+      - name: "Minimal STL probes (no BOM)"
         shell: pwsh
         continue-on-error: true
         run: |
-          nvcc -O3 -std=c++17 -arch=sm_60 -ccbin cl.exe -diag-suppress 177 `
-            -allow-unsupported-compiler -I "$env:GITHUB_WORKSPACE\engine-q4e\src" `
-            -c -o q4e_A.obj "$env:GITHUB_WORKSPACE\engine-q4e\src\q4e.cu" 2>&1 |
-            Tee-Object -FilePath step_a.log
-          Write-Host "STEP_A_EXIT=$LASTEXITCODE"
-
-      - name: "Step B: patch 3 builtin sites"
-        shell: pwsh
-        run: |
-          python "$env:GITHUB_WORKSPACE\.github\patch_q4e_win.py" "$env:GITHUB_WORKSPACE" | Tee-Object -FilePath patch.log
-          Write-Host "PATCH_DONE"
-
-      - name: "Step C: bisect headers (which one kills cudafe++)"
-        shell: pwsh
-        continue-on-error: true
-        run: |
-          $src = "$env:GITHUB_WORKSPACE\engine-q4e\src"
-          $shim = "$env:GITHUB_WORKSPACE\.github\win-shim"
-          $hdrs = @('q4e_fast.cuh','q4e_kern.cuh','q4e_win.cuh','q4e_pf.cuh','q4e_iq.cuh','q4e_pf_read.cuh','q4e_serve.hpp','gguf_min.hpp')
-          foreach ($h in $hdrs) {
-            $tu = "bisect_$($h -replace '[\.]','_').cu"
-            Set-Content -Path $tu -Value "#include `"$h`"`nint main(){return 0;}" -Encoding utf8
-            $o = "$tu.log"
-            nvcc -O3 -std=c++17 -arch=sm_60 -ccbin cl.exe -diag-suppress 177 -diag-suppress 221 `
-              -allow-unsupported-compiler -I $shim -I $src -include "$shim\q4e_win_compat.h" `
-              -c -o "$tu.obj" $tu 2>&1 | Out-File -FilePath $o -Encoding utf8
+          if (-not ("NvccProbe" -as [type])) {
+            Add-Type -TypeDefinition @"
+public static class NvccProbe {
+  public static void W(string path, string text) {
+    System.IO.File.WriteAllText(path, text, new System.Text.UTF8Encoding(false));
+  }
+}
+"@
+          }
+          $cases = [ordered]@{
+            '01_map'        = "#include <map>`nint main(){ std::map<int,int> m; m[1]=2; return 0; }"
+            '02_iostream'   = "#include <iostream>`nint main(){ std::cout << 1; return 0; }"
+            '03_optional'   = "#include <optional>`nint main(){ std::optional<int> o; return o.has_value(); }"
+            '04_functional' = "#include <functional>`nint main(){ std::function<int()> f; return 0; }"
+            '05_string_vec' = "#include <string>`n#include <vector>`nint main(){ std::vector<std::string> v; return 0; }"
+            '06_thread'     = "#include <thread>`n#include <atomic>`n#include <mutex>`nint main(){ std::atomic<int> a{0}; return a.load(); }"
+            '07_empty'      = "int main(){ return 0; }"
+          }
+          foreach ($k in $cases.Keys) {
+            $tu = "$k.cu"
+            [NvccProbe]::W((Join-Path $PWD $tu), $cases[$k])
+            nvcc -O3 -std=c++17 -arch=sm_60 -ccbin cl.exe -diag-suppress 177 -allow-unsupported-compiler `
+              -c -o "$tu.obj" $tu 2>&1 | Out-File -FilePath "$tu.log" -Encoding ascii
             $code = $LASTEXITCODE
-            $crashed = (Select-String -Path $o -Pattern 'died with status' -Quiet)
-            $errs = (Select-String -Path $o -Pattern ': error').Count
-            Write-Host ("BISECT {0,-20} exit={1,-3} cudafeCrashed={2,-5} errors={3}" -f $h, $code, $crashed, $errs)
+            $crashed = (Select-String -Path "$tu.log" -Pattern 'died with status' -Quiet)
+            Write-Host ("PROBE {0,-14} exit={1,-3} cudafeCrashed={2}" -f $k, $code, $crashed)
           }
 
-      - name: "Step D: full TU, patched + shim"
+      - name: "gguf_min.hpp with no BOM"
         shell: pwsh
         continue-on-error: true
         run: |
           $src = "$env:GITHUB_WORKSPACE\engine-q4e\src"
           $shim = "$env:GITHUB_WORKSPACE\.github\win-shim"
-          nvcc -O3 -std=c++17 -arch=sm_60 -ccbin cl.exe -diag-suppress 177 -diag-suppress 221 `
-            -allow-unsupported-compiler -I $shim -I $src -include "$shim\q4e_win_compat.h" `
-            -c -o q4e_B.obj "$src\q4e.cu" 2>&1 | Tee-Object -FilePath step_b.log
-          Write-Host "STEP_D_EXIT=$LASTEXITCODE"
-          if (Test-Path q4e_B.obj) { Write-Host "OBJ_OK $((Get-Item q4e_B.obj).Length) bytes" }
-
-      - name: Summarize
-        if: always()
-        shell: pwsh
-        run: |
-          foreach ($f in @('step_a.log','step_b.log')) {
-            Write-Host "===== $f ====="
-            if (-not (Test-Path $f)) { Write-Host "(no log)"; continue }
-            $errs = Get-Content $f | Where-Object { $_ -match 'error' }
-            Write-Host ("error lines: {0}" -f $errs.Count)
-            $errs | Select-Object -First 20 | ForEach-Object { Write-Host $_.Trim() }
-          }
+          $t = Join-Path $PWD 'gg1.cu'
+          [NvccProbe]::W($t, "#include `"gguf_min.hpp`"`nint main(){return 0;}")
+          nvcc -O3 -std=c++17 -arch=sm_60 -ccbin cl.exe -diag-suppress 177 -allow-unsupported-compiler `
+            -I $shim -I $src -include "$shim\q4e_win_compat.h" -c -o gg1.obj $t 2>&1 |
+            Out-File -FilePath gg1.log -Encoding ascii
+          Write-Host "GG1_EXIT=$LASTEXITCODE"
+          Write-Host ("GG1_CRASH=" + (Select-String -Path gg1.log -Pattern 'died with status' -Quiet))
+          Get-Content gg1.log | Select-Object -First 15
 
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: q4e-msvc-probe-logs
+          name: msvc-${{ matrix.msvc }}-logs
           path: |
-            step_a.log
-            step_b.log
-            patch.log
-            bisect_*.cu.log
+            *.cu.log
+            gg1.log
           if-no-files-found: warn
