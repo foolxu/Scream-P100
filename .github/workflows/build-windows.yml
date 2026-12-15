@@ -41,5 +41,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: strata-split-2-q35-win-sm60
-          path: build-q35\split\strata-split-2.exe
+          path: |
+            build-q35\split\strata-split-2.exe
+            third_party\Strata-v0.2.28\build-vision\bin\strata-vision.exe
           if-no-files-found: warn
