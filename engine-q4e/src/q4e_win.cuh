@@ -3857,7 +3857,9 @@ __global__ void k_w_moe_gu(const uint8_t* __restrict__ G, const uint8_t* __restr
         if (w >= 8 * rows) return;
         const int k = w / rows, r = w % rows;
         const size_t off = (size_t) sel[t * 8 + k] * ebytes + (size_t) r * rb + (size_t) sb * KSB<TY>::B;
-        float a = dotq2<TY>(G + off, qq, xs + 260 * sb), b = dotq2<TY>(U + off, qq, xs + 260 * sb);
+        const bool x6 = TY == T_Q6_KX;
+        float a = dotq2<TY>(G + off, qq, xs + 260 * sb, x6 ? q6x_dgu(G + off, sb) : nullptr),
+              b = dotq2<TY>(U + off, qq, xs + 260 * sb, x6 ? q6x_dgu(U + off, sb) : nullptr);
         a = warp_sum(a);
         b = warp_sum(b);
         if (lane == 0) h[t * 8 * rows + w] = silu(a) * b;
@@ -3878,7 +3880,7 @@ __global__ void k_w_moe_down(const uint8_t* __restrict__ Dw, size_t rb, size_t e
     for (int rr = 0; rr < rpw; ++rr) {
         const int r = (blockIdx.y * rpw + rr) * 8 + warp;
         if (r >= N) return;
-        float s = wk * dotq2<TY>(Dw + eoff + (size_t) r * rb, lane & 3, hs + 260 * k);
+        float s = wk * dotq2<TY>(Dw + eoff + (size_t) r * rb, lane & 3, hs + 260 * k, TY == T_Q6_KX ? q6x_ddn(Dw + eoff, r) : nullptr);
         s = warp_sum(s);
         if (lane == 0) y[t * N + r] += s;
     }
@@ -3926,16 +3928,21 @@ struct KQ<T_Q6_K> {
     uint4 sv;
     float d;
 };
+template <> struct KQ<T_Q6_KX> : KQ<T_Q6_K> {};   // the experts' Q6_K without the pad (d apart: kq_load's dq)
+template <> struct KQ<T_IQ4_XS> : IQQ<T_IQ4_XS> {};   // UD-Q3_K_XL's gate/up experts (q4e_iq.cuh)
+template <> struct KQ<T_IQ3_S> : IQQ<T_IQ3_S> {};
 template <int TY>
-__device__ __forceinline__ void kq_load(const uint8_t* __restrict__ b, int q, KQ<TY>& r) {
-    if constexpr (TY == T_Q6_K) {
+__device__ __forceinline__ void kq_load(const uint8_t* __restrict__ b, int q, KQ<TY>& r, const uint8_t* dq = nullptr) {
+    if constexpr (TY == T_IQ3_S || TY == T_IQ4_XS) {
+        iq_qload<TY>(b, q, r);
+    } else if constexpr (q6t(TY)) {
         const int n = q >> 1, o = q & 1;
         *(uint4*) &r.wl[0] = __ldg((const uint4*) (b + 64 * n + 32 * o));
         *(uint4*) &r.wl[4] = __ldg((const uint4*) (b + 64 * n + 32 * o + 16));
         *(uint4*) &r.wh[0] = __ldg((const uint4*) (b + 128 + 32 * n));
         *(uint4*) &r.wh[4] = __ldg((const uint4*) (b + 128 + 32 * n + 16));
         r.sv = __ldg((const uint4*) (b + 192));
-        r.d = h2f(b + 208);
+        r.d = h2f(TY == T_Q6_KX ? dq : b + 208);
     } else {
         r.hd = __ldg((const uint4*) b);
         const uint8_t* qs = b + (TY == T_Q4_K ? 16 : 48) + 32 * q;
@@ -3965,7 +3972,9 @@ __device__ __forceinline__ void kq_scale_min(int j, const uint4& hd, int& sc, in
 // dotq2's sum for a loaded quarter: xq the quarter's piece (stage68), s0 / s1 its two sums (Q4_K / Q5_K)
 template <int TY>
 __device__ __forceinline__ float kq_dot(const KQ<TY>& r, int q, const float* xq, float s0, float s1) {
-    if constexpr (TY == T_Q6_K) {
+    if constexpr (TY == T_IQ3_S || TY == T_IQ4_XS) {   // the values in order (stage68<false>), no mins
+        return iq_qdot<TY>(r, q, xq);
+    } else if constexpr (q6t(TY)) {
         const int n = q >> 1, o = q & 1;
         const int sh0 = 2 * o, sh1 = 2 * o + 4;
         float a00 = 0.f, a01 = 0.f, a10 = 0.f, a11 = 0.f;
@@ -4016,14 +4025,20 @@ __device__ __forceinline__ float kq_dot(const KQ<TY>& r, int q, const float* xq,
         return d * (sc0 * a0 + sc1 * a1) - dm * (m0 * s0 + m1 * s1);
     }
 }
-// gate|up: blocks (t, row group), RPW rows a warp
-template <int TY, int RPW>
+// gate|up: blocks (t, row group), RPW rows a warp. GS (IQ3_S only, 12 Dec): the block copies IQ3_S's grid (2 KB) into shared
+// memory first and reads it there (the same values)
+template <int TY, int RPW, bool GS = false>
 __global__ void __launch_bounds__(256) k_w_moe_gu3(const uint8_t* __restrict__ G, const uint8_t* __restrict__ U, size_t rb, size_t ebytes,
                                                    const int* __restrict__ sel, const float* __restrict__ x, float* __restrict__ h, int rows) {
+    constexpr bool G3 = GS && TY == T_IQ3_S;
     const int t = blockIdx.x;
     __shared__ __align__(16) float xs[(N / 64) * 68];
     __shared__ float sx[N / 32];
-    stage68<false>(x + t * N, xs, sx, N);
+    __shared__ uint32_t gsm[G3 ? 512 : 1];
+    if constexpr (G3)
+        for (int i = threadIdx.x; i < 512; i += blockDim.x) gsm[i] = g_iq3s_grid[i];
+    constexpr bool nosx = q6t(TY) || TY == T_IQ3_S || TY == T_IQ4_XS;   // the K-quant mins' sums only for Q4_K / Q5_K
+    stage68<q6t(TY)>(x + t * N, xs, nosx ? nullptr : sx, N);   // Q6_K gate/up (UD-Q5_K_XL): kq_dot's order, as down's
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int sb = lane >> 2, qq = lane & 3, pc = 4 * sb + qq;
@@ -4037,13 +4052,18 @@ __global__ void __launch_bounds__(256) k_w_moe_gu3(const uint8_t* __restrict__ G
             const int w = min((by * RPW + i) * 8 + warp, 8 * rows - 1);
             const int k = w / rows, r = w % rows;
             const size_t off = (size_t) sel[t * 8 + k] * ebytes + (size_t) r * rb + (size_t) sb * KSB<TY>::B;
-            kq_load<TY>(G + off, qq, g[i]);
-            kq_load<TY>(U + off, qq, u[i]);
+            kq_load<TY>(G + off, qq, g[i], TY == T_Q6_KX ? q6x_dgu(G + off, sb) : nullptr);
+            kq_load<TY>(U + off, qq, u[i], TY == T_Q6_KX ? q6x_dgu(U + off, sb) : nullptr);
         }
 #pragma unroll
         for (int i = 0; i < RPW; ++i) {
             const int w = (by * RPW + i) * 8 + warp;
-            float a = kq_dot<TY>(g[i], qq, xq, s0, s1), b = kq_dot<TY>(u[i], qq, xq, s0, s1);
+            float a, b;
+            if constexpr (G3) {
+                a = iq_qdot<TY, true>(g[i], qq, xq, gsm), b = iq_qdot<TY, true>(u[i], qq, xq, gsm);
+            } else {
+                a = kq_dot<TY>(g[i], qq, xq, s0, s1), b = kq_dot<TY>(u[i], qq, xq, s0, s1);
+            }
             a = warp_sum(a);
             b = warp_sum(b);
             if (lane == 0 && w < 8 * rows) h[t * 8 * rows + w] = silu(a) * b;
@@ -4106,7 +4126,7 @@ __global__ void __launch_bounds__(256) k_w_moe_guj(const uint8_t* __restrict__ G
     int pk[MJ];
 #pragma unroll
     for (int s = 0; s < MJ; ++s) pk[s] = s < n ? jp[j * MJ + s] : 0;
-    for (int s = 0; s < n; ++s) stage68<false>(x + (size_t) (pk[s] >> 3) * N, xs[s], sx[s], N);
+    for (int s = 0; s < n; ++s) stage68<q6t(TY)>(x + (size_t) (pk[s] >> 3) * N, xs[s], q6t(TY) ? nullptr : sx[s], N);
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int sb = lane >> 2, qq = lane & 3, pc = 4 * sb + qq;
@@ -4117,8 +4137,8 @@ __global__ void __launch_bounds__(256) k_w_moe_guj(const uint8_t* __restrict__ G
         for (int i = 0; i < RPW; ++i) {
             const int r = min((by * RPW + i) * 8 + warp, rows - 1);
             const size_t off = (size_t) e * ebytes + (size_t) r * rb + (size_t) sb * KSB<TY>::B;
-            kq_load<TY>(G + off, qq, g[i]);
-            kq_load<TY>(U + off, qq, u[i]);
+            kq_load<TY>(G + off, qq, g[i], TY == T_Q6_KX ? q6x_dgu(G + off, sb) : nullptr);
+            kq_load<TY>(U + off, qq, u[i], TY == T_Q6_KX ? q6x_dgu(U + off, sb) : nullptr);
         }
 #pragma unroll
         for (int i = 0; i < RPW; ++i) {
@@ -4237,12 +4257,12 @@ __global__ void __launch_bounds__(256) k_w_moe_down3(const uint8_t* __restrict__
     const int t = blockIdx.x;
     __shared__ __align__(16) float hs[32 * 68];
     __shared__ float sx[64];
-    stage68<TY == T_Q6_K>(h + t * 8 * 256, hs, TY == T_Q6_K ? nullptr : sx, 8 * 256);
+    stage68<q6t(TY)>(h + t * 8 * 256, hs, q6t(TY) ? nullptr : sx, 8 * 256);
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int k = lane >> 2, qq = lane & 3, pc = 4 * k + qq;
     const float* xq = hs + 68 * pc;
-    const float s0 = TY == T_Q6_K ? 0.f : sx[2 * pc], s1 = TY == T_Q6_K ? 0.f : sx[2 * pc + 1];
+    const float s0 = q6t(TY) ? 0.f : sx[2 * pc], s1 = q6t(TY) ? 0.f : sx[2 * pc + 1];
     const float wk = wsel[t * 8 + k];
     const size_t eoff = (size_t) sel[t * 8 + k] * ebytes;
     // the row groups blockIdx.y, + gridDim.y, ... (Q4E_ON=dwave, 7 Dec: big windows' grid capped to the blocks that fit at once, each
@@ -4250,7 +4270,10 @@ __global__ void __launch_bounds__(256) k_w_moe_down3(const uint8_t* __restrict__
     for (int yb = blockIdx.y; yb < N / (8 * RPW); yb += gridDim.y) {
     KQ<TY> dq[RPW];
 #pragma unroll
-    for (int i = 0; i < RPW; ++i) kq_load<TY>(Dw + eoff + (size_t) ((yb * RPW + i) * 8 + warp) * rb, qq, dq[i]);
+    for (int i = 0; i < RPW; ++i) {
+        const int r = (yb * RPW + i) * 8 + warp;
+        kq_load<TY>(Dw + eoff + (size_t) r * rb, qq, dq[i], TY == T_Q6_KX ? q6x_ddn(Dw + eoff, r) : nullptr);
+    }
 #pragma unroll
     for (int i = 0; i < RPW; ++i) {
         const int r = (yb * RPW + i) * 8 + warp;
@@ -4745,10 +4768,29 @@ __global__ void k_fold_tok(const float* __restrict__ am, unsigned long long* pee
     __syncwarp();
     if (t == 0) cnt[0] = k + 1;
 }
-// a token row of the IQ4_NL table (page-locked host memory, mapped) to f32 as the host's iq4nl_row makes it; blocks T
+// a token row of the IQ4_NL table (page-locked host memory, mapped) to f32 as the host's iq4nl_row makes it; blocks T. Q6: the
+// Q6_K table of UD-Q5_K_XL (12 Dec) as the host's deq_k_row makes it: (d * sc) * (q - 32), the same two roundings
+template <bool Q6 = false>
 __global__ void __launch_bounds__(256) k_fold_emb(const uint8_t* __restrict__ tab, size_t rb, const int* __restrict__ tok, float* __restrict__ e) {
     const int t = blockIdx.x;
     const uint8_t* row = tab + (size_t) tok[t] * rb;
+    if constexpr (Q6) {
+        for (int j = threadIdx.x; j < N; j += 256) {
+            const uint8_t* b = row + 210 * (j >> 8);
+            const int i = j & 255, n2 = i >> 7, part = (i >> 5) & 3, l = i & 31, is = l >> 4;
+            const uint8_t* ql = b + 64 * n2;
+            const uint8_t* qh = b + 128 + 32 * n2;
+            const int8_t* sc = (const int8_t*) (b + 192 + 8 * n2);
+            __half_raw r;
+            r.x = (unsigned short) (b[208] | (b[209] << 8));
+            const float d = __half2float(__half(r));
+            const int lo = part & 1 ? ql[l + 32] : ql[l];
+            const int q = ((part & 2 ? lo >> 4 : lo & 0xF) | (((qh[l] >> (2 * part)) & 3) << 4)) - 32;
+            const float ds = d * (float) sc[is + 2 * part];
+            e[(size_t) t * N + j] = ds * (float) q;
+        }
+        return;
+    }
     const int8_t kv[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
     for (int j = threadIdx.x; j < N; j += 256) {
         const int b = j >> 5, l = j & 31;

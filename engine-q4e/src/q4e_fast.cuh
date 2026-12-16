@@ -15,6 +15,17 @@ struct KSB;
 template <> struct KSB<T_Q4_K> { static constexpr int B = 144; };
 template <> struct KSB<T_Q5_K> { static constexpr int B = 176; };
 template <> struct KSB<T_Q6_K> { static constexpr int B = Q6K_SB; };
+// Q6_KX (12 Dec, UD-Q5_K_XL's experts: ~0.4 GB a card): the experts' Q6_K without the pad. gate|up: a row's N / 256 superblocks of
+// 208 bytes (ql | qh | scales) then their d (1680 bytes a row, the file's own size); down (one superblock a row): an expert's N rows
+// of 208 bytes, then their N d (N x 210 an expert)
+constexpr int Q6X_SB = 208;
+template <> struct KSB<T_Q6_KX> { static constexpr int B = Q6X_SB; };
+template <> struct KSB<T_IQ3_S> { static constexpr int B = IQ3S_SB; };
+template <> struct KSB<T_IQ4_XS> { static constexpr int B = IQ4XS_SB; };
+
+// Q6_KX's d: gate|up (b: the superblock's bytes, sb: its index in the row), down (e: the expert's first byte, r: the row)
+__device__ __forceinline__ const uint8_t* q6x_dgu(const uint8_t* b, int sb) { return b + (N / 256) * Q6X_SB - (Q6X_SB - 2) * sb; }
+__device__ __forceinline__ const uint8_t* q6x_ddn(const uint8_t* e, int r) { return e + (size_t) N * Q6X_SB + 2 * r; }
 
 __device__ __forceinline__ int byte_of(const uint32_t* w, int l) { return (w[l >> 2] >> (8 * (l & 3))) & 0xFF; }
 
@@ -41,8 +52,10 @@ __device__ __forceinline__ void stage_padded(const float* __restrict__ x, float*
 
 // quarter q of a K-quant superblock b; xc: the superblock's 4 padded chunks (xc + 65 c)
 template <int TY>
-__device__ __forceinline__ float dotq2(const uint8_t* __restrict__ b, int q, const float* xc) {
-    if constexpr (TY == T_Q4_K || TY == T_Q5_K) {
+__device__ __forceinline__ float dotq2(const uint8_t* __restrict__ b, int q, const float* xc, const uint8_t* dq = nullptr) {
+    if constexpr (TY == T_IQ3_S || TY == T_IQ4_XS) {   // quarter q's 64 values in order: its padded chunk xc + 65 q
+        return iq_dot64<TY>(b, q, xc + 65 * q);
+    } else if constexpr (TY == T_Q4_K || TY == T_Q5_K) {
         const uint4 hd = __ldg((const uint4*) b);
         const uint8_t* hb = (const uint8_t*) &hd;
         int sc0, m0, sc1, m1;
@@ -92,7 +105,7 @@ __device__ __forceinline__ float dotq2(const uint8_t* __restrict__ b, int q, con
         *(uint4*) &wh[4] = __ldg((const uint4*) (b + 128 + 32 * n + 16));
         const uint4 sv = __ldg((const uint4*) (b + 192));
         const int8_t* sc = (const int8_t*) &sv;
-        const float d = h2f(b + 208);
+        const float d = h2f(TY == T_Q6_KX ? dq : b + 208);   // (Q6_KX: d apart)
         const float* xr0 = xc + 65 * (2 * n) + 32 * o;
         const float* xr1 = xc + 65 * (2 * n + 1) + 32 * o;
         const int sh0 = 2 * o, sh1 = 2 * o + 4;
@@ -196,7 +209,9 @@ __global__ void k_moe_gu2(const uint8_t* __restrict__ G, const uint8_t* __restri
         if (w >= nexp * rows) return;
         const int k = w / rows, r = w % rows;
         const size_t off = (size_t) sel[k] * ebytes + (size_t) r * rb + (size_t) sb * KSB<TY>::B;
-        float a = dotq2<TY>(G + off, qq, xs + 260 * sb), b = dotq2<TY>(U + off, qq, xs + 260 * sb);
+        const bool x6 = TY == T_Q6_KX;
+        float a = dotq2<TY>(G + off, qq, xs + 260 * sb, x6 ? q6x_dgu(G + off, sb) : nullptr),
+              b = dotq2<TY>(U + off, qq, xs + 260 * sb, x6 ? q6x_dgu(U + off, sb) : nullptr);
         a = warp_sum(a);
         b = warp_sum(b);
         if (lane == 0) h[w] = silu(a) * b;
@@ -217,7 +232,7 @@ __global__ void k_moe_down2(const uint8_t* __restrict__ Dw, size_t rb, size_t eb
     for (int rr = 0; rr < rpw; ++rr) {
         const int r = (blockIdx.x * rpw + rr) * 8 + warp;
         if (r >= N) return;
-        float s = wk * dotq2<TY>(Dw + eoff + (size_t) r * rb, lane & 3, hs + 260 * k);
+        float s = wk * dotq2<TY>(Dw + eoff + (size_t) r * rb, lane & 3, hs + 260 * k, TY == T_Q6_KX ? q6x_ddn(Dw + eoff, r) : nullptr);
         s = warp_sum(s);
         if (lane == 0) y[r] += s;
     }

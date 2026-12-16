@@ -37,8 +37,8 @@
   "--vision"
  ],
  "env": {
-  "Q4E_SLOT_CTX": "8192",
-  "Q4E_KV_KEEP_TIER_MIB": "1500",
+  "Q4E_SLOT_CTX": "32768,8192",
+  "Q4E_KV_KEEP_TIER_MIB": "1400",
   "Q4E_KV_MIN_CACHE": "20480",
   "Q4E_PF_HCSPLIT": "1",
   "Q4E_PF_TSKIP": "1",

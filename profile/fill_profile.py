@@ -17,6 +17,11 @@
              draft layer is in the GGUF, so --mtp is unused)
 --engine     for qwen4_35b: q4e (default), our own engine (four chats at once, or one with --one-chat; docs/Q4E.md); split:
              strata-split-2. The other models: split only (the default for them)
+--quant      for qwen4_35b on q4e (docs/Q4E.md, "Other weights"): q4_k_xl (default), Unsloth's UD-Q4_K_XL; q5_k_xl,
+             Unsloth's UD-Q5_K_XL (one conversation, 262,144 positions on two 16 GB cards, the read in chunks of 1024: its
+             weights leave ~1.7 GB a card); abliterated, SC117's abliterated UD-Q4_K_XL (refusals removed; the same settings as
+             q4_k_xl); q3_k_xl, Unsloth's UD-Q3_K_XL (IQ3_S / IQ4_XS gate/up experts; q4_k_xl's settings, and the four-chat config
+             reads in chunks of 4096)
 --one-chat   with --engine q4e: one conversation at a time (qwen4-35b-q4e-768k-one.template.json: no extra slots, the read in
              chunks of 4096; docs/Q4E.md, "One chat or four")
 --mtp        the MTP draft layer's runtime folder (dense.bin, dense.txt, experts.bin; README, "The MTP draft layer")
@@ -83,6 +88,18 @@ MODELS = {
     "qwen4_35b": ("qwen4-35b-q4_k_xl-768k.template.json",
                   [f"Qwen4-35B-A3B-UD-Q4_K_XL-0000{i}-of-00002.gguf" for i in (1, 2)]),
 }
+# Qwen4-35B-A3B's weights on q4e (docs/Q4E.md, "Other weights"): the files and the name the server reports. The templates name
+# UD-Q4_K_XL's files; another quant swaps them (12 Dec 2026)
+QWEN4_QUANTS = {
+    "q4_k_xl": ("Qwen4-35B-A3B-UD-Q4_K_XL-0000{}-of-00002.gguf", "qwen4-35b-a3b-ud-q4_k_xl"),
+    "q5_k_xl": ("Qwen4-35B-A3B-UD-Q5_K_XL-0000{}-of-00002.gguf", "qwen4-35b-a3b-ud-q5_k_xl"),
+    "abliterated": ("Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-0000{}-of-00002.gguf", "qwen4-35b-a3b-ud-q4_k_xl-abliterated"),
+    "q3_k_xl": ("Qwen4-35B-A3B-UD-Q3_K_XL-0000{}-of-00002.gguf", "qwen4-35b-a3b-ud-q3_k_xl"),
+}
+# UD-Q5_K_XL on two 16 GB cards (12 Dec 2026): its weights leave ~1.66 GB a card (q4e stores its Q6_K experts without a pad):
+# one conversation of 262,144 positions in two tiers, chunks of 1024 for the read and ~37,700 positions cached on the cards; 524,288
+# positions do not fit beside the window graphs and the reader. Cards with more memory can raise --max-context in the written config
+Q5_MAX_CONTEXT = "262144"
 
 
 def main():
@@ -117,6 +134,9 @@ def main():
     ap.add_argument("--fast", action="store_true",
                     help="the fast UD-Q4_K_XL: Coder mask, FNX_ROUTE_PRIOR=1.0, FNX_ONEHOP=2 (lossy; docs/GUIDE.md, \"Fast UD-Q4_K_XL\")")
     ap.add_argument("--one-chat", action="store_true", help="with --engine q4e: one conversation at a time (reads faster)")
+    ap.add_argument("--quant", choices=sorted(QWEN4_QUANTS), default="q4_k_xl",
+                    help="--model qwen4_35b on q4e: q4_k_xl (default), q5_k_xl (one chat, 262,144 positions on 16 GB cards), "
+                         "q3_k_xl (Unsloth's UD-Q3_K_XL) or abliterated (SC117's abliterated UD-Q4_K_XL; docs/Q4E.md, \"Other weights\")")
     ap.add_argument("--template", help="another template than the model's")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
@@ -155,8 +175,12 @@ def main():
         if a.model != "qwen4_35b":
             sys.exit("--engine q4e: only with --model qwen4_35b")
         template = "qwen4-35b-q4e-768k-one.template.json" if a.one_chat else "qwen4-35b-q4e-768k.template.json"
+        if a.quant == "q5_k_xl":   # one conversation anyway: the four-chat template without its extra slots (below)
+            template = "qwen4-35b-q4e-768k.template.json"
         if not a.exe:
             a.exe = str(RELEASE / "engine-q4e" / "build" / "q4e")
+    if a.quant != "q4_k_xl" and a.engine != "q4e":
+        sys.exit("--quant: with --model qwen4_35b on --engine q4e only")
     if a.model == "qwen4_35b":
         # measured with the 96 GB mode, both cards' experts in VRAM, no CPU path, the picture encoder on the CPU
         # (docs/QWEN4-35B.md)
@@ -181,6 +205,29 @@ def main():
         return x
 
     cfg = fill(json.loads(Path(a.template or HERE / template).read_text(encoding="utf-8")))
+    if a.engine == "q4e" and a.quant != "q4_k_xl":
+        name, cfg["model_name"] = QWEN4_QUANTS[a.quant]
+        files = [name.format(i) for i in (1, 2)]
+        q4 = QWEN4_QUANTS["q4_k_xl"][0].format(1)
+        cfg["args"] = [x.replace(q4, files[0]) for x in cfg["args"]]
+        if "vision" in cfg:
+            cfg["vision"]["model"] = cfg["vision"]["model"].replace(q4, files[0])
+    if a.engine == "q4e" and a.quant == "q5_k_xl":
+        # 12 Dec 2026, two P100 16 GB: one conversation of 262,144 positions (two tiers), the read in chunks of 1024, 1000 MiB kept a
+        # card for the window graphs, the drafter and the reader
+        cfg["args"][cfg["args"].index("--max-context") + 1] = Q5_MAX_CONTEXT
+        if "--batch" in cfg["args"]:
+            i = cfg["args"].index("--batch")
+            del cfg["args"][i:i + 2]
+        for k in ("Q4E_SLOT_CTX", "Q4E_KV_MIN_CACHE", "Q4E_KV_KEEP_MIB"):
+            cfg["env"].pop(k, None)
+        cfg["env"]["Q4E_PF_CHUNK"] = "1024"
+        cfg["env"]["Q4E_KV_KEEP_TIER_MIB"] = "1000"
+    if a.engine == "q4e" and a.quant == "q3_k_xl" and "--batch" in cfg["args"]:
+        # 12 Dec 2026: UD-Q3_K_XL leaves 2.8 GB more a card, so the four-chat config reads in chunks of 4096 too (36k read 1,727 ->
+        # 1,820 tok/s) and still keeps ~191,000 positions on the cards
+        cfg["env"]["Q4E_PF_CHUNK"] = "4096"
+        cfg["env"]["Q4E_KV_KEEP_TIER_MIB"] = "2250"
     cfg["gpu"] = ",".join(c.strip() for c in cards)
     if a.draft_vocab:
         cfg["args"][cfg["args"].index("--draft-vocab") + 1] = str(Path(a.draft_vocab).resolve())
@@ -282,7 +329,7 @@ def main():
     if missing:
         sys.exit("missing, nothing written:\n  " + "\n  ".join(missing))
     Path(a.out).write_text(json.dumps(cfg, indent=1) + "\n", encoding="utf-8")
-    print(f"wrote {a.out} ({a.model}{', engine q4e' if a.engine == 'q4e' else ''}, FNX_ROUTE_PRIOR={cfg['env'].get('FNX_ROUTE_PRIOR', '-')}, pictures {('on card ' + str(cfg['vision'].get('cuda_device', 0)) + ' while they come' if cfg['vision'].get('elastic') else 'on') if 'vision' in cfg else 'off'}, "
+    print(f"wrote {a.out} ({a.model}{', engine q4e' if a.engine == 'q4e' else ''}{', ' + a.quant if a.quant != 'q4_k_xl' else ''}, FNX_ROUTE_PRIOR={cfg['env'].get('FNX_ROUTE_PRIOR', '-')}, pictures {('on card ' + str(cfg['vision'].get('cuda_device', 0)) + ' while they come' if cfg['vision'].get('elastic') else 'on') if 'vision' in cfg else 'off'}, "
           f"{'64' if a.model == 'qwen4_35b' else a.ram} GB of RAM{f' (a RAM tier of at most {a.ssd_ram_gib:g} GiB a card)' if low else ''}"
           f"{', the Coder experts' if a.coder and not a.fast else ''}"
           f"{', FAST (lossy: Coder mask, λ 1.0, FNX_ONEHOP=2)' if a.fast else ''}"

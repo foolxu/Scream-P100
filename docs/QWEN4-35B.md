@@ -162,6 +162,27 @@ The patch also drops transformers' `{% generation %}` tags, which plain Jinja do
 same. Everything in the patch sits behind the config's `"family": "qwen4"`, so the same Strata checkout still serves
 Flash-Next as before.
 
+### Tool calls and think ends
+
+Three parser rules for Qwen4, behind the same `"family": "qwen4"`, all seen with Qwen4-35B-A3B through OpenCode:
+
+- A declared tool written in another case is that tool, under the declared name. OpenCode declares `bash`, and the model
+  sometimes writes `<function=Bash>`, which v0.2.9 sent back as text and the turn ended. The fold applies only when it
+  names exactly one declared tool. With `bash` and `Bash` both declared, `BASH` is not guessed, and an exact name always
+  wins.
+- A `</think>` right after closing inline code or a code fence ends the thinking. v0.2.9 took it for a quoted tag, so the
+  answer and its tool call stayed in the reasoning and nothing ran (Strata #8084). This is Strata main's rule with
+  Niko1221/Strata#8249 and a fix for a code span that ends in a space.
+- A reply that ends on the first characters of a closing tag (`\n</` after its calls) does not show them as text.
+
+The tests are in `engine-q35/serve_tests/`. Copy them into the taught checkout's `serve/` and run them there:
+
+```bash
+cp engine-q35/serve_tests/test_*.py "$STRATA/serve/"
+(cd "$STRATA" && .venv/bin/python -m unittest serve.test_tool_name_case serve.test_parser_think_end_quotes \
+  serve.test_closing_tag_stub serve.test_parser_other_families)
+```
+
 ## A DFlash 2 drafter beside the MTP layer (`FNX_DFLASH2`, off by default)
 
 `FNX_DFLASH2=<gguf>` in the profile's `env` loads the DFlash2 drafter trained for this model

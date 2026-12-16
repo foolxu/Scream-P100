@@ -323,10 +323,12 @@ struct Input {
         eof = true;
         cv.notify_one();
     }
-    // the next line and its request number (0: not a request): waiting for one when wait, else only if one is there
-    bool next(std::string& line, long& n, bool wait = true) {
+    // the next line and its request number (0: not a request): waiting for one when wait (at most wait_ms when that is >= 0), else
+    // only if one is there
+    bool next(std::string& line, long& n, bool wait = true, int wait_ms = -1) {
         std::unique_lock<std::mutex> lk(mu);
-        if (wait) cv.wait(lk, [&] { return !lines.empty() || eof; });
+        if (wait && wait_ms >= 0) cv.wait_for(lk, std::chrono::milliseconds(wait_ms), [&] { return !lines.empty() || eof; });
+        else if (wait) cv.wait(lk, [&] { return !lines.empty() || eof; });
         if (lines.empty()) return false;
         line = std::move(lines.front().first);
         n = lines.front().second;
@@ -658,7 +660,7 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
     const bool bdrafts = nbatch > 1 && e.batch_drafts() && (a.spec > 0 || a.lookup > 0) &&
                          [] { const char* v = std::getenv("Q4E_BATCH_DRAFTS"); return !(v && std::string(v) == "0"); }();
     o.say("INFO engine=q4e version=0.1 spec=" + std::to_string(a.spec) + " lookup=" + std::to_string(a.lookup) +
-          " conversation_cache_mib=0 logit_bias=1" + (nbatch > 1 ? " batch_slots=" + std::to_string(nbatch) : "") +
+          " conversation_cache_mib=" + std::to_string(e.conversation_cache_mib()) + " logit_bias=1" + (nbatch > 1 ? " batch_slots=" + std::to_string(nbatch) : "") +
           (e.info().empty() ? "" : " " + e.info()));
     // ---- batch slots: BGEN reads a prompt into a slot, answers its first token (T, DONE, BADM <slot> 1 when it goes on); the
     // decoding slots then share windows, a token each (BT <slot> <id>), until BDONE <slot> <produced> <finish> <ms> 0 0 <rounds>
@@ -673,12 +675,29 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
         std::vector<int> ctx;   // with drafts: the conversation (prompt lookup's), cur last
         long offered = 0, accepted = 0;
         double tried[2][16] = {}, stood[2][16] = {};   // per draft position, decayed: [0] the draft layer's, [1] lookups'
+        bool full = false;      // its engine slot is full and no larger one is free yet: held (no windows) until one is
+        Clock::time_point full_t0;
     };
     std::vector<BSlot> bs((size_t) std::max(nbatch, 0));
     auto slot_stopped = [&](int i) { return inp->bstopped(i, bs[(size_t) i].seq) || inp->stop_upto.load() == bs[(size_t) i].seq; };
+    // a held slot (full) that has room again (e.batch_grow: moved to a larger engine slot) goes on
+    auto resume_full = [&] {
+        for (int i = 0; i < nbatch; ++i) {
+            BSlot& x = bs[(size_t) i];
+            if (!x.decoding || !x.full || slot_stopped(i)) continue;
+            if (e.batch_grow(i) == 1) {
+                x.full = false;
+                std::fprintf(stderr, "q4e serve: slot %d goes on after %.0f ms held (its slot was full)\n", i, ms_since(x.full_t0));
+            }
+        }
+    };
+    // a slot that steps in the next window (held ones wait; a stopped one is ended there)
     auto any_decoding = [&] {
-        for (const BSlot& x : bs)
-            if (x.decoding) return true;
+        resume_full();
+        for (int i = 0; i < nbatch; ++i) {
+            const BSlot& x = bs[(size_t) i];
+            if (x.decoding && (!x.full || slot_stopped(i))) return true;
+        }
         return false;
     };
     auto finish_slot = [&](int i, Finish f) {
@@ -687,12 +706,15 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
         std::snprintf(buf, sizeof buf, "BDONE %d %d %s %.1f %ld %ld %d", i, x.produced, finish_name(f), ms_since(x.t0), x.accepted, x.offered,
                       x.rounds);
         o.say(buf);
-        x.decoding = false;
+        x.decoding = false, x.full = false;
         x.pk.reset();
         e.batch_end(i);
         std::fprintf(stderr, "q4e serve: slot %d done: %d tokens in %.0f ms (%s), %d windows, drafts %ld of %ld%s\n", i, x.produced, ms_since(x.t0),
                      finish_name(f), x.rounds, x.accepted, x.offered, x.pk ? ", from the logits" : "");
     };
+    // a full engine slot (10 Dec): the engine moves the conversation to a larger one (e.batch_grow), else it is held until one is
+    // free (Q4E_SLOT_FULL=end: its reply ends there, "length", as before)
+    static const bool hold_full = [] { const char* v = std::getenv("Q4E_SLOT_FULL"); return !(v && std::string(v) == "end"); }();
     // a token of slot i's: false when its reply ends with it
     auto slot_put = [&](int i, int t) {
         BSlot& x = bs[(size_t) i];
@@ -700,7 +722,16 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
         ++x.produced;
         if (x.r.s.penalizes()) x.recent.push_back(t);
         if (e.is_eos(t)) return finish_slot(i, Finish::stop), false;
-        if (x.produced >= x.r.max_new || e.batch_room(i) < 2) return finish_slot(i, Finish::length), false;
+        if (x.produced >= x.r.max_new) return finish_slot(i, Finish::length), false;
+        if (!x.full && e.batch_room(i) < 2) {
+            const int g = e.batch_grow(i);
+            if (g < 0 || (g == 0 && !hold_full)) return finish_slot(i, Finish::length), false;
+            if (g == 0) {
+                x.full = true, x.full_t0 = Clock::now();
+                std::fprintf(stderr, "q4e serve: slot %d held: its engine slot is full (%d tokens written); it goes on when a larger one "
+                                     "is free\n", i, x.produced);
+            }
+        }
         x.cur = t;
         if (bdrafts) x.ctx.push_back(t);
         return true;
@@ -708,8 +739,13 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
     // ---- drafts in the batch slots' windows (e.batch_drafts()): each greedy slot's drafts from prompt lookup (when it matched
     // Q4E_LOOKUP_MIN tokens) or the draft layer, as many as the plan expects to pay: each further draft's chance to stand (the
     // slot's record a position, decayed; priors 0.75 / 0.8) against what one row more costs the window (e.batch_ms) and, for the
-    // draft layer's second draft on, a chain step (Q4E_BATCH_CHAIN_MS, 1.5, once for all slots). A sampled slot has none
+    // draft layer's second draft on, a chain step (Q4E_BATCH_CHAIN_MS, 1.5, once for all slots). A sampled slot drafts too (10 Dec;
+    // before, it had none: Hermes' agents wrote ~90 tok/s alone in a slot against ~115 in the one-conversation path) when the
+    // engine keeps every row's logits (batch_drafts_sampled; Q4E_BATCH_DRAFTS_SAMPLED=0: none, as before): its own pick a row,
+    // as generate() does
     static const double chain_ms = [] { const char* v = std::getenv("Q4E_BATCH_CHAIN_MS"); return v ? std::atof(v) : 1.5; }();
+    static const bool sampled_drafts = [] { const char* v = std::getenv("Q4E_BATCH_DRAFTS_SAMPLED"); return !(v && std::string(v) == "0"); }() &&
+                                       e.batch_drafts_sampled();
     static const int lk_min = [] { const char* v = std::getenv("Q4E_LOOKUP_MIN"); return v ? std::atoi(v) : 6; }();
     static const bool bprof = [] { const char* v = std::getenv("Q4E_BATCH_PROF"); return v && std::string(v) == "1"; }();
     long bwin = 0;   // the batched windows (each 16th explores: a draft past the plan, the draft layer)
@@ -725,7 +761,7 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
             BSlot& x = bs[(size_t) lanes[(size_t) i]];
             cur[(size_t) i] = x.cur;
             const int room = std::min({W - 1, x.r.max_new - x.produced - 1, e.batch_room(lanes[(size_t) i]) - 2});
-            if (x.pk || room <= 0) continue;
+            if ((x.pk && !sampled_drafts) || room <= 0) continue;
             int m = 0;
             if (a.lookup > 0) lk[(size_t) i] = lookup_drafts(x.ctx, std::min(room, a.lookup), 3, 16, &m);
             if (!lk[(size_t) i].empty() && (m >= lk_min || a.spec <= 0)) src[(size_t) i] = 1, avail[(size_t) i] = (int) lk[(size_t) i].size();
@@ -808,12 +844,34 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
         e.batch_verify(lanes.data(), rows.data(), n, toks.data(), next.data(), fold);
         const double vms = ms_since(tv);
         std::vector<int> nxt((size_t) n);
+        std::vector<char> off_greedy((size_t) n, 0);   // a sampled slot goes on with another token than its row's greedy one
         for (int i = 0, o = 0; i < n; ++i) {
             BSlot& x = bs[(size_t) lanes[(size_t) i]];
             const std::vector<int>& di = d[(size_t) i];
             int acc = 0;
             if (x.pk) {
-                nxt[(size_t) i] = x.pk->pick(e.batch_logits(lanes[(size_t) i]), x.recent);
+                // the request's own pick a row, each draft standing while the pick is that draft: the same picks in the same order
+                // as one token a window, so a seeded reply is the same with drafts or without (as generate())
+                const bool pen = x.r.s.penalizes() && !di.empty();
+                std::vector<int> seen;
+                if (pen) seen = x.recent;
+                for (;; ++acc) {
+                    const float* lg = acc == 0 ? e.batch_logits(lanes[(size_t) i]) : e.batch_logits_row(lanes[(size_t) i], acc);
+                    if (!lg) throw std::runtime_error("q4e serve: no logits for a sampled slot's draft row");
+                    const int t = x.pk->pick(lg, pen ? seen : x.recent);
+                    if (acc < (int) di.size() && t == di[(size_t) acc]) {
+                        if (pen) seen.push_back(t);
+                        continue;
+                    }
+                    nxt[(size_t) i] = t;
+                    break;
+                }
+                for (int j = 0; j < acc; ++j)   // an accepted draft that ends the reply: nothing after it
+                    if (e.is_eos(di[(size_t) j])) {
+                        acc = j + 1;
+                        break;
+                    }
+                off_greedy[(size_t) i] = nxt[(size_t) i] != next[(size_t) (o + acc)];
             } else {
                 while (acc < (int) di.size() && next[(size_t) (o + acc)] == di[(size_t) acc]) ++acc;
                 for (int j = 0; j < acc; ++j)   // an accepted draft that ends the reply: nothing after it
@@ -834,6 +892,8 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
             o += rows[(size_t) i];
         }
         e.batch_commit(lanes.data(), n, keep.data());
+        for (int i = 0; i < n; ++i)
+            if (off_greedy[(size_t) i]) e.batch_drop_draft(lanes[(size_t) i]);
         if (bprof) {
             std::string per;
             for (int i = 0; i < n; ++i)
@@ -850,14 +910,17 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
             if (go) slot_put(lanes[(size_t) i], nxt[(size_t) i]);
         }
     };
-    auto decode_step = [&] {
+    // live: between a prompt read's chunks (the slots whose conversation sits in an extra engine slot, batch_live)
+    auto decode_step = [&](bool live = false) {
         std::vector<int> rows, toks;
         for (int i = 0; i < nbatch; ++i) {
             if (!bs[(size_t) i].decoding) continue;
+            if (live && !e.batch_live(i)) continue;
             if (slot_stopped(i)) {
                 finish_slot(i, Finish::cancel);
                 continue;
             }
+            if (bs[(size_t) i].full) continue;   // held: its slot is full (resume_full)
             rows.push_back(i), toks.push_back(bs[(size_t) i].cur);
         }
         if (rows.empty()) return;
@@ -896,9 +959,34 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
         int kept = 0, read = 0;
         auto last_pp = Clock::now() - std::chrono::hours(1);
         int first = -1;
+        // the other slots write between the read's chunks (12 Dec 2026, after LianHe-BI/dual-mi50-strata-x99): after every
+        // Q4E_READ_SLICE_MS of reading (1500) their windows for up to Q4E_READ_TURN_MS (500; 0: none, the read alone as before)
+        static const double slice_ms = [] { const char* v = std::getenv("Q4E_READ_SLICE_MS"); return v ? std::atof(v) : 1500.0; }();
+        static const double turn_ms = [] { const char* v = std::getenv("Q4E_READ_TURN_MS"); return v ? std::atof(v) : 500.0; }();
+        auto slice_t0 = Clock::now();
+        double paused_ms = 0;
+        int turns = 0, turn_windows = 0;
         try {
             e.set_images(r.with_rows(e.image_width()));   // the prompt's pictures for the slot the read takes
             first = e.batch_read(i, r.ids.data(), total, kept, [&](int done) {
+                if (turn_ms > 0 && e.batch_interleave_ok() && ms_since(slice_t0) >= slice_ms) {
+                    bool any = false;
+                    for (int j = 0; j < nbatch; ++j) any = any || (j != i && bs[(size_t) j].decoding && !bs[(size_t) j].full && e.batch_live(j));
+                    if (any) {
+                        e.batch_sync();   // the read's chunk in flight ends first (its time is the read's)
+                        const auto u0 = Clock::now();
+                        for (;;) {
+                            bool live = false;
+                            for (int j = 0; j < nbatch; ++j) live = live || (j != i && bs[(size_t) j].decoding && !bs[(size_t) j].full && e.batch_live(j));
+                            if (!live || ms_since(u0) >= turn_ms) break;
+                            decode_step(true);
+                            ++turn_windows;
+                        }
+                        paused_ms += ms_since(u0);
+                        ++turns;
+                    }
+                    slice_t0 = Clock::now();
+                }
                 read = done;
                 if (done >= total - kept || ms_since(last_pp) >= PP_EVERY_MS) {
                     last_pp = Clock::now();
@@ -915,6 +1003,9 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
             return;
         }
         const double prompt_ms = ms_since(t0);
+        if (turns)
+            std::fprintf(stderr, "q4e serve: slot %d's read let the other slots write %d times (%d windows, %.0f of its %.0f ms)\n", i, turns,
+                         turn_windows, paused_ms, prompt_ms);
         if (first < 0) {
             if (inp->yielded(i, seq)) o.say("YIELDED " + std::to_string(i) + " " + std::to_string(kept + read));
             std::snprintf(buf, sizeof buf, "DONE 0 %d %.1f 0.0 cancel 0 0 %d", kept + read, prompt_ms, kept);
@@ -942,7 +1033,7 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
             e.batch_end(i);
             return;
         }
-        x.decoding = true, x.produced = 1, x.cur = tok, x.rounds = 0, x.t0 = t1;
+        x.decoding = true, x.full = false, x.produced = 1, x.cur = tok, x.rounds = 0, x.t0 = t1;
         x.offered = x.accepted = 0;
         for (int s = 0; s < 2; ++s)
             for (int j = 0; j < 16; ++j) x.tried[s][j] = x.stood[s][j] = 0.0;
@@ -960,9 +1051,11 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
     std::string line;
     long seq = 0;
     for (;;) {
-        // requests first; the decoding slots' window when none is waiting
+        // requests first; the decoding slots' window when none is waiting (held slots only: a look every 50 ms, a BSTOP wakes no one)
         const bool busy = any_decoding();
-        if (!inp->next(line, seq, !busy)) {
+        bool held = false;
+        for (const BSlot& x : bs) held = held || (x.decoding && x.full);
+        if (!inp->next(line, seq, !busy, held ? 50 : -1)) {
             if (inp->closed()) return 0;
             try {
                 decode_step();

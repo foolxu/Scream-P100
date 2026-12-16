@@ -4,7 +4,9 @@
 Each test starts the mock with its own settings and talks to it on stdin/stdout as Strata's server does: the handshake,
 greedy replies, max_new, drafts (prompt lookup, the draft layer) that leave the reply unchanged, sampling with a seed (the
 same with and without drafts), logit_bias, the conversation reuse (RESUME) through the recurrent states' copies, STOP while
-writing and while reading, a STOP that came before a request line, refused lines, QUIT and the end of stdin.
+writing and while reading, a STOP that came before a request line, refused lines, QUIT and the end of stdin. With --batch
+(BGEN): sampled slots that draft and answer as alone, a slot that fills and goes on in slot 0 (or changes places with
+slot 0's conversation), and extra slots of different sizes taken smallest first.
 Plain Python 3, no packages. MOCK defaults to engine-q4e/build/q4e-mock (serve/build_mock.sh builds it)."""
 import os
 import queue
@@ -341,6 +343,147 @@ def quit_and_end_of_input():
     while not lines or lines[-1] is not None:
         lines.append(e.line())
     assert [x.split()[5] for x in lines[:-1] if x.startswith("DONE")] == ["stop", "length"], lines
+
+
+class Batch:
+    """--batch: BGEN requests and every slot's tokens as its BT lines come (any slot's, in any order)"""
+
+    def __init__(self, e):
+        self.e, self.toks, self.done, self.errs = e, {}, {}, []
+
+    def pump(self):
+        line = self.e.line(timeout=30.0)
+        assert line is not None, "the engine ended"
+        f = line.split()
+        if f[0] == "BT":
+            self.toks[int(f[1])].append(int(f[2]))
+        elif f[0] == "BDONE":   # produced, finish, ms, accepted, offered, rounds
+            self.done[int(f[1])] = f[2:]
+        elif f[0] == "ERR":
+            self.errs.append(line)
+        return f
+
+    def bgen(self, slot, ids, max_new=100, keys=""):
+        """-> True when the slot goes on decoding after its first token"""
+        self.e.send(f"BGEN {slot} {max_new}{' ' + keys if keys else ''} {','.join(map(str, ids))}")
+        self.toks[slot] = []
+        while True:
+            f = self.pump()
+            if f[0] == "T":
+                self.toks[slot].append(int(f[1]))
+            elif f[0] == "BADM":
+                return f[2] == "1"
+            elif f[0] == "ERR":
+                raise AssertionError(" ".join(f))
+
+    def until(self, cond):
+        while not cond():
+            self.pump()
+
+
+def events(path):
+    import json
+    return [json.loads(x) for x in open(path)] if Path(path).exists() else []
+
+
+@test
+def batch_sampled_slots_draft():
+    # 10 Dec: a sampled conversation in a slot drafts too (before, only greedy ones did): its own pick a row, so the reply is
+    # the one it gets alone with the same seed, with drafts or without
+    s = script(TMP / "b1.txt", [([5, 6], long_reply(200)), ([7, 8], long_reply(180)[::-1])])
+    e = Engine(["--lookup", "15", "--spec", "4"], Q4E_MOCK_SCRIPT=s)
+    want = {0: e.gen([1, 5, 6], max_new=120, keys="temperature=1.0 seed=7")[0],
+            1: e.gen([2, 7, 8], max_new=120, keys="temperature=1.0 seed=9")[0]}
+    e.close()
+    assert want[0] != long_reply(200)[:120]   # (sampled: not the greedy reply)
+    for args, env in ((["--lookup", "15", "--spec", "4"], {}), (["--lookup", "15", "--spec", "4"], {"Q4E_BATCH_DRAFTS_SAMPLED": "0"}),
+                      ([], {})):
+        e = Engine(args + ["--batch", "3"], Q4E_MOCK_SCRIPT=s, Q4E_MOCK_TOKEN_MS=1, **env)
+        b = Batch(e)
+        assert b.bgen(0, [1, 5, 6], 120, "temperature=1.0 seed=7")
+        assert b.bgen(1, [2, 7, 8], 120, "temperature=1.0 seed=9")
+        b.until(lambda: len(b.done) == 2)
+        for i in (0, 1):
+            assert b.toks[i] == want[i], (args, env, i, b.toks[i][:12], want[i][:12])
+            accepted = int(b.done[i][3])
+            if args and not env:
+                assert accepted > 0, ("a sampled slot drafts", b.done[i])
+            else:
+                assert accepted == 0, (args, env, b.done[i])
+        assert not b.errs, b.errs
+        e.close()
+
+
+@test
+def batch_full_slot_goes_on():
+    # 10 Dec: a conversation that fills its extra slot is held until engine slot 0 is free and then goes on there (before, its
+    # reply ended: length); Q4E_SLOT_FULL=end keeps the old way
+    a_reply, b_reply = [3000 + i for i in range(300)], [4000 + i for i in range(150)]
+    s = script(TMP / "b2.txt", [([5, 6], a_reply), ([7, 8], b_reply)])
+    for mode in ("hold", "end"):
+        log = TMP / f"b2-{mode}.log"
+        env = dict(Q4E_MOCK_SCRIPT=s, Q4E_MOCK_TOKEN_MS=2, Q4E_MOCK_SLOT_CTX="64", Q4E_SLOT_SPARE=16, Q4E_MOCK_LOG=str(log))
+        if mode == "end":
+            env["Q4E_SLOT_FULL"] = "end"
+        e = Engine(["--batch", "3"], **env)
+        b = Batch(e)
+        assert b.bgen(0, [1, 5, 6], 400)
+        b.until(lambda: len(b.toks[0]) >= 100)   # slot 0's conversation is too long for a slot of 64: the next prompt goes to one
+        assert b.bgen(1, [2, 7, 8], 400)
+        b.until(lambda: len(b.done) == 2)
+        assert b.toks[0] == a_reply + [EOS] and b.done[0][1] == "stop", b.done
+        if mode == "hold":
+            assert b.toks[1] == b_reply + [EOS] and b.done[1][1] == "stop", (len(b.toks[1]), b.done[1])
+            assert any(ev["ev"] == "move" and ev["to"] == 0 and ev["slot"] == 1 for ev in events(log)), "slot 1 went on in engine slot 0"
+        else:
+            assert b.done[1][1] == "length" and len(b.toks[1]) < 64 and b.toks[1] == b_reply[:len(b.toks[1])], b.done[1]
+        assert not b.errs, b.errs
+        e.close()
+
+
+@test
+def batch_full_slot_swaps_with_slot_0():
+    # the conversation in engine slot 0 fits the full slot with room to spare: the two change places, both go on
+    a_reply, b_reply = [3000 + i for i in range(200)], [4000 + i for i in range(120)]
+    s = script(TMP / "b3.txt", [([5, 6], a_reply), ([7, 8], b_reply)])
+    log = TMP / "b3.log"
+    e = Engine(["--batch", "2"], Q4E_MOCK_SCRIPT=s, Q4E_MOCK_TOKEN_MS=5, Q4E_MOCK_SLOT_CTX="64", Q4E_SLOT_SPARE=16, Q4E_MOCK_LOG=str(log))
+    b = Batch(e)
+    assert b.bgen(0, [1, 5, 6], 400)
+    b.until(lambda: len(b.toks[0]) >= 34)   # ~37 positions: it moves to the slot of 64 with 16 to spare, the next prompt is read in 0
+    assert b.bgen(1, [2, 7, 8], 400)
+    b.until(lambda: len(b.done) == 2)
+    assert b.toks[0] == a_reply + [EOS] and b.toks[1] == b_reply + [EOS], (len(b.toks[0]), len(b.toks[1]), b.done)
+    ev = events(log)
+    assert any(x["ev"] == "move" and x["from"] == 0 and x["to"] == 1 for x in ev), "slot 0's conversation moved out for the read"
+    assert any(x["ev"] == "swap" for x in ev), [x for x in ev if x["ev"] != "bwin"]
+    assert not b.errs, b.errs
+    e.close()
+
+
+@test
+def batch_slot_sizes_best_fit():
+    # Q4E_SLOT_CTX-like sizes a slot (the mock's Q4E_MOCK_SLOT_CTX): a short prompt read beside slot 0's conversation goes to the
+    # smallest slot that takes it with room to spare, so the large one stays free for a long conversation
+    a_reply, b_reply, c_reply = [3000 + i for i in range(60)], [4000 + i for i in range(300)], [5000 + i for i in range(40)]
+    s = script(TMP / "b4.txt", [([5, 6], a_reply), ([7, 8], b_reply), ([9, 9], c_reply)])
+    log = TMP / "b4.log"
+    e = Engine(["--batch", "3"], Q4E_MOCK_SCRIPT=s, Q4E_MOCK_TOKEN_MS=3, Q4E_MOCK_SLOT_CTX="512,96", Q4E_SLOT_SPARE=32,
+               Q4E_MOCK_LOG=str(log))
+    b = Batch(e)
+    assert b.bgen(0, [1, 5, 6], 400)
+    b.until(lambda: len(b.toks[0]) >= 10)
+    assert b.bgen(1, [2, 7, 8], 400)   # slot 0's ~13 positions fit both free slots: the one of 96 takes them, 512's stays free
+    moves = [x for x in events(log) if x["ev"] == "move"]
+    assert moves and moves[-1]["from"] == 0 and moves[-1]["to"] == 2 and moves[-1]["slot"] == 0, moves
+    b.until(lambda: 0 in b.done and len(b.toks[1]) >= 150)
+    assert b.bgen(2, [3, 9, 9], 400)   # slot 0's ~153 positions: only the slot of 512 takes them with 32 to spare
+    moves = [x for x in events(log) if x["ev"] == "move"]
+    assert moves[-1]["from"] == 0 and moves[-1]["to"] == 1 and moves[-1]["slot"] == 1, moves
+    b.until(lambda: len(b.done) == 3)
+    assert b.toks[0] == a_reply + [EOS] and b.toks[1] == b_reply + [EOS] and b.toks[2] == c_reply + [EOS]
+    assert not b.errs, b.errs
+    e.close()
 
 
 def main():

@@ -23,6 +23,9 @@
 #   bash setup.sh /data/edge0 --model edge0                   # Edge0's Edge0-145B-NVFP4 (README, "Edge0-145B")
 #   bash setup.sh /data/qwen4-35b --model qwen4_35b           # Qwen4-35B-A3B (Unsloth's UD-Q4_K_XL) on q4e, our own engine:
 #                                                             # profile.json four chats at once, profile-one.json one chat (docs/Q4E.md)
+#   bash setup.sh /data/qwen4-35b-q5 --model qwen4_35b --quant q5_k_xl            # Unsloth's UD-Q5_K_XL on q4e (docs/Q4E.md, "Other weights")
+#   bash setup.sh /data/qwen4-35b-abl --model qwen4_35b --quant abliterated --models /data/qwen4-35b/models   # SC117's abliterated UD-Q4_K_XL
+#   bash setup.sh /data/qwen4-35b-q3 --model qwen4_35b --quant q3_k_xl --models /data/qwen4-35b/models   # Unsloth's UD-Q3_K_XL (smaller cards)
 #   bash setup.sh /data/qwen4-35b-split --models /data/qwen4-35b/models --model qwen4_35b --engine split   # the same on strata-split-2 (docs/QWEN4-35B.md)
 #   bash setup.sh /data/flash-next-coder --models /data/flash-next/models --coder   # the Coder's experts only (README, "Coder")
 #   bash setup.sh /data/flash-next-q4-fast --models /data/flash-next-q4/models --model q4_k_xl --fast   # the fast UD-Q4_K_XL, lossy
@@ -38,6 +41,13 @@
 #   --engine E       for --model qwen4_35b: q4e (default), our own engine (two configs: profile.json four chats at once,
 #                    profile-one.json one chat that reads faster; docs/Q4E.md); split: strata-split-2 (run 'MODEL=q35 bash
 #                    build.sh' first; docs/QWEN4-35B.md). The other models: split only
+#   --quant Q        for --model qwen4_35b on q4e (docs/Q4E.md, "Other weights"): q4_k_xl (default), Unsloth's UD-Q4_K_XL;
+#                    q5_k_xl, Unsloth's UD-Q5_K_XL (43 GB; one conversation, and on two 16 GB cards 262,144 positions:
+#                    its weights leave ~1.7 GB a card; not measurably better than UD-Q4_K_XL); abliterated,
+#                    SC117's abliterated UD-Q4_K_XL (refusals removed from 78 dense tensors; its second shard is Unsloth's
+#                    UD-Q4_K_XL's, so with that file in --models it is hard-linked, not downloaded; the q4_k_xl profiles);
+#                    q3_k_xl, Unsloth's UD-Q3_K_XL (19.4 GB; gate/up experts in IQ3_S and IQ4_XS: 5.4 GB smaller than
+#                    UD-Q4_K_XL, lossy against it; its second shard is UD-Q4_K_XL's too, hard-linked the same way)
 #   --models DIR     the model files somewhere else (for example already downloaded); missing ones are downloaded there
 #   --strata DIR     an existing Strata checkout at v0.2.9 instead of DATA/strata-v0.2.9
 #   --no-pictures    no projector download, no encoder build, a profile without pictures
@@ -83,6 +93,10 @@ EDGE0=https://huggingface.co/Edge0/Edge0-145B-NVFP4/resolve/cf9b3679e7da201a658a
 # Qwen4-35B-A3B: unsloth's revision with Qwen's MTP update of 7 Dec 2026 (only the draft layer's bytes are new; a first shard of the
 # release before it, 85a51187, is updated in place below)
 QWEN4=https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-Q4_K_XL
+# --quant q5_k_xl / abliterated (12 Dec 2026): Unsloth's UD-Q5_K_XL, and SC117's abliteration of UD-Q4_K_XL (both with the MTP update)
+QWEN4_Q5=https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q5_K_XL
+QWEN4_ABL=https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/resolve/4506910f25535c114bb2139213518677e6c1335e/UD-Q4_K_XL
+QWEN4_Q3=https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q3_K_XL
 IQ3_S=(Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf)
 Q4_K_XL=(Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf Qwen3.8-Flash-Next-UD-Q4_K_XL-00002-of-00004.gguf
          Qwen3.8-Flash-Next-UD-Q4_K_XL-00003-of-00004.gguf Qwen3.8-Flash-Next-UD-Q4_K_XL-00004-of-00004.gguf)
@@ -90,12 +104,18 @@ Q4_K_XL=(Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf Qwen3.8-Flash-Next-UD
 # lookup table is the IQ3_S's second shard (the same table)
 EDGE0_FILES=(edge0-145b/model-skeleton.gguf edge0-145b/experts.bin edge0-145b/latent_dense_q8.bin edge0-145b/labels.bin)
 QWEN4_FILES=(Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf)
+QWEN4_Q5_FILES=(Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf)
+QWEN4_ABL_FILES=(Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00001-of-00002.gguf Qwen4-35B-A3B-abliterated-UD-Q4_K_XL-00002-of-00002.gguf)
+QWEN4_Q3_FILES=(Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf)
 MMPROJ=mmproj-Qwen3.8-Flash-Next-BF16.gguf   # ISTA-DASLab's projector, also for UD-Q4_K_XL and Edge0 (ours runs it with all three)
 QWEN4_MMPROJ=mmproj-F16.gguf   # Unsloth's projector, from Qwen4-35B-A3B's repository (the revision of QWEN4)
 declare -A SIZE=([${IQ3_S[0]}]=54817524224 [${IQ3_S[1]}]=28800138432
                  [${Q4_K_XL[0]}]=10946618 [${Q4_K_XL[1]}]=49720539552 [${Q4_K_XL[2]}]=32803030176 [${Q4_K_XL[3]}]=28800138432
                  [${EDGE0_FILES[0]}]=5991569248 [${EDGE0_FILES[1]}]=47563800576 [${EDGE0_FILES[2]}]=3743416320 [${EDGE0_FILES[3]}]=98304
                  [${QWEN4_FILES[0]}]=24719106144 [${QWEN4_FILES[1]}]=11520258240
+                 [${QWEN4_Q5_FILES[0]}]=27838636640 [${QWEN4_Q5_FILES[1]}]=15360344256
+                 [${QWEN4_ABL_FILES[0]}]=24719106144 [${QWEN4_ABL_FILES[1]}]=11520258240
+                 [${QWEN4_Q3_FILES[0]}]=19360743520 [${QWEN4_Q3_FILES[1]}]=11520258240
                  [$MMPROJ]=907543008 [$QWEN4_MMPROJ]=899283200)
 declare -A SHA=([${IQ3_S[0]}]=4c1eb2ceb4915e1192f4f386021897bde56a97f40a0bb78bb86465e0f7d2aca3
                 [${IQ3_S[1]}]=316b46f3a2dbd68c900f43136ab9449f9dcc3725dfd8c794847c204bc161e113
@@ -109,18 +129,26 @@ declare -A SHA=([${IQ3_S[0]}]=4c1eb2ceb4915e1192f4f386021897bde56a97f40a0bb78bb8
                 [${EDGE0_FILES[3]}]=ce9b4a20b92c5c866e65d84a3884c104986522471cf11cc5f797a153affbcc06
                 [${QWEN4_FILES[0]}]=df7f699db92f4950ec820c89925eb40d912ea6a4c3f0388610b37ffe8a9421e6
                 [${QWEN4_FILES[1]}]=419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4
+                [${QWEN4_Q5_FILES[0]}]=22db74d363c3e30d1c5d6aee2a73cecbf845cb4d072119bafe2b942cd26639a3
+                [${QWEN4_Q5_FILES[1]}]=936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e
+                [${QWEN4_ABL_FILES[0]}]=a61b69570bf33ed81ba1b6c43e634df5c3c89bcb9ac954b3b2c5f81b2060eb7d
+                [${QWEN4_ABL_FILES[1]}]=419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4
+                [${QWEN4_Q3_FILES[0]}]=8f74f0d5a9dda914c5dc2046249002d529cdbb84155559514921779d68b61810
+                [${QWEN4_Q3_FILES[1]}]=419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4
                 [$MMPROJ]=b1a82259702816a5330d7bd7607cd9676b11780e79ff7348c21103ff3ce49bd0
                 [$QWEN4_MMPROJ]=3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6)
 
-[ $# -ge 1 ] && [ "${1#-}" = "$1" ] || die "usage: bash setup.sh DATA [--model iq3_s|q4_k_xl|edge0|qwen4_35b] [--engine split|q4e] [--models DIR] [--strata DIR] [--no-pictures] [--pictures-gpu] [--cpu-experts] [--route-prior X] [--ram 96|64|32] [--coder] [--fast] [--gpu A,B] [--check]"
+[ $# -ge 1 ] && [ "${1#-}" = "$1" ] || die "usage: bash setup.sh DATA [--model iq3_s|q4_k_xl|edge0|qwen4_35b] [--engine split|q4e] [--quant q4_k_xl|q5_k_xl|q3_k_xl|abliterated] [--models DIR] [--strata DIR] [--no-pictures] [--pictures-gpu] [--cpu-experts] [--route-prior X] [--ram 96|64|32] [--coder] [--fast] [--gpu A,B] [--check]"
 DATA=$1
 shift
-MODEL=iq3_s ENGINE= MODELS='' STRATA='' PICTURES=1 PICTURES_GPU=0 CPU_EXPERTS=0 PRIOR=0 RAM=96 RAM_SET=0 CODER=0 FAST=0 CHECK=0 GPU=''
+MODEL=iq3_s ENGINE= QUANT=q4_k_xl MODELS='' STRATA='' PICTURES=1 PICTURES_GPU=0 CPU_EXPERTS=0 PRIOR=0 RAM=96 RAM_SET=0 CODER=0 FAST=0 CHECK=0 GPU=''
 while [ $# -gt 0 ]; do
   case "$1" in
     --model) MODEL=${2:?--model iq3_s, q4_k_xl, edge0 or qwen4_35b}
              case "$MODEL" in iq3_s|q4_k_xl|edge0|qwen4_35b) ;; *) die "--model: iq3_s, q4_k_xl, edge0 or qwen4_35b" ;; esac; shift 2 ;;
     --engine) ENGINE=${2:?--engine split or q4e}; case "$ENGINE" in split|q4e) ;; *) die "--engine: split or q4e" ;; esac; shift 2 ;;
+    --quant) QUANT=${2:?--quant q4_k_xl, q5_k_xl, q3_k_xl or abliterated}
+             case "$QUANT" in q4_k_xl|q5_k_xl|q3_k_xl|abliterated) ;; *) die "--quant: q4_k_xl, q5_k_xl, q3_k_xl or abliterated" ;; esac; shift 2 ;;
     --models) MODELS=${2:?--models DIR}; shift 2 ;;
     --strata) STRATA=${2:?--strata DIR}; shift 2 ;;
     --no-pictures) PICTURES=0; shift ;;
@@ -151,6 +179,7 @@ if [ -z "$ENGINE" ]; then   # Qwen4-35B-A3B runs on q4e unless --engine split; t
   if [ "$MODEL" = qwen4_35b ]; then ENGINE=q4e; else ENGINE=split; fi
 fi
 [ "$ENGINE" = split ] || [ "$MODEL" = qwen4_35b ] || die "--engine q4e: only with --model qwen4_35b"
+[ "$QUANT" = q4_k_xl ] || { [ "$MODEL" = qwen4_35b ] && [ "$ENGINE" = q4e ]; } || die "--quant: with --model qwen4_35b on q4e only"
 if [ "$MODEL" = qwen4_35b ]; then   # one profile, measured as it is (docs/QWEN4-35B.md)
   [ "$RAM_SET$PICTURES_GPU$CPU_EXPERTS$CODER$FAST" = 00000 ] && [ "$PRIOR" = 0 ] ||
     die "--model qwen4_35b: one profile only (no --ram, --pictures-gpu, --cpu-experts, --coder, --fast, --route-prior)"
@@ -175,11 +204,19 @@ for f in "${IQ3_S[@]}"; do URL[$f]=$ISTA/IQ3_S/$f; done   # the shards sit in th
 for f in "${Q4_K_XL[@]}"; do URL[$f]=$UNSLOTH/$f; done
 for f in "${EDGE0_FILES[@]}"; do URL[$f]=$EDGE0/${f#edge0-145b/}; done
 for f in "${QWEN4_FILES[@]}"; do URL[$f]=$QWEN4/$f; done
+for f in "${QWEN4_Q5_FILES[@]}"; do URL[$f]=$QWEN4_Q5/$f; done
+for f in "${QWEN4_ABL_FILES[@]}"; do URL[$f]=$QWEN4_ABL/$f; done
+for f in "${QWEN4_Q3_FILES[@]}"; do URL[$f]=$QWEN4_Q3/$f; done
 case $MODEL in
   iq3_s) NEEDED=("${IQ3_S[@]}") ;;
   q4_k_xl) NEEDED=("${Q4_K_XL[@]}") ;;
   edge0) NEEDED=("${EDGE0_FILES[@]}" "${IQ3_S[1]}") ;;   # the skeleton first: the tokenizer comes from it
-  qwen4_35b) NEEDED=("${QWEN4_FILES[@]}") ;;
+  qwen4_35b) case $QUANT in
+               q4_k_xl) NEEDED=("${QWEN4_FILES[@]}") ;;
+               q5_k_xl) NEEDED=("${QWEN4_Q5_FILES[@]}") ;;
+               abliterated) NEEDED=("${QWEN4_ABL_FILES[@]}") ;;
+               q3_k_xl) NEEDED=("${QWEN4_Q3_FILES[@]}") ;;
+             esac ;;
 esac
 NEXTN=0   # the draft layer inside the model's GGUF (Qwen4-35B-A3B's blk.40), not prepared from Qwen's checkpoint
 [ "$MODEL" = qwen4_35b ] && NEXTN=1
@@ -312,11 +349,15 @@ if strata_ok; then
   [ "$head" = "$STRATA_COMMIT" ] || die "$STRATA is at $head, not Strata $STRATA_TAG ($STRATA_COMMIT)"
 fi
 # Qwen4-35B-A3B's chat template and reasoning-effort words in Strata's server (engine-q35/serve_qwen4.py: behind the config's
-# "family": "qwen4", so the same checkout still serves Flash-Next as before), its pre-tokenizer in the picture encoder,
-# logit_bias in q4e's batch slots, and a batch read refused for room waits instead of a 503
+# "family": "qwen4", so the same checkout still serves Flash-Next as before), its tool calls and think ends in the parser,
+# its pre-tokenizer in the picture encoder, logit_bias in q4e's batch slots, and a batch read refused for room waits
+# instead of a 503 (since 10 Dec a second at a try, the control lines given back: "a try a" marks it; a checkout taught on
+# 8 Dec is upgraded)
 if [ "$MODEL" = qwen4_35b ]; then
-  if grep -qs EFFORT_QWEN4 "$STRATA/serve/frontend.py" && grep -qs 'v = "qwen35"' "$STRATA/tools/vision/gguf_meta.h" &&
-     grep -qs 'get("engine") != "q4e"' "$STRATA/serve/logit_bias.py" && grep -qs "has nowhere to go" "$STRATA/serve/server.py"; then
+  if grep -qs EFFORT_QWEN4 "$STRATA/serve/frontend.py" && grep -qs _QWEN4_PARSER "$STRATA/serve/frontend.py" &&
+     grep -qs 'v = "qwen35"' "$STRATA/tools/vision/gguf_meta.h" &&
+     grep -qs 'get("engine") != "q4e"' "$STRATA/serve/logit_bias.py" &&
+     grep -qs "instead of a 503 after 6 tries: a try a" "$STRATA/serve/server.py"; then
     ok "Strata's server knows Qwen4"
   elif [ "$CHECK" = 1 ]; then
     todo "teach Strata's server Qwen4's template (engine-q35/serve_qwen4.py)"
@@ -360,7 +401,16 @@ qwen4_mtp_update() {
   rm -f "$p.mtp"
   if [ -f "$MODELS/.verified" ]; then sed -i "/^$f /d" "$MODELS/.verified"; fi   # checked whole again below
 }
-[ "$MODEL" = qwen4_35b ] && qwen4_mtp_update
+[ "$MODEL" = qwen4_35b ] && [ "$QUANT" = q4_k_xl ] && qwen4_mtp_update
+# SC117's second shard and UD-Q3_K_XL's are Unsloth's UD-Q4_K_XL's, byte for byte (the same SHA-256): a hard link (or a copy)
+# instead of 11.5 GB
+if [ "$MODEL" = qwen4_35b ] && [ "$CHECK" = 0 ] && { [ "$QUANT" = abliterated ] || [ "$QUANT" = q3_k_xl ]; }; then
+  a=$MODELS/${QWEN4_FILES[1]} b=$MODELS/${NEEDED[1]}
+  if [ ! -e "$b" ] && [ -f "$a" ] && [ "$(stat -L -c %s "$a")" = "${SIZE[${QWEN4_FILES[1]}]}" ]; then
+    ln "$a" "$b" 2>/dev/null || cp "$a" "$b"
+    say "${NEEDED[1]}: Unsloth's ${QWEN4_FILES[1]} (the same bytes; checked below)"
+  fi
+fi
 for f in "${NEEDED[@]}"; do
   p=$MODELS/$f
   if [ -f "$p" ] && [ "$(stat -L -c %s "$p")" = "${SIZE[$f]}" ] && verified "$f"; then
@@ -494,11 +544,12 @@ else
   [ "$NEXTN" = 1 ] && mtp=nextn
   python3 "$HERE/profile/fill_profile.py" --models "$MODELS" --mtp "$mtp" --tokenizer "$PREP/tokenizer" \
     ${vis[@]+"${vis[@]}"} ${coder[@]+"${coder[@]}"} --logs "$DATA/logs" --model "$MODEL" --route-prior "$PRIOR" --ram "$RAM" \
-    --gpu "$GPU_LIST" --exe "$EXE" --engine "$ENGINE" --out "$CFG"
-  # q4e: also the one-chat config (one conversation at a time, the read in chunks of 4096; docs/Q4E.md, "One chat or four")
-  if [ "$ENGINE" = q4e ] && [ ! -f "$DATA/profile-one.json" ]; then
+    --gpu "$GPU_LIST" --exe "$EXE" --engine "$ENGINE" --quant "$QUANT" --out "$CFG"
+  # q4e: also the one-chat config (one conversation at a time, the read in chunks of 4096; docs/Q4E.md, "One chat or four");
+  # UD-Q5_K_XL's profile.json is one chat already
+  if [ "$ENGINE" = q4e ] && [ "$QUANT" != q5_k_xl ] && [ ! -f "$DATA/profile-one.json" ]; then
     python3 "$HERE/profile/fill_profile.py" --models "$MODELS" --mtp "$mtp" --tokenizer "$PREP/tokenizer" ${vis[@]+"${vis[@]}"} \
-      --logs "$DATA/logs" --model "$MODEL" --gpu "$GPU_LIST" --exe "$EXE" --engine q4e --one-chat --out "$DATA/profile-one.json"
+      --logs "$DATA/logs" --model "$MODEL" --gpu "$GPU_LIST" --exe "$EXE" --engine q4e --quant "$QUANT" --one-chat --out "$DATA/profile-one.json"
   fi
 fi
 CFG1=$DATA/profile-one.json

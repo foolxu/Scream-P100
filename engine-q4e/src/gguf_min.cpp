@@ -25,6 +25,10 @@ GTypeInfo gtype_info(uint32_t t) {
         case G_BF16: return {1, 2};
         case G_I32: return {1, 4};
         case G_Q4_0: return {32, 18};
+        case G_Q5_0: return {32, 22};   // ggml-org's PLE table
+        case G_Q5_1: return {32, 24};   // Unsloth's UD-Q5_K_XL PLE table
+        case G_IQ3_S: return {256, 110};   // Unsloth's UD-Q3_K_XL gate/up experts (layers 0-23)
+        case G_IQ4_XS: return {256, 136};   // and layers 24-39
         case G_Q8_0: return {32, 34};
         case G_Q4_K: return {256, 144};
         case G_Q5_K: return {256, 176};
@@ -103,6 +107,8 @@ GgufMin::GgufMin(const std::string& first) {
             load(p, false);
         }
     }
+    // Q4E_EXTRA_GGUF: one more file, for the tensors the model lacks (ggml-org ships the MTP layer as mtp-Qwen4-35B-A3B-*.gguf)
+    if (const char* x = std::getenv("Q4E_EXTRA_GGUF")) load(x, false, true);
 }
 
 GgufMin::~GgufMin() {
@@ -112,7 +118,7 @@ GgufMin::~GgufMin() {
     }
 }
 
-void GgufMin::load(const std::string& path, bool meta) {
+void GgufMin::load(const std::string& path, bool meta, bool extra) {
     Map m;
     m.fd = open(path.c_str(), O_RDONLY);
     if (m.fd < 0) throw std::runtime_error("gguf_min: cannot open " + path);
@@ -222,7 +228,7 @@ void GgufMin::load(const std::string& path, bool meta) {
             if (data0 + offs[k] + x.nbytes > hi) throw std::runtime_error("gguf_min: tensor " + x.name + " runs past the MTP run");
             x.data = blob + (data0 + offs[k] - lo);
         }
-        tensors_[x.name] = x;
+        if (!extra || !tensors_.count(x.name)) tensors_[x.name] = x;   // an extra GGUF never overrides the model
     }
 }
 

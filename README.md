@@ -92,6 +92,19 @@ The rest of this page is mostly about `strata-split-2`.
 
 ## ✨ Highlights
 
+- 🆕 **UD-Q5_K_XL to 262k on two 16 GB cards, more K/V on the cards for every Qwen4 weight (12 Dec 2026, evening):** q4e now
+  stores Q6_K experts without their 14-byte pad (the same bits): UD-Q5_K_XL leaves 1.66 GB a card instead of 1.28, so
+  `--quant q5_k_xl` sets up one chat of **262,144** positions (was 24,576), and UD-Q4_K_XL's four-chat config keeps 35,200
+  positions on the cards instead of 21,792 (writing right after a 36k read 121.6 → 127.7). UD-Q5_K_XL's Q6_K token table now
+  feeds the MTP fold too: its fresh writing **156.5** (was 146.4), code edits **305 / 321**. UD-Q3_K_XL's four-chat config
+  reads in chunks of 4096: a 36k read **1,820** tok/s (1,727). [Numbers](docs/Q4E.md#other-weights-ud-q3_k_xl-ud-q5_k_xl-and-an-abliterated-ud-q4_k_xl).
+- 🆕 **UD-Q3_K_XL on q4e (12 Dec 2026):** `setup.sh --model qwen4_35b --quant q3_k_xl`. New IQ3_S / IQ4_XS expert kernels; 5.4 GB
+  smaller, so 270k positions of K/V stay on the cards instead of ~46k: writing right after a 36k read **137** tok/s against
+  UD-Q4_K_XL's 122, fresh writing 153 against 151, code edits ~4 % slower. [Numbers](docs/Q4E.md#other-weights-ud-q3_k_xl-ud-q5_k_xl-and-an-abliterated-ud-q4_k_xl).
+- 🆕 **More Qwen4-35B-A3B weights on q4e (12 Dec 2026):** `setup.sh --model qwen4_35b --quant q5_k_xl` sets up Unsloth's
+  UD-Q5_K_XL, `--quant abliterated` SC117's abliterated UD-Q4_K_XL (no refusals; the same speed, context and configs as
+  UD-Q4_K_XL). UD-Q5_K_XL is not measurably better on two 16 GB cards: the same perplexity on English and code
+  (its context and speed: the entry above). [Numbers](docs/Q4E.md#other-weights-ud-q3_k_xl-ud-q5_k_xl-and-an-abliterated-ud-q4_k_xl).
 - 🆕 **q4e is Qwen4-35B-A3B's engine (8 Dec 2026):** our own engine, written from scratch, now what `setup.sh` sets up for
   Qwen4-35B-A3B, in two configs: one chat at a time, or four at once. At 125 W a card against `strata-split-2`'s build for it:
   fresh writing **155.7** (151.5), code edits **300 / 312** (272 / 281), reading a 36k prompt **1,889** with one chat
@@ -316,7 +329,13 @@ with the MTP layer before it ([docs/Q4E.md](docs/Q4E.md#numbers-8-dec-2026-125-w
   rows costs.
 - **Each conversation drafts for itself:** the model's MTP layer runs over every row right after the window, and prompt
   lookup reads each conversation's own text. A planner prices every draft against what a row more costs and keeps the
-  drafts that pay (with four fresh answers it drops the MTP layer: rows cost more than its drafts bring).
+  drafts that pay (with four fresh answers it drops the MTP layer: rows cost more than its drafts bring). Since 10 Dec 2026
+  sampled conversations (temperature above 0: chat apps, agents) draft too, each draft standing while the request's own pick
+  is that draft, so a seeded reply is the same with drafts or without.
+- **Long conversations side by side (10 Dec 2026):** the extra slots can differ in size (`Q4E_SLOT_CTX=32768,8192` in the
+  four-chat config), a conversation that moves goes to the smallest slot with room to grow, a prompt for an extra slot is
+  read in slot 0's fast chunks while slot 0's own conversation waits parked for a moment, and a conversation that fills its
+  slot goes on in slot 0 (or the two change places) instead of its reply ending there.
 - **Conversations come back fast:** each one is parked in host memory before its slot is reused, and every prompt as read, so
   a chat's next turn or a prompt sent again reads only what is new (a 1,443-token prompt sent again: 33 ms).
 - **Every speedup keeps the bits.** The 7-8 Dec ones (the read's mixers split between the cards, empty expert groups
@@ -326,8 +345,9 @@ with the MTP layer before it ([docs/Q4E.md](docs/Q4E.md#numbers-8-dec-2026-125-w
 - **Two-socket boards:** `run.sh` starts the server under `numactl --interleave=all` when the machine has more than one NUMA
   node ([why](docs/Q4E.md#two-socket-boards)).
 - **Pictures:** read as on `strata-split-2` (the same encoder; [details](docs/Q4E.md#pictures)).
-- **Limits:** in the four-chat config one conversation can be 768k long, the other three 8,192 tokens each on 16 GB cards (a
-  short prompt that comes while a longer one is writing is read by the windows, which can change its first tokens a little);
+- **Limits:** in the four-chat config one conversation can be 768k long, the others 32,768, 8,192 and 8,192 tokens on 16 GB
+  cards (two conversations longer than 32k take turns; a short prompt that comes while a longer one is writing can be read
+  by the windows, which can change its first tokens a little);
   one conversation writes a little slower than on `strata-split-2` right after a long read (129 against 133) and at
   137k (116 against 124); everywhere else it is as fast or faster.
 
@@ -487,6 +507,24 @@ settles. What has and has not been tested is in [Known limitations](docs/GUIDE.m
 Our scripts and docs refer to sections as *(README, "Section")*. Those sections are now in [docs/GUIDE.md](docs/GUIDE.md).
 
 ## 📰 News
+
+- **11 Dec 2026:** 🔁 **q4e no longer reads a whole prompt again after a thinking cut.** Strata's server ends the thinking at
+  its budget and sends the prompt again with the thinking and a wrap-up; q4e goes back to the checkpoint at the prompt's end
+  and reads only the rest. A prompt that came back from the parked ones (the same prompt sent again) had no such checkpoint,
+  and a conversation in slot 0 that shared the prompt without one was taken over the parked prompt: both read the whole
+  prompt again. A 14.8k prompt, 1,500 tokens greedy: 19.2 s (79 tok/s after the first token) → **10.8 s (142 tok/s)**, the
+  same answers; the same prompt sampled after another one: 20.4 → 12.0 s. [Details](docs/Q4E.md#a-prompt-read-again-11-dec-2026).
+- **10 Dec 2026:** 🤝 **Two agents at once on q4e.** An agent harness's two subagents (prompts of 10k-40k tokens, sampled) ran
+  one after the other: the second one's prompt fit no extra slot of 8,192 positions, Strata's server gave up after ~2
+  minutes and the agent got an empty stream, and a sampled conversation in a slot took no drafts. Now the extra slots can
+  differ in size (the four-chat config: 32,768, 8,192, 8,192), a prompt for an extra slot is read in slot 0's chunks
+  (slot 0's own conversation parked for the moment: an 8.9k prompt in 5.5 s instead of ~31 s), a conversation that fills its
+  slot goes on in slot 0 instead of its reply ending, sampled conversations draft in the slots (88 → 118-141 tok/s alone in
+  a slot), and Strata's server waits up to ~40 minutes for a slot, a try a second (`setup.sh` upgrades a checkout taught
+  before). Two 14k prompts 15 s apart, 2,500 tokens each, at 125 W: the second's first token after 8.0 s instead of 28.1,
+  both done in 53.6 s instead of 71.5; greedy answers the same, token for token. A `profile.json` written before keeps
+  its slots: delete it (or set `"Q4E_SLOT_CTX": "32768,8192"` and `"Q4E_KV_KEEP_TIER_MIB": "1400"`) to get the new ones.
+  [Details](docs/Q4E.md#two-agents-at-once-10-dec-2026).
 
 - **8 Dec 2026:** 🆕 **q4e becomes Qwen4-35B-A3B's engine, in two configs.** `setup.sh --model qwen4_35b` now sets it up on
   q4e (`bash engine-q4e/build.sh` first) and writes two configs: `profile.json`, four chats at once, and `profile-one.json`,

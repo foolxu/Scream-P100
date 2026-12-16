@@ -70,6 +70,84 @@ With Strata's own batching the fresh answers part from the ones they get alone a
 give each row the same sums in every window size. q4e's do. At 185 W a card (7 Dec) q4e did 185.8 / 221.9 fresh and 280.7 /
 307.2 edits; Strata 168.3 / 199.2 and 248.9 / 229.6.
 
+### Two agents at once (10 Dec 2026)
+
+An agent harness ([Hermes Agent](https://github.com/NousResearch/hermes-agent)) running two subagents on q4e: each step a
+prompt of 10k-40k tokens, sampled (temperature 0.7). Before 10 Dec the second agent's prompt fit no extra slot of 8,192
+positions, so it waited until the first one's reply ended; Strata's server gave up after ~2 minutes and the agent got an
+empty stream. A sampled conversation in a slot also took no drafts. Through Strata's server, 125 W a card, two prompts of
+14,768 and 13,298 tokens, the second sent 15 s after the first, 2,500 tokens each (`e2e` plan `hermes2`):
+
+| | before (8,192 a slot) | after (32,768, 8,192, 8,192) |
+|---|---:|---:|
+| the second prompt's first token | 28.1 s after it was sent | **8.0 s** |
+| both replies done | 71.5 s | **53.6 s** |
+| a sampled conversation writing alone in a slot | 88 tok/s (no drafts) | **118-141 tok/s** |
+| the two writing together | one at a time | **~160 tok/s** in all |
+| greedy answers | | the same, token for token |
+
+- An 8,862-token prompt for an extra slot, read while a 15,492-position conversation wrote in slot 0: **5.5 s** through slot
+  0's chunks (that conversation parked meanwhile); the windows take ~3.5 ms a token (~31 s).
+- A conversation that filled its slot of 12,288 positions after 3,425 tokens was held 14.7 s, went on in slot 0 when the
+  other reply ended, and wrote all 5,000 tokens; another one that filled it changed places with a 4,507-position
+  conversation in slot 0 at once.
+- Strata's server cuts a reply at its thinking budget and sends it again with the wrap-up text. A conversation that drafts
+  can have committed a few tokens more than the server keeps; q4e then goes back to its last checkpoint and reads the
+  thinking again (~1-2 s at a cut), as one conversation alone with drafts already did.
+
+### A prompt read again (11 Dec 2026)
+
+Strata's server ends a reply's thinking at its budget (with `max_tokens` set, a share of it) and sends the prompt again
+with the thinking so far and a wrap-up. q4e keeps what the new prompt shares with the conversation: all of it when the
+cut fell where q4e stood, else it goes back to the checkpoint it took just before the prompt's last token (a hybrid model
+cannot go back without one) and reads the thinking again (~1,000 tokens, 0.7 s). Before 11 Dec two cases read the whole
+prompt again instead:
+
+- A prompt that came back from the parked ones (the same prompt sent again after another conversation) is read from its
+  last token on, and q4e took a checkpoint only when it read more than that one token.
+- A conversation in slot 0 that shared the prompt but held no checkpoint there (the last cut's resubmission) was taken
+  over the parked prompt, though slot 0 could keep nothing of it.
+
+Now the last token read alone checkpoints when there is none before it, and slot 0's conversation counts only what it
+can keep. Through Strata's server, 125 W, a 14,768-token prompt, 1,500 tokens (cut at ~990), the four-chat config:
+
+| | before | after |
+|---|---:|---:|
+| greedy, the prompt back from the parked ones | 19.2 s (79 tok/s after the first token): 15,774 read again in 9.1 s | **10.8 s (142 tok/s)**: 1,007 in 0.8 s |
+| the same, a second time | 19.0 s (80 tok/s) | **10.0 s (152 tok/s)** |
+| sampled (0.7), slot 0 holding the last cut's resubmission | 20.4 s, first token after 8.7 s | **12.0 s**, first token after 0.3 s |
+| answers (greedy and seeded) | | the same, character for character |
+
+### Two agents' long conversations parked (11 Dec 2026, evening)
+
+Two Hermes agents at once with conversations past 32k (a main agent at 60-100k, a delegated one at 130-150k) both run in
+slot 0, turn about: each turn parks the other agent's conversation in host memory and brings its own back. The pool of
+parked conversations (`Q4E_PARK_MIB` a card, ~15 KB a token) was first fit, oldest out. A growing conversation parks a
+little more each turn than the gap its last turn left, so the pool threw out the other agent's conversation though both
+fitted in it together. In ten minutes of production, 7 of the main agent's 9 prompts were read again whole (60-80k
+tokens, 35-49 s each), and the delegated agent's 145k once (128k read again, 78 s).
+
+Now, when no gap fits, the pool is compacted if the room is there in all (a memmove a card, a thread each). When it is
+not, a parked conversation's older forms go first (one that shares at least 90 % of itself with the conversation parked
+now: the turn it goes on from), then the oldest. A prompt parked as read (up to `Q4E_PARK_PROMPT_MAX`) is never an older
+form: when a reply does not come back as the model wrote it, the next prompt goes on from that prompt only.
+
+`bench/two_agents.py`: two agents, each a system prompt, one task and a tool that returns the next lines of a source file
+(500 and 380 lines a call), the replies sent back as they came (reasoning included), 8 turns each, one at a time, greedy,
+`max_tokens` 1500 (agent B's replies reach the thinking budget, so its next prompt goes on from the turn's prompt only, in
+every run alike). Through Strata's server, 125 W a card, the four-chat config, the conversations growing to 73k and 55k:
+
+| | before | after |
+|---|---:|---:|
+| pool 1,600 MiB a card: prompt tokens read again | 434,273 | **275,175** |
+| the same: the 16 calls | 333.5 s | **240.9 s** |
+| pool 6,000 MiB a card (nothing thrown out that is needed) | | 132,872 tokens, 163.8 s |
+| a compaction | | 0.1-0.3 s (1.5 GB a card), 0.8-1.3 s (a full 6 GB) |
+| replies (greedy, reasoning too) | | the same, character for character, in every call that kept as much |
+
+Our server runs `Q4E_PARK_MIB=6000` (12 GB of page-locked memory for two cards, ~420k tokens parked); the default stays
+4000 for 64 GB machines.
+
 ## The MTP update of 7 Dec
 
 On 7 Dec 2026 Qwen updated Qwen4-35B-A3B's MTP (draft) layer and Unsloth uploaded the GGUFs again (revision `400b9113`). In
@@ -105,14 +183,37 @@ either layer; only how many drafts stand changes.
     costs the window (measured as it runs), up to the full window. It is made twice, with the MTP layer and its run after the
     window, and with prompt lookup only and no MTP run (with four conversations the MTP layer does not pay); the one with
     more tokens a millisecond is taken.
+  - A sampled conversation (temperature above 0, what chat apps and agents send) drafts too (since 10 Dec 2026): its own pick
+    a row, each draft standing while the pick is that draft, as one conversation alone does. The same picks in the same order
+    as one token a window, so a seeded reply is the same with drafts or without. Before, only greedy conversations drafted in
+    the slots.
 - **Slots.** Slot 0 holds up to 786,432 positions (its K/V in two tiers: every position in host memory, a cache of blocks on
-  the cards). On 16 GB cards the other three hold 8,192 positions each, on the cards. A prompt is read in slot 0 by the
-  chunked read; the conversation there moves to a free slot first. When slot 0's conversation is too long to move, the new
-  prompt is read in a free slot by the windows instead (slower, but the others keep writing).
+  the cards). The extra slots hold their K/V on the cards, each its own size (`Q4E_SLOT_CTX`, a list since 10 Dec 2026: on
+  16 GB cards the four-chat config has one of 32,768 positions and two of 8,192). A prompt is read in slot 0 by the chunked
+  read; the conversation there moves to a free slot first: the smallest that holds it with 2,048 positions to spare
+  (`Q4E_SLOT_SPARE`), so the large one stays free for a long conversation. When slot 0's conversation is too long to move,
+  the new prompt is read in a free slot by the windows instead (slower, but the others keep writing).
+- **A slot that fills** (since 10 Dec 2026; before, its reply ended there with `length`, an agent's step cut short): its
+  conversation goes on in slot 0 when slot 0 is free; or, when slot 0's conversation fits the full slot with room to spare,
+  the two change places (the full one is parked and brought back into slot 0, slot 0's moves over); else it is held, writing
+  nothing, until slot 0 is free (`Q4E_SLOT_FULL=end`: its reply ends, as before).
 - **Parked conversations.** A conversation is copied to page-locked host memory (4 GB a card) before anything writes over its
   slot, and so is every prompt as read up to its last token: a prompt sent again, or a conversation's next turn, reads only
   what is new (a 1,443-token prompt sent again: 33 ms).
 - A single conversation left alone goes back to the single-conversation path (Strata's server does this), with its full drafts.
+- **A long prompt read beside writing conversations** (since 12 Dec 2026, after the 8K pieces of
+  [LianHe-BI/dual-mi50-strata-x99](https://github.com/LianHe-BI/dual-mi50-strata-x99)): a prompt read in slot 0's chunks lets the
+  conversations writing in the extra slots take windows between its chunks, `Q4E_READ_TURN_MS` (500) after every
+  `Q4E_READ_SLICE_MS` (1500) of reading. Before, they waited for the whole read. The read's state is untouched (its chunk in
+  flight ends first, its buffers are its own), so every answer is the one it gets without it. A conversation that fills its
+  slot meanwhile waits for the read's end (slot 0 is taken). Through Strata's server (125 W, the four-chat config): A writes
+  3,500 tokens greedy, B sends a 54,820-token prompt 6 s later, both texts the same in every run:
+
+  | `Q4E_READ_TURN_MS` | 0 (as before) | 500 | 1000 |
+  |---|---:|---:|---:|
+  | A's longest pause | 32.4 s | 3.3 s | 2.4 s |
+  | A's windows during B's read | 0 | 431 | 878 |
+  | B's first token | 32.8 s | 44.1 s | 45.3 s |
 
 ## Correctness
 
@@ -154,10 +255,10 @@ bash run.sh /data/qwen4-35b --config /data/qwen4-35b/profile-one.json   # or one
 
 - `--models /data/qwen4-35b/models` shares the model files with a `strata-split-2` setup.
 - `setup.sh` writes `profile.json` from `profile/qwen4-35b-q4e-768k.template.json` (and `profile-one.json`,
-  below): 786,432 positions, `--batch 4` with extra slots of 8,192 positions, the MTP drafter (`--mtp nextn`, its layer is
-  in the GGUF), prompt lookup up to 15 tokens.
-- For larger extra slots, give up some of slot 0's cache on the cards: `Q4E_SLOT_CTX` (the engine says at load how many slots
-  of that size fit, and lowers the count if they do not).
+  below): 786,432 positions, `--batch 4` with extra slots of 32,768, 8,192 and 8,192 positions (since 10 Dec 2026; 8,192
+  each before), the MTP drafter (`--mtp nextn`, its layer is in the GGUF), prompt lookup up to 15 tokens.
+- For larger extra slots, give up some of slot 0's cache on the cards: `Q4E_SLOT_CTX` (one size, or a list from slot 1 on;
+  the engine says at load how many slots fit, and drops the last ones if they do not).
 
 ### One chat or four
 
@@ -174,27 +275,146 @@ Measured served (8 Dec, 125 W, two runs each, tok/s): reading 36k **1,888 / 1,88
 (+6 %); fresh writing 155.7 / 155.7 against 155.7 / 155.7, edits 300.0 / 312.2 and 299.5 / 312.0 against 300.2 / 312.5 and
 299.2 / 312.6, writing after the 36k read 129.3 / 129.0 against 129.4 / 129.2: the same.
 
+### ggml-org's GGUF
+
+Besides Unsloth's UD-Q4_K_XL, the engine loads ggml-org's `Qwen4-35B-A3B-Q4_K_M.gguf`, whose types differ: dense matrices
+in Q4_K, Q6_K or BF16 become Q8_0 at load (each part of a fused matrix from its own type, K-quants with the same `k_to_q8`
+as the MTP layer's), the PLE table in Q5_0 and the token table in Q4_K are read as they are, and adjacent column ranges are
+taken in one piece (its `ssm_out` is Q4_K, in 128-column heads). The MTP layer is a separate file there:
+`Q4E_EXTRA_GGUF=/path/to/mtp-Qwen4-35B-A3B-Q4_K_M.gguf` adds the tensors the model lacks and never replaces one. The fold
+stays off with a token table other than IQ4_NL. Unsloth's file takes none of these paths (its dense matrices are Q8_0, and
+the MTP layer's K-quants go through `k_to_q8` as before), so it loads to the same bytes. Checked on two Titan Xp only, not on
+P100 cards.
+
+### Other weights: UD-Q3_K_XL, UD-Q5_K_XL and an abliterated UD-Q4_K_XL
+
+`setup.sh --model qwen4_35b --quant Q` (and `fill_profile.py --quant Q`) picks the weights:
+
+| `--quant` | Weights | Download | Config |
+|---|---|---|---|
+| `q4_k_xl` (default) | Unsloth's UD-Q4_K_XL | 36 GB | both configs, 786,432 positions |
+| `q3_k_xl` | Unsloth's [UD-Q3_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q3_K_XL) | 19 GB (its second shard is UD-Q4_K_XL's) | both configs, 786,432 positions, **more of them on the cards**; the four-chat config reads in chunks of 4096 |
+| `q5_k_xl` | Unsloth's [UD-Q5_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad/UD-Q5_K_XL) | 43 GB | one chat, **262,144 positions** on 16 GB cards |
+| `abliterated` | SC117's [abliterated UD-Q4_K_XL](https://huggingface.co/SC117/Qwen4-35B-A3B-abliterated-UD-GGUF/tree/4506910f25535c114bb2139213518677e6c1335e/UD-Q4_K_XL) | 25 GB (its second shard is Unsloth's) | both configs, as `q4_k_xl` |
+
+**UD-Q3_K_XL** keeps UD-Q4_K_XL's dense matrices, tables, output head and MTP layer, has Q4_K down experts in every layer,
+and gate/up experts in IQ3_S (layers 0-23) and IQ4_XS (layers 24-39): 5.4 GB less in all. q4e reads both types in its fast
+gate/up kernel and in the prompt read (`engine-q4e/src/q4e_iq.cuh`): IQ3_S superblocks are moved at load from 110 into 112
+bytes so a quarter of one comes in aligned loads, the block puts IQ3_S's grid in shared memory, IQ4_XS's 4-bit values go through
+ggml's 16-entry table with `__byte_perm`, and the read decodes both straight to f16. A window uses 1 row a warp at T = 1 and 2
+above (`Q4E_IQ_RPW`; `Q4E_OFF=iqsmem`: the grid from global memory); every way gives the same bits.
+
+The room it frees goes to the K/V cache on the cards: at load 5.81 GB stay free a card (UD-Q4_K_XL: 3.01 GB), and slot 0 keeps
+270,532 positions on the cards instead of 21,792, so a long conversation reads less from host memory. Measured in one window
+(12 Dec 2026, 125 W a card, the four-chat config, both weights):
+
+| | **UD-Q3_K_XL** | UD-Q4_K_XL |
+|---|---:|---:|
+| Fresh writing | **153.1** | 150.7 |
+| Code edits (Py / Md) | 280.7 / 298.0 | **297.2 / 309.7** |
+| Reading 36k tokens | 1,709 | **1,734** |
+| Writing right after it | **137.1** | 121.6 |
+| A window of 1 / 4 / 16 rows (ms) | 8.32 / 15.96 / 47.87 | 8.38 / 15.93 / 47.02 |
+
+Code edits are ~4 % slower: their windows hold up to 16 rows, and each row decodes the IQ experts again. Quality, against
+UD-Q5_K_XL as above:
+
+| | English | code |
+|---|---|---|
+| UD-Q3_K_XL vs UD-Q5_K_XL, mean KL | 0.036 | 0.026 |
+| same top token | 89.5 % | 96.0 % |
+| perplexity, Q3 / Q4 / Q5 | 5.571 / 5.645 / 5.645 | 2.058 / 2.084 / 2.076 |
+
+Its first tokens match llama.cpp's (the same file on the cards) on 16 of 16 test prompts, greedy agreement median 36 of 64
+(UD-Q4_K_XL: 15 of 16, 22); with MTP 2 it gives its undrafted answers (16 of 16); 12 of PR #26's 12 picture requests answered.
+With these kernels UD-Q4_K_XL's output stays the same bits (32 of 32 files). Pick it for long conversations, and for cards with
+less memory.
+
+Since the evening of 12 Dec, the four-chat config `setup.sh` writes for UD-Q3_K_XL reads in chunks of 4096 as the one-chat config
+does (`Q4E_PF_CHUNK=4096`, `Q4E_KV_KEEP_TIER_MIB=2250`): the room is there, and 191,404 positions still stay on the cards. In one
+window: a 36k read 1,727 → **1,820** tok/s, writing right after it 137.4 / 137.0, fresh writing 155.2, code edits 282.3 / 299.3.
+
+**UD-Q5_K_XL** has types UD-Q4_K_XL does not: a Q6_K token table, a Q5_1 PLE table, a Q8_0 output head and Q6_K gate/up
+experts in 9 layers (and Q6_K down experts in all 41). q4e reads the tables by type and runs the Q8_0 head through the dense
+Q8_0 product. Since 12 Dec evening it keeps Q6_K experts without a pad (`T_Q6_KX` in `engine-q4e/src/q4e_fast.cuh`): a gate/up
+row holds its superblocks' 208 bytes of values and scales, then their 8 half-float `d`; a down expert holds its 2,048 rows of
+208 bytes, then their `d`. Before, every Q6_K superblock was padded from 210 to 224 bytes for 16-byte loads. The sums are the
+same (32 of 32 files for UD-Q5_K_XL and UD-Q4_K_XL, whose 24 Q6_K down layers use it too; `Q4E_OFF=q6x` pads as before), the
+windows as fast or faster (UD-Q5_K_XL T 1 / 16: 8.37 / 45.46 ms against 8.32 / 46.29; UD-Q4_K_XL 8.41 / 46.52 against
+8.41 / 46.99), and UD-Q5_K_XL's weights leave 1.66 GB a card instead of 1.28. Its Q6_K token table also feeds the MTP fold now
+(the MTP layer right after a window, no host step; before, only IQ4_NL tables did): served fresh writing 146.4 → 156.5.
+
+The config `setup.sh` writes for it: one conversation of 262,144 positions in two tiers (`Q4E_PF_CHUNK=1024`,
+`Q4E_KV_KEEP_TIER_MIB=1000`), 37,712 positions on the cards. 524,288 positions do not fit beside the window graphs (~0.28 GB),
+the drafter and the reader; the engine prints where its memory goes at load (`q4e: GB free on the cards after: ...`), and what
+is left once the slots' graphs and the parked pool are in too (`q4e serve: ... MB free on the cards when serving`). On cards
+with more memory, raise `--max-context` in the written config.
+
+Is it worth it? Not on 16 GB cards. Against UD-Q5_K_XL as the reference (llama.cpp's `llama-perplexity` on the CPU,
+`--kl-divergence`, ctx 2,048, ~10k tokens of English prose and ~8k of C++):
+
+| | English | code |
+|---|---|---|
+| UD-Q4_K_XL vs UD-Q5_K_XL, mean KL | 0.028 | 0.019 |
+| same top token | 90.8 % | 96.5 % |
+| perplexity, Q4 / Q5 | 5.6455 / 5.6454 | 2.0843 / 2.0759 |
+
+The perplexities are the same within their error (±0.004 of the ratio). At 125 W a card (12 Dec 2026), the 16 test
+prompts without drafts: 118.7 tok/s (UD-Q4_K_XL 117.9 in the same window), 159 with MTP 2. Served with the config `setup.sh`
+writes (one chat, 262,144 positions, pictures on; 12 Dec evening): fresh writing **156.5** (UD-Q4_K_XL's four-chat config
+155.8), code edits **305.3 / 321.2** (299.4 / 312.1), a 36k read 1,495 (chunks of 1024; 1,751), writing right after it 135.2
+(127.7). With the earlier config of 24,576 positions, 11 of PR #26's 12 picture requests were answered; the twelfth (a picture
+inside a 60k-token prompt) did not fit in 24,576
+positions.
+
+**The abliterated UD-Q4_K_XL** changes 78 of 911 tensors (`ssm_out`, `attn_output`, `ffn_down_shexp` and `ffn_down_exps` in
+layers 8-33) and nothing else: the same 70 metadata keys and chat template, the same types and shapes, nothing after the
+tensors; the MTP layer is Unsloth's updated one. It answers without refusing or adding warnings. Against Unsloth's
+UD-Q4_K_XL, mean KL 0.027 (English) and 0.018 (code), about as far as UD-Q4_K_XL is from UD-Q5_K_XL, with the same
+perplexity within its error. Speed and memory are UD-Q4_K_XL's
+(served with the four-chat config: fresh writing 154.4 against 155.6; code edits 293.5 / 308.3 and a 36k read 1,717 against
+297.4 / 309.3 and 1,749 the night before).
+Removing refusals also removes safeguards: what it writes is the user's responsibility.
+
+Checked on two P100 (12 Dec 2026, 16 prompts, greedy 64, `Q4E_PF=0`): with these changes UD-Q4_K_XL gives the same bits as
+before them (32 of 32 files), UD-Q5_K_XL and the abliterated file the same bits as the builds measured above; with MTP 2 each
+gives its undrafted answers (16 of 16). UD-Q5_K_XL's first tokens match llama.cpp's on 16 of 16 prompts (UD-Q4_K_XL: 15).
+
 ## Settings
 
 | Variable | Default (profile) | What |
 |---|---|---|
 | `--batch N` | 4 | conversations at once (1: one at a time) |
-| `Q4E_SLOT_CTX` | 16384 (8192) | positions of each extra slot |
-| `Q4E_KV_KEEP_TIER_MIB` | 2000 (1500) | card memory left beside K/V with two tiers (the chunked read's) |
+| `--conversation-cache-mib M` | unset (4000 a card) | q4e's conversation cache is the park pool: M above 0 sets its budget a card (the templates pass 0, "leave it alone"; `Q4E_PARK_MIB=0` is how parking is turned off). `Q4E_PARK_MIB` wins when both are set, said once; the INFO line prints the budget in force |
+| `Q4E_SLOT_CTX` | 16384 (32768,8192) | positions of each extra slot: one size for all, or a list from slot 1 on (the last for the rest), each a multiple of 256 |
+| `Q4E_SLOT_SPARE` | 2048 | positions a conversation moving out of slot 0 (or a prompt read in an extra slot) should find free beyond its own; the smallest such slot is taken |
+| `Q4E_SLOT_FULL` | hold | `end`: a conversation that fills its extra slot ends its reply (`length`), as before 10 Dec, instead of going on in slot 0 |
+| `Q4E_READ_SLICE_MS` | 1500 | a prompt read in slot 0's chunks lets the writing conversations in the extra slots take windows after this much reading |
+| `Q4E_READ_TURN_MS` | 500 | how long they take each time (0: the read runs alone, as before 12 Dec) |
+| `Q4E_READ_PARK` | 1 | 0: a prompt for an extra slot (slot 0's conversation too long to move) is always read by the windows, as before 10 Dec, never through slot 0's chunks |
+| `Q4E_BATCH_DRAFTS_SAMPLED` | 1 | 0: sampled conversations in the slots take no drafts, as before 10 Dec |
+| `Q4E_KV_KEEP_TIER_MIB` | 2000 (1400) | card memory left beside K/V with two tiers (the chunked read's) |
 | `Q4E_KV_MIN_CACHE` | 65536 (20480) | the least positions of slot 0's cache on the cards; fewer extra slots if they would make it smaller |
-| `Q4E_PARK_MIB` | 4000 | page-locked host memory a card for parked conversations (0: none) |
+| `Q4E_PARK_MIB` | 4000 | page-locked host memory a card for parked conversations (0: none; ~15 KB a token a card). Full: compacted when the room is there in pieces, else a parked conversation's older forms go first, then the oldest |
 | `Q4E_PARK_MIN` | 256 | shorter conversations are not parked |
 | `Q4E_PARK_PROMPT_MAX` | 32768 | prompts of up to this many positions are parked as read |
 | `Q4E_BATCH_DRAFTS` | 1 | 0: one token a conversation a window, no drafts |
+| `Q4E_EXTRA_GGUF` | none | one more GGUF, for the tensors the model lacks (ggml-org's MTP layer, above) |
 | `Q4E_BATCH_CHAIN_MS` | 1.5 | the plan's price of an MTP chain step |
 | `Q4E_BATCH_PROF` | 0 | 1: each window of several conversations, its plan and ms, on stderr |
 | `Q4E_CTX` | `--max-context` | positions of K/V (a multiple of 256) |
 | `Q4E_KV_KEEP_MIB` | 1500 | card memory left beside K/V when every position fits on the cards |
 | `Q4E_KV_CACHE` | as fits | at most this many positions on the cards (tests) |
+| `Q4E_OFF=q6x` | no pad | Q6_K experts padded to 224 bytes a superblock as before 12 Dec (the same bits; default `T_Q6_KX`: no pad, ~0.4 GB a card less in UD-Q5_K_XL) |
+| `Q4E_CKP_LOAD=0` | at load | the recurrent states' checkpoint (~33 MB a card) taken at the first prompt read's end, as before 13 Dec (issue #56: on a card the K/V and the slots had filled, that allocation failed) |
+| `Q4E_MEMLOG=1` | off | the cards' free memory after a prompt read and after its checkpoint, on stderr |
+| `CUDA_MODULE_LOADING` | `EAGER` | q4e sets `EAGER` unless the environment says otherwise: every kernel's code (~40 MB a card) is on the cards before the K/V cache takes what is left, not loaded during the first prompt read |
 | `Q4E_CKP_EVERY` | 65536 | positions between host checkpoints of a read |
 | `Q4E_PF_CHUNK` | by free memory | the read's chunk (4096 / 3072 / 2048; 2048 with `--batch` above 1) |
 | `Q4E_DRAFT_MIN_P` | 0.6 | the MTP draft gate |
-| `Q4E_XCHG=host` | P2P | exchanges through pinned host memory (for cards without P2P, e.g. passed through to a VM); the MTP layer then runs after each window instead of folded into it, in the four-chat config too (#46) |
+| `Q4E_XCHG=host` | P2P (checked) | exchanges through pinned host memory (for cards without P2P, e.g. passed through to a VM). Since 11 Dec (#49) the chunked read's copies between the cards take the host path too, and since 13 Dec the MTP layer stays folded into the window there too (the fold's argmax rows go through mapped host memory): the same bits. `Q4E_XCHG=p2p`: card to card even where the check finds it slower than host memory |
+| `Q4E_P2P_PROBE=0` | probe | skips both P2P checks: the child process's (below) and the in-process test (#49), where with peer access reported 1 MiB goes each way by copy and by a kernel's stores, and on a mismatch (an IOMMU translating DMA without `iommu=pt` delivers zeros with no CUDA error) the engine exchanges through host memory and says so in the log |
+| `Q4E_P2P_CHECK=0` | check | skips only the child process's check (13 Dec). Before the engine touches CUDA it forks a process that turns peer access on, runs the 1 MiB test and a ping-pong between the cards card to card and through mapped host memory, each with a time limit. A CUDA error, a crash, a hang (`Q4E_P2P_TIMEOUT`, 45 s), zeros or stores that never arrive leave the engine on host memory with the reason in the log, instead of ending or hanging the load; P2P that works but takes over 1.25x host memory's round trip and 1 us more goes through host memory too. `Q4E_P2P_FAKE=crash\|hang\|zeros\|slow` acts out a failure (tests). Our two P100: ~2-4 s more at load |
 
 Every switch below keeps every bit: the same tokens and logits as with all of them off.
 
@@ -247,6 +467,33 @@ one NUMA node and `numactl` is installed (`SCREAM_NUMA=0`: as before). Install i
 Tests that run on the cards: `Q4E_MULTI=n` with `--prompts` decodes n prompts together and writes their tokens, to compare
 with the same prompts alone; `Q4E_MBENCH=5;3,2;2,2,2,2` times windows of those layouts (rows a conversation).
 
+## Parked conversations
+
+A conversation the engine is not reading now goes to host memory instead of being read again. Before a prompt read writes
+over a slot's conversation, the slot's state is copied to a pool of page-locked RAM — a card's worth
+(`Q4E_PARK_MIB`, default 4000 a card, made at the first park: page-locking each one's own took ~125 ms of its ~130) — and
+a prompt that starts with all of a parked conversation's tokens brings it back instead of reading it. Conversations
+shorter than `Q4E_PARK_MIN` (256) are not parked; prompts of up to `Q4E_PARK_PROMPT_MAX` positions (32768) are parked as
+read, at their checkpoint, so the same prompt sent again reads only its last token. When no gap fits, the pool is
+compacted if the room is there in all; when it is not, a conversation's older forms go first, then the oldest, whatever
+its size (since 11 Dec: "Two agents' long conversations parked" above; before, the pool was first fit, oldest out). What a
+conversation costs parked is about 1.8 GB a card per 120k positions, so the default holds roughly two interleaved
+conversations' worth.
+
+Two things we measured that the knobs do not say:
+
+- **Page-locked, so the budget has a wall below free RAM.** The pool is allocated once and never given back, so raising
+  `Q4E_PARK_MIB` trades against every other pinned allocation, not against the page cache. At 24000-30000 a card
+  (~48-60 GB pinned on a 125 GB host, with the K/V tier and the token tables beside it) fresh reads over ~90k positions
+  then failed outright: `out of memory at cudaMalloc` for the checkpoint a read's last chunk allocates on the cards. Two
+  interleaved conversations of ~140k positions each fit in 8000-12000 a card; one conversation's worth fits in the
+  default 4000.
+- **Oldest-first takes the largest first.** A 288k-token conversation, the oldest and the largest in a full pool (63
+  entries, 10.5 GB a card), was the first to go — and the next turn read it from scratch, 183 s, although the host had
+  tens of GB free (measured before 11 Dec; older forms of the conversation being parked now go before it, but past them
+  the oldest still goes first). The pool's size is the main lever: a conversation that must not be thrown out has to
+  stay within reach of one of the cards' slots.
+
 ## Pictures
 
 The profile runs Strata's picture encoder (`strata-vision`, Unsloth's `mmproj-F16.gguf`, on the CPU) as for `strata-split-2`;
@@ -262,12 +509,58 @@ without reasoning, two pictures in one request, a follow-up question, a 1920 x 1
 are the same to the character, the others part after a few tokens, as text does between the two engines. Picture requests
 sent at the same time as others (moved into a slot while writing, read beside another conversation) answered the same as alone.
 
+## Titan Xp (sm_61, 12 GB cards)
+
+`ARCH=sm_61 bash engine-q4e/build.sh` builds q4e for two Titan Xp 12 GB (GP102) and ggml-org's GGUF
+([above](#ggml-orgs-gguf)). That build defines `Q4E_TITAN`, and everything in this section sits behind `#ifdef Q4E_TITAN`:
+the default build compiles the same sources as without it (`unifdef -UQ4E_TITAN` on `q4e.cu`, `q4e_pf.cuh` and
+`q4e_pf_read.cuh` gives them back byte for byte). Checked on one machine only: an X79 board, Xeon E5-2697 v2 (AVX, no AVX2),
+64 GB DDR3, 2 × Titan Xp on PCIe 3.0 x16 (P2P works), driver 580, CUDA 12.9.
+
+- **12 GB instead of 16.** The Q6_K down experts (20 of ggml-org's layers) become Q5_K at load, with a port of llama.cpp's
+  `quantize_row_q5_K_ref` (MIT): 480 MiB less a card, a largest per-layer error of 1.8-3.9 % of max |w| (`Q4E_KEEP_Q6K=1`
+  keeps Q6_K). `Q4E_SNAP_T`: GDN snapshots only for draft windows up to that size; `Q4E_GRAPH_T`: exact graphs only up to
+  that size; the reader's K/V staging in segments of 16,384 positions (32 MiB instead of 128; `-DQ4E_QSA_SEG` through
+  `Q4E_NVFLAGS`); the two-tier K/V threshold follows `Q4E_PF_CHUNK`; `Q4E_NO_MTP_LAYER=1` loads no MTP layer.
+- **The prompt read in f32.** GP102 runs FP16 arithmetic at 1/64 of the f32 rate, and the f16 product read prompts at
+  40 tokens/s. `k_gemm32` is the same tiled product with the weights decoded to f32 and FFMA, its shared memory in two planes of
+  float4 within sm_61's 48 KB: 810-860 tokens/s. `Q4E_PF32=0` goes back to the f16 product, `Q4E_PF32_MOE=1` takes 16-slot
+  expert tiles (+3 %), `Q4E_PF_CFG` picks the dense tile shape. First-token KL against reading the same prompts through the
+  decode windows (6 prompts): 0.025, the f16 reader's 0.030.
+
+The 64k server on 2 × 12 GB (Strata 0.2.29's server, one chat at a time):
+
+```
+Q4E_EXTRA_GGUF=/path/to/mtp-Qwen4-35B-A3B-Q4_K_M.gguf
+Q4E_PF=1 Q4E_PF_CHUNK=512 Q4E_PF_TSKIP=1 Q4E_PF32_MOE=1     # 1,024-token chunks do not fit
+Q4E_KV_CACHE=6144 Q4E_KV_KEEP_MIB=300 Q4E_KV_KEEP_TIER_MIB=300 Q4E_SNAP_T=5 Q4E_GRAPH_T=4
+--native Qwen4-35B-A3B-Q4_K_M.gguf --mtp nextn --draft-vocab draft_vocab_latin.bin --max-context 65536 --spec 3
+--conversation-cache-mib 0
+```
+
+Measured on 11 Dec 2026 (q4e) and 8-9 Dec (the others), same cards and same GGUF, through Strata 0.2.29's server
+(llama-server for llama.cpp), thinking off. Writing: median of six 400-token answers. Energy: CPU package (RAPL) plus both
+cards while writing. Reading: a 17,699-token prompt with a word hidden in it, found by every engine. Coding: twelve Python
+exercises with unit tests, two rounds, temperature 0.2.
+
+| engine (MTP drafting where it has it) | writing, tokens/s | J/token | reading, tokens/s | coding |
+|---|---|---|---|---|
+| llama.cpp b12974 | 45.2 | 6.9 | 1,150 | 21/24 |
+| llama.cpp b12974, MTP | 53.0 | 6.4 | 912 | 20/24 |
+| Strata 0.2.29, MTP | 81.6 | 4.7 | 1,212 | 21/24 |
+| **q4e, `ARCH=sm_61`, MTP 3** | **121.8** | **3.2** | 840 | 20/24 |
+
+Limits: no pictures; prompts read slower than llama.cpp (1,150 tokens/s) and Strata (1,212) on the same cards; Titan Xp
+only (a GTX 1080 Ti's 11 GB will most likely not fit); 64k of context (K/V past 6,144 positions in host memory; 128k does not
+fit, the MTP layer's K/V stays on the cards); Pascal stops at driver 580 and CUDA 12.9.
+
 ## Limits
 
-- With the four-chat config on 16 GB cards, the extra slots hold 8,192 positions each. A short prompt that comes while a long
-  conversation is writing in slot 0 is read in a free extra slot (a 12,200-token conversation writing, two short questions
-  read in 160 ms each and answered alongside it). A fifth conversation, or a second one longer than an extra slot while slot
-  0's is writing, waits: Strata's server retries for about 12 s, then answers 503 "try again".
+- With the four-chat config on 16 GB cards, the extra slots hold 32,768, 8,192 and 8,192 positions. A short prompt that comes
+  while a long conversation is writing in slot 0 is read in a free extra slot (a 12,200-token conversation writing, two short
+  questions read in 160 ms each and answered alongside it). Two conversations longer than the large extra slot take turns:
+  the second one's prompt, or its reply once its slot is full, waits for the first one's reply to end (Strata's server, taught
+  by `setup.sh`, retries for up to ~40 minutes, a try a second). A fifth conversation waits for a free slot.
 - One conversation writes a little slower than on `strata-split-2` right after a long read (129 against 133 tok/s) and at
   137k of context (116 against 124); everywhere else it is as fast or faster.
 - Two cards only.

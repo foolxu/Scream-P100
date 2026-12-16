@@ -73,12 +73,87 @@ __device__ __forceinline__ void q8_dec(const Raw& r, uint4* out) {
     out[3] = make_uint4(cv(r.b.z, d1, 0x4140u), cv(r.b.z, d1, 0x4342u), cv(r.b.w, d1, 0x4140u), cv(r.b.w, d1, 0x4342u));
 }
 
+// IQ3_S / IQ4_XS units (UD-Q3_K_XL's gate/up experts, 12 Dec 2026): k-step j holds 32-value blocks 2 j and 2 j + 1; a unit is
+// values 16 h .. 16 h + 15 of each. IQ4_XS (136-byte superblocks as in the file): c.x d | scales_h, c.y scales_l, a / b the two
+// blocks' 16 qs bytes. IQ3_S (q4e's 112-byte superblocks, q4e_iq.cuh): a the quarter's 16 qs bytes, c.x / c.y its sign bytes, b
+// qh[8] | scales[4] | d. Aligned loads only
+template <int TY>
+__device__ __forceinline__ void iq_load(const uint8_t* __restrict__ b, int j, Raw& r) {
+    if constexpr (TY == T_IQ4_XS) {
+        const uint2 c = __ldg((const uint2*) b);
+        r.c.x = c.x, r.c.y = c.y;
+        const uint8_t* p = b + 8 + 32 * j;
+        const uint2 a0 = __ldg((const uint2*) p), a1 = __ldg((const uint2*) (p + 8));
+        const uint2 b0 = __ldg((const uint2*) (p + 16)), b1 = __ldg((const uint2*) (p + 24));
+        r.a = make_uint4(a0.x, a0.y, a1.x, a1.y);
+        r.b = make_uint4(b0.x, b0.y, b1.x, b1.y);
+    } else {
+        r.a = __ldg((const uint4*) (b + IQ3S_QS + 16 * j));
+        const uint2 sg = __ldg((const uint2*) (b + IQ3S_SG + 8 * j));
+        r.c.x = sg.x, r.c.y = sg.y;
+        r.b = __ldg((const uint4*) (b + IQ3S_QH));
+    }
+}
+// the unit's 32 values to f16 as q8_dec does: int8 values exact in f16, times the block's scale (one rounding of the product)
+template <int TY>
+__device__ __forceinline__ void iq_dec(const Raw& r, int j, int h, uint4* out) {
+    const half2 o = u2h(0x64806480u);   // 1152 = 1024 + 128
+    auto cv = [&](uint32_t w, half2 dd, uint32_t sel) { return h2u(__hmul2(__hsub2(b2h(w ^ 0x80808080u, sel), o), dd)); };
+    if constexpr (TY == T_IQ4_XS) {
+        __half_raw dr;
+        dr.x = (unsigned short) (r.c.x & 0xFFFFu);
+        const float d = __half2float(__half(dr));
+        const uint32_t sh = r.c.x >> 16;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int ib = 2 * j + i;
+            const int ls = (int) (((r.c.y >> (8 * (ib >> 1) + 4 * (ib & 1))) & 0xFu) | (((sh >> (2 * ib)) & 3u) << 4));
+            const half2 dd = dupf(d * (float) (ls - 32));
+            const uint4 w = i ? r.b : r.a;
+            const uint32_t wa[4] = {w.x, w.y, w.z, w.w};
+            uint32_t v[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                uint32_t lo, hi;
+                iq4_lut8(wa[k], lo, hi);
+                v[k] = h ? hi : lo;
+            }
+            out[2 * i] = make_uint4(cv(v[0], dd, 0x4140u), cv(v[0], dd, 0x4342u), cv(v[1], dd, 0x4140u), cv(v[1], dd, 0x4342u));
+            out[2 * i + 1] = make_uint4(cv(v[2], dd, 0x4140u), cv(v[2], dd, 0x4342u), cv(v[3], dd, 0x4140u), cv(v[3], dd, 0x4342u));
+        }
+    } else {   // IQ3_S
+        __half_raw dr;
+        dr.x = (unsigned short) (r.b.w & 0xFFFFu);
+        const float d = __half2float(__half(dr));
+        const uint32_t scb = (r.b.z >> (8 * j)) & 0xFFu;
+        const uint32_t qhw = j < 2 ? r.b.x : r.b.y;
+        const uint32_t qsw[4] = {r.a.x, r.a.y, r.a.z, r.a.w};
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const half2 dd = dupf(d * (float) (1 + 2 * (int) ((scb >> (4 * i)) & 0xFu)));
+            const uint32_t qh = (qhw >> (8 * (2 * (j & 1) + i))) & 0xFFu;
+            const uint32_t w = qsw[2 * i + h], sw = i ? r.c.y : r.c.x;
+#pragma unroll
+            for (int lp = 0; lp < 2; ++lp) {
+                const int l = 2 * h + lp;
+                const uint32_t g1 = iq3_grid(((w >> (16 * lp)) & 0xFFu) | ((qh << (8 - 2 * l)) & 256u));
+                const uint32_t g2 = iq3_grid(((w >> (16 * lp + 8)) & 0xFFu) | ((qh << (7 - 2 * l)) & 256u));
+                const uint32_t sb = (sw >> (8 * l)) & 0xFFu;
+                const uint32_t v1 = iq3_signed(g1, sb), v2 = iq3_signed(g2, sb >> 4);
+                out[2 * i + lp] = make_uint4(cv(v1, dd, 0x4140u), cv(v1, dd, 0x4342u), cv(v2, dd, 0x4140u), cv(v2, dd, 0x4342u));
+            }
+        }
+    }
+}
+
 // K-quant rows (Q6_K padded to 224 bytes, KSB in q4e_fast.cuh): the k-step is quarter j = (k0 / 64) % 4 of superblock k0 / 256
 template <int TY>
-__device__ __forceinline__ void kq_load(const uint8_t* __restrict__ row, int k0, int h, Raw& r) {
+__device__ __forceinline__ void kq_load(const uint8_t* __restrict__ row, int k0, int h, Raw& r, const uint8_t* dq = nullptr) {
     const uint8_t* b = row + (size_t) (k0 >> 8) * KSB<TY>::B;
     const int j = (k0 >> 6) & 3;
-    if constexpr (TY == T_Q4_K) {
+    if constexpr (TY == T_IQ3_S || TY == T_IQ4_XS) {
+        iq_load<TY>(b, j, r);
+    } else if constexpr (TY == T_Q4_K) {
         r.c = __ldg((const uint4*) b);   // d, dmin, the 12 scale bytes
         r.a = __ldg((const uint4*) (b + 16 + 32 * j + 16 * h));
     } else if constexpr (TY == T_Q5_K) {
@@ -91,7 +166,7 @@ __device__ __forceinline__ void kq_load(const uint8_t* __restrict__ row, int k0,
         r.b = __ldg((const uint4*) (b + 64 * n2 + 32 + 16 * h));
         r.c = __ldg((const uint4*) (b + 128 + 32 * n2 + 16 * h));
         const uint8_t* sc = b + 192 + 8 * n2;
-        r.s = (uint32_t) __ldg((const unsigned short*) (b + 208)) | ((uint32_t) __ldg(sc + h + 4 * o) << 16) | ((uint32_t) __ldg(sc + h + 4 * o + 2) << 24);
+        r.s = (uint32_t) __ldg((const unsigned short*) (TY == T_Q6_KX ? dq : b + 208)) | ((uint32_t) __ldg(sc + h + 4 * o) << 16) | ((uint32_t) __ldg(sc + h + 4 * o + 2) << 24);
     }
 }
 // get_scale_min_k4 on the 12 scale bytes held in words c.y, c.z, c.w
@@ -111,7 +186,9 @@ __device__ __forceinline__ void kq_scale_min(const uint4& c, int jj, int& sc, in
 template <int TY>
 __device__ __forceinline__ void kq_dec(const Raw& r, int k0, int h, uint4* out) {
     const uint32_t wa[4] = {r.a.x, r.a.y, r.a.z, r.a.w};
-    if constexpr (TY == T_Q4_K || TY == T_Q5_K) {
+    if constexpr (TY == T_IQ3_S || TY == T_IQ4_XS) {
+        iq_dec<TY>(r, (k0 >> 6) & 3, h, out);
+    } else if constexpr (TY == T_Q4_K || TY == T_Q5_K) {
         const int j = (k0 >> 6) & 3;
         int sc0, m0, sc1, m1;
         kq_scale_min(r.c, 2 * j, sc0, m0);
@@ -278,6 +355,173 @@ __global__ void __launch_bounds__(NT) k_gemm(const P p) {
     p.epi(c, ti * TL, ni * RL, s);
 }
 
+#ifdef Q4E_TITAN
+// ---------------------------------------------------------------- Titan Xp (Dec 9, 2026): the prompt-path product in f32
+// On Titan Xp cards (sm_61) FP16 runs at 1/64 of the f32 rate: k_gemm (HFMA2, weights decoded to f16) and its decoders are the
+// bottleneck of prompt reading. k_gemm32 is the same tiled product with the same P structures (wload, xrow, epi), but with
+// weights decoded to f32 (the byte in the mantissa of 2^23, no I2F), tokens converted to f32 once a step, FFMA in f32 and no
+// fold. Shared memory: each 8-column unit in two planes of 4 floats (a quarter warp's reads on 8 different bank groups, like
+// swz for the f16 uint4s): (BM + BT) x 256 bytes, at most 48 KB on sm_61.
+// The sums are not k_gemm's (f32 from the start instead of f16 in stretches): close tokens, not identical ones.
+
+__device__ __forceinline__ float t32_byte(uint32_t w, int k) {   // byte k of w (0..255) as a float
+    return __uint_as_float(__byte_perm(w, 0x4B000000u, 0x7540u | (uint32_t) k)) - 8388608.f;
+}
+__device__ __forceinline__ float t32_h(uint32_t bits16) {
+    return __half2float(__ushort_as_half((unsigned short) (bits16 & 0xFFFFu)));
+}
+// Q8_0: o[0..15] the step's columns 16 h .. 16 h + 15 (block 0), o[16..31] columns 32 + 16 h .. (block 1)
+__device__ __forceinline__ void q8_dec32(const Raw& r, float* o) {
+    const float d0 = t32_h(r.s), d1 = t32_h(r.s >> 16);
+    const uint32_t wa[4] = {r.a.x ^ 0x80808080u, r.a.y ^ 0x80808080u, r.a.z ^ 0x80808080u, r.a.w ^ 0x80808080u};
+    const uint32_t wb[4] = {r.b.x ^ 0x80808080u, r.b.y ^ 0x80808080u, r.b.z ^ 0x80808080u, r.b.w ^ 0x80808080u};
+#pragma unroll
+    for (int k = 0; k < 4; ++k)
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            o[4 * k + b] = (t32_byte(wa[k], b) - 128.f) * d0;
+            o[16 + 4 * k + b] = (t32_byte(wb[k], b) - 128.f) * d1;
+        }
+}
+template <int TY>
+__device__ __forceinline__ void kq_dec32(const Raw& r, int k0, int h, float* o) {
+    const uint32_t wa[4] = {r.a.x, r.a.y, r.a.z, r.a.w};
+    if constexpr (TY == T_IQ3_S || TY == T_IQ4_XS) {   // the f16 units as floats (exact)
+        uint4 u[4];
+        iq_dec<TY>(r, (k0 >> 6) & 3, h, u);
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const uint32_t uw[4] = {u[q].x, u[q].y, u[q].z, u[q].w};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float2 f = __half22float2(u2h(uw[k]));
+                o[8 * q + 2 * k] = f.x, o[8 * q + 2 * k + 1] = f.y;
+            }
+        }
+    } else if constexpr (TY == T_Q4_K || TY == T_Q5_K) {
+        const int j = (k0 >> 6) & 3;
+        int sc0, m0, sc1, m1;
+        kq_scale_min(r.c, 2 * j, sc0, m0);
+        kq_scale_min(r.c, 2 * j + 1, sc1, m1);
+        const float d = t32_h(r.c.x), dm = t32_h(r.c.x >> 16);
+        const float a0 = d * (float) sc0, b0 = -dm * (float) m0, a1 = d * (float) sc1, b1 = -dm * (float) m1;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            uint32_t lo = wa[k] & 0x0F0F0F0Fu, hi = (wa[k] >> 4) & 0x0F0F0F0Fu;
+            if constexpr (TY == T_Q5_K) {
+                const uint32_t qh = k == 0 ? r.b.x : (k == 1 ? r.b.y : (k == 2 ? r.b.z : r.b.w));
+                lo |= ((qh >> (2 * j)) & 0x01010101u) << 4;
+                hi |= ((qh >> (2 * j + 1)) & 0x01010101u) << 4;
+            }
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                o[4 * k + b] = fmaf(t32_byte(lo, b), a0, b0);
+                o[16 + 4 * k + b] = fmaf(t32_byte(hi, b), a1, b1);
+            }
+        }
+    } else {   // Q6_K (224-byte blocks: kq_load)
+        const int o4 = 4 * ((k0 >> 6) & 1);
+        const float d = t32_h(r.s);
+        const float a0 = d * (float) (int8_t) ((r.s >> 16) & 0xFFu), a1 = d * (float) (int8_t) (r.s >> 24);
+        const uint32_t wb[4] = {r.b.x, r.b.y, r.b.z, r.b.w}, wc[4] = {r.c.x, r.c.y, r.c.z, r.c.w};
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t va = ((wa[k] >> o4) & 0x0F0F0F0Fu) | (((wc[k] >> o4) & 0x03030303u) << 4);
+            const uint32_t vb = ((wb[k] >> o4) & 0x0F0F0F0Fu) | (((wc[k] >> (o4 + 2)) & 0x03030303u) << 4);
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                o[4 * k + b] = (t32_byte(va, b) - 32.f) * a0;
+                o[16 + 4 * k + b] = (t32_byte(vb, b) - 32.f) * a1;
+            }
+        }
+    }
+}
+
+template <class P, int NT, int RG, int RL, int TL>
+__global__ void __launch_bounds__(NT) k_gemm32(const P p) {
+    constexpr int BM = RG * RL, BT = (NT / RG) * TL, UPT = 2 * BM / NT, XPT = BT * 8 / NT;
+    static_assert(NT % RG == 0 && (2 * BM) % NT == 0 && (BT * 8) % NT == 0 && RG >= 8, "q4e_pf32: tile shape");
+    static_assert((BM + BT) * 256 <= 49152, "q4e_pf32: more than 48 KB of shared memory");
+    __shared__ float4 sw[2][BM * 8];
+    __shared__ float4 sx[2][BT * 8];
+    typename P::Tile c;
+    if (!p.template setup<BM, BT>(c)) return;
+    const int tid = threadIdx.x, ni = tid % RG, ti = tid / RG;
+    const bool idle = p.idle(c, ti * TL);
+    const uint4* xp[XPT];
+#pragma unroll
+    for (int j = 0; j < XPT; ++j) xp[j] = p.xrow(c, (tid + j * NT) >> 3);
+    Raw raw[UPT];
+    uint4 xv[XPT];
+    auto fetch = [&](int k0) {
+#pragma unroll
+        for (int j = 0; j < UPT; ++j) {
+            const int u = tid + j * NT;
+            p.wload(c, u >> 1, u & 1, k0, raw[j]);
+        }
+#pragma unroll
+        for (int j = 0; j < XPT; ++j) xv[j] = xp[j] ? __ldg(xp[j] + (k0 >> 3) + ((tid + j * NT) & 7)) : make_uint4(0u, 0u, 0u, 0u);
+    };
+    float s[TL][RL];
+#pragma unroll
+    for (int i = 0; i < TL; ++i)
+#pragma unroll
+        for (int r = 0; r < RL; ++r) s[i][r] = 0.f;
+    fetch(0);
+    for (int k0 = 0; k0 < p.K; k0 += KS) {
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < UPT; ++j) {
+            const int u = tid + j * NT, lr = u >> 1, h = u & 1;
+            float o[32];
+            p.wdec32(c, raw[j], k0, h, o);
+            const int cu[4] = {2 * h, 2 * h + 1, 4 + 2 * h, 5 + 2 * h};
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                sw[0][swz(lr, cu[q])] = make_float4(o[8 * q], o[8 * q + 1], o[8 * q + 2], o[8 * q + 3]);
+                sw[1][swz(lr, cu[q])] = make_float4(o[8 * q + 4], o[8 * q + 5], o[8 * q + 6], o[8 * q + 7]);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < XPT; ++j) {
+            const int v = tid + j * NT;
+            const float2 f0 = __half22float2(u2h(xv[j].x)), f1 = __half22float2(u2h(xv[j].y)), f2 = __half22float2(u2h(xv[j].z)),
+                         f3 = __half22float2(u2h(xv[j].w));
+            sx[0][swz(v >> 3, v & 7)] = make_float4(f0.x, f0.y, f1.x, f1.y);
+            sx[1][swz(v >> 3, v & 7)] = make_float4(f2.x, f2.y, f3.x, f3.y);
+        }
+        if (k0 + KS < p.K) fetch(k0 + KS);   // the raw registers are free: the next step's loads before the barrier
+        __syncthreads();
+        if (idle) continue;
+        int cc = tid & 7;
+#pragma unroll
+        for (int st = 0; st < 8; ++st) {
+#pragma unroll
+            for (int pl = 0; pl < 2; ++pl) {
+                float4 wr[RL], xr[TL];
+#pragma unroll
+                for (int r = 0; r < RL; ++r) wr[r] = sw[pl][swz(ni * RL + r, cc)];
+#pragma unroll
+                for (int i = 0; i < TL; ++i) xr[i] = sx[pl][swz(ti * TL + i, cc)];
+#pragma unroll
+                for (int i = 0; i < TL; ++i)
+#pragma unroll
+                    for (int r = 0; r < RL; ++r) {
+                        float a = s[i][r];
+                        a = fmaf(wr[r].x, xr[i].x, a);
+                        a = fmaf(wr[r].y, xr[i].y, a);
+                        a = fmaf(wr[r].z, xr[i].z, a);
+                        a = fmaf(wr[r].w, xr[i].w, a);
+                        s[i][r] = a;
+                    }
+            }
+            cc = (cc + 1) & 7;
+        }
+    }
+    p.epi(c, ti * TL, ni * RL, s);
+}
+
+#endif  // Q4E_TITAN
 // Y[t][r] (+)= g_t scale W[r] . X[t] for Q8_0 rows, g_t = sigmoid(gs[t gstride]) or 1; blocks (row tiles, token tiles, splits):
 // split z takes columns z K .. z K + K - 1 of the rows (ldw long) and of X, and writes Y + z ysplit
 struct Dense8 {
@@ -307,6 +551,9 @@ struct Dense8 {
     __device__ bool idle(const Tile&, int) const { return false; }
     __device__ void wload(const Tile& c, int lr, int h, int k0, Raw& r) const { q8_load(q, d, ldw, min(c.r0 + lr, M - 1), c.z * K + k0, h, r); }
     __device__ void wdec(const Tile&, const Raw& r, int, int, uint4* o) const { q8_dec(r, o); }
+#ifdef Q4E_TITAN
+    __device__ void wdec32(const Tile&, const Raw& r, int, int, float* o) const { q8_dec32(r, o); }
+#endif
     __device__ const uint4* xrow(const Tile& c, int tl) const {
         return tl < c.nt ? (const uint4*) (X + (size_t) (c.t0 + tl) * ldx + (size_t) c.z * K) : nullptr;
     }
@@ -354,6 +601,9 @@ struct HcUp {
     __device__ bool idle(const Tile&, int) const { return false; }
     __device__ void wload(const Tile& c, int lr, int h, int k0, Raw& r) const { q8_load(q, d, LR, (lr & 3) * N + ((c.r0 + lr) >> 2), k0, h, r); }
     __device__ void wdec(const Tile&, const Raw& r, int, int, uint4* o) const { q8_dec(r, o); }
+#ifdef Q4E_TITAN
+    __device__ void wdec32(const Tile&, const Raw& r, int, int, float* o) const { q8_dec32(r, o); }
+#endif
     __device__ const uint4* xrow(const Tile& c, int tl) const { return tl < c.nt ? (const uint4*) (lo + (size_t) (c.t0 + tl) * LR) : nullptr; }
     template <int TL, int RL>
     __device__ void epi(const Tile& c, int tl0, int lr0, const float (&s)[TL][RL]) const {
@@ -415,9 +665,13 @@ struct MoeGU {
     __device__ bool idle(const Tile& c, int tl0) const { return mt.skip && tl0 >= c.nt; }
     __device__ void wload(const Tile& c, int lr, int h_, int k0, Raw& r) const {
         const uint8_t* m = ((lr >> 2) & 1) ? U : G;
-        kq_load<TY>(m + (size_t) c.e * eb + (size_t) (c.r0 + (lr >> 3) * 4 + (lr & 3)) * rb, k0, h_, r);
+        const uint8_t* row = m + (size_t) c.e * eb + (size_t) (c.r0 + (lr >> 3) * 4 + (lr & 3)) * rb;
+        kq_load<TY>(row, k0, h_, r, TY == T_Q6_KX ? q6x_dgu(row + (size_t) (k0 >> 8) * Q6X_SB, k0 >> 8) : nullptr);
     }
     __device__ void wdec(const Tile&, const Raw& r, int k0, int h_, uint4* o) const { kq_dec<TY>(r, k0, h_, o); }
+#ifdef Q4E_TITAN
+    __device__ void wdec32(const Tile&, const Raw& r, int k0, int h_, float* o) const { kq_dec32<TY>(r, k0, h_, o); }
+#endif
     __device__ const uint4* xrow(const Tile& c, int tl) const {
         return tl < c.nt ? (const uint4*) (x + (size_t) (mt.list[c.t0 + tl] >> 3) * N) : nullptr;
     }
@@ -460,9 +714,12 @@ struct MoeDown {
     }
     __device__ bool idle(const Tile& c, int tl0) const { return mt.skip && tl0 >= c.nt; }
     __device__ void wload(const Tile& c, int lr, int h_, int k0, Raw& r) const {
-        kq_load<TY>(W + (size_t) c.e * eb + (size_t) (c.r0 + lr) * rb, k0, h_, r);
+        kq_load<TY>(W + (size_t) c.e * eb + (size_t) (c.r0 + lr) * rb, k0, h_, r, TY == T_Q6_KX ? q6x_ddn(W + (size_t) c.e * eb, c.r0 + lr) : nullptr);
     }
     __device__ void wdec(const Tile&, const Raw& r, int k0, int h_, uint4* o) const { kq_dec<TY>(r, k0, h_, o); }
+#ifdef Q4E_TITAN
+    __device__ void wdec32(const Tile&, const Raw& r, int k0, int h_, float* o) const { kq_dec32<TY>(r, k0, h_, o); }
+#endif
     __device__ const uint4* xrow(const Tile& c, int tl) const { return tl < c.nt ? (const uint4*) (h + (size_t) mt.list[c.t0 + tl] * FFH) : nullptr; }
     template <int TL, int RL>
     __device__ void epi(const Tile& c, int tl0, int lr0, const float (&s)[TL][RL]) const {
@@ -1098,7 +1355,14 @@ inline bool sc8_on() {
 // so the sums are the same whether one launch takes every segment (K, V on the card, or through kt) or one launch a segment takes the
 // rows staged from host memory (Ks, Vs: positions seg0 QSA_SEG ..). A launch from segment seg0 > 0 goes on from the blocks' m, l and
 // sums in part; every launch leaves them there (empty blocks too: m -inf)
+#ifdef Q4E_TITAN
+#ifndef Q4E_QSA_SEG
+#define Q4E_QSA_SEG 16384   // Titan Xp: 32 MiB reader buffers instead of 128 (-DQ4E_QSA_SEG=65536 through Q4E_NVFLAGS: as on P100)
+#endif
+constexpr int QSA_SEG = Q4E_QSA_SEG;
+#else
 constexpr int QSA_SEG = 65536;
+#endif
 // position p's row in segment s's staging: the segment's rows in order, or with a gather (smap: a block's place among the gathered
 // ones, -1 for blocks no list holds: only the padding of a tile asks for those, and gets row 0)
 __device__ __forceinline__ size_t seg_row(const int* smap, int p, int s) {
@@ -1140,7 +1404,11 @@ __global__ void __launch_bounds__(1024) k_seg_list(const unsigned* __restrict__ 
             ++k;
         } else map[j] = -1;
     }
+#ifdef Q4E_TITAN
+    if (tid == (int) blockDim.x - 1) cnt[0] = k;   // QSA_SEG / 64 threads
+#else
     if (tid == 1023) cnt[0] = k;
+#endif
 }
 // the listed blocks' 4 rows of K and V from host memory into the staging, in list order: a warp a block, 16-byte loads
 __global__ void __launch_bounds__(256) k_seg_gather(const __half* __restrict__ Kh, const __half* __restrict__ Vh, const int* __restrict__ list,

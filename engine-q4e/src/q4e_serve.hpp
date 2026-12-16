@@ -76,6 +76,9 @@ public:
     }
     // a line for the server's monitor (INFO key=value ...), optional
     virtual std::string info() const { return ""; }
+    // the conversation cache's budget in MiB as it is (q4e: the park pool's, after --conversation-cache-mib and Q4E_PARK_MIB
+    // have had their say; 0: none). The INFO line prints it, so what the banner says is what the engine holds
+    virtual long conversation_cache_mib() const { return 0; }
 
     // ---- images (GENI, --vision): the image-pad token a prompt's picture runs are made of (-1: no images), and the
     // pictures of the conversation the next read goes on with (all of them, in cell order; none: text only). Their rows
@@ -110,8 +113,24 @@ public:
         (void) s;
         return 0;
     }
+    // slot s's conversation filled the room it has: 1 it has room again (moved to a larger place), 0 not yet (the serving loop
+    // holds it and asks again when another reply ends), -1 never (its reply ends: length)
+    virtual int batch_grow(int s) {
+        (void) s;
+        return -1;
+    }
     // slot s's request ended
     virtual void batch_end(int s) { (void) s; }
+    // ---- other slots' windows between the chunks of a prompt read (12 Dec 2026, after LianHe-BI/dual-mi50-strata-x99's 8K pieces):
+    // batch_interleave_ok() true inside batch_read's chunked read, where batch_sync() lets the read's chunk in flight end and the
+    // decoding slots that batch_live() (their conversation in an extra slot, not parked for the read) may take windows; the read's
+    // own state stays as it was, each slot's tokens are the ones it gets without the read
+    virtual bool batch_interleave_ok() const { return false; }
+    virtual bool batch_live(int s) const {
+        (void) s;
+        return true;
+    }
+    virtual void batch_sync() {}
     // ---- drafts in the batch slots' windows (optional; false: batch_step's one token a slot). batch_mtp: each of slots[0 .. n)
     // (cur[i] its next token, not read yet) up to want[i] drafts from the draft layer, cut at the first under the engine's gate
     // (its first from the slot's last window, the next ones one draft-layer window of the slots a step). batch_verify: slot
@@ -127,6 +146,13 @@ public:
         (void) slots, (void) rows, (void) n, (void) toks, (void) next, (void) mtp;
     }
     virtual void batch_commit(const int* slots, int n, const int* keep) { (void) slots, (void) n, (void) keep; }
+    // after batch_verify, before batch_commit: slot s's row r (r = 0: batch_logits), so a sampled conversation picks a row at a
+    // time over its drafts; nullptr: rows past the first are not kept (no drafts for a sampled conversation)
+    virtual const float* batch_logits_row(int s, int r) { return r == 0 ? batch_logits(s) : nullptr; }
+    virtual bool batch_drafts_sampled() const { return false; }   // batch_logits_row has every row: sampled slots draft too
+    // after batch_commit: slot s goes on with another token than the greedy one of its last kept row (a sampled pick), so the
+    // draft the draft layer made from that row's pair is not for it
+    virtual void batch_drop_draft(int s) { (void) s; }
     // a batched window's ms for T rows over n slots, with or without the draft layer after it (the serving loop's plan: drafts where
     // they are expected to pay); 0: unknown
     virtual double batch_ms(int T, int n, bool mtp) const {
@@ -142,7 +168,9 @@ struct ServeArgs {
     int spec = 0;      // --spec: MTP drafts a window (0: none)
     int lookup = 0;    // --lookup: prompt-lookup drafts a window (0: none)
     int batch = 1;
-    long cache_mib = 0;
+    long cache_mib = -1;   // --conversation-cache-mib (-1 or 0: not given — the q4e templates pass 0, and a 0 there must not
+                           // turn parking off). A value above 0 sets the park pool's budget unless Q4E_PARK_MIB is set too
+                           // (then the environment wins, said once)
     bool vision = false;   // --vision: GENI requests (pictures as strata-vision's embeddings)
 };
 ServeArgs parse_serve_args(int argc, char** argv);

@@ -11,7 +11,7 @@
 namespace q4e {
 
 enum GType : uint32_t {
-    G_F32 = 0, G_F16 = 1, G_Q4_0 = 2, G_Q8_0 = 8, G_Q4_K = 12, G_Q5_K = 13, G_Q6_K = 14, G_IQ3_XXS = 18, G_IQ4_NL = 20, G_BF16 = 30,
+    G_F32 = 0, G_F16 = 1, G_Q4_0 = 2, G_Q5_0 = 6, G_Q5_1 = 7, G_Q8_0 = 8, G_Q4_K = 12, G_Q5_K = 13, G_Q6_K = 14, G_IQ3_XXS = 18, G_IQ4_NL = 20, G_IQ3_S = 21, G_IQ4_XS = 23, G_BF16 = 30,
     G_I32 = 26, G_NVFP4 = 40,
 };
 struct GTypeInfo { int block, bytes; };
@@ -53,7 +53,7 @@ private:
     std::map<std::string, std::vector<uint64_t>> uarr_;
     std::map<std::string, std::vector<double>> farr_;
     std::map<std::string, std::vector<std::string>> sarr_;
-    void load(const std::string& path, bool meta);
+    void load(const std::string& path, bool meta, bool extra = false);   // extra: only the tensors still missing
 };
 
 }  // namespace q4e

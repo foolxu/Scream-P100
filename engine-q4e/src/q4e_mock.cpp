@@ -53,6 +53,18 @@ public:
         if (const char* p = std::getenv("Q4E_MOCK_LOG")) log_path_ = p;
         row_.assign((size_t) vocab_, 0.f);
         load_script();
+        if (a.batch > 1) {   // engine slots: 0 holds the context, the extra ones Q4E_MOCK_SLOT_CTX (one size, or one a slot from 1 on)
+            nslot_ = a.batch;
+            const char* sc = std::getenv("Q4E_MOCK_SLOT_CTX");
+            const std::vector<int> v = csv_ints(sc && *sc ? sc : "1024");
+            cap_.assign((size_t) nslot_, ctx_);
+            for (int s = 1; s < nslot_; ++s) cap_[(size_t) s] = v[(size_t) std::min(s, (int) v.size()) - 1];
+            sh_.assign((size_t) nslot_, {});
+            owner_.assign((size_t) nslot_, -1);
+            es_.assign(64, -1);
+            vrows_.assign((size_t) nslot_, {});
+            spare_ = std::max(8, env_int("Q4E_SLOT_SPARE", 2048));
+        }
     }
 
     int vocab() const override { return vocab_; }
@@ -145,9 +157,160 @@ public:
         return k;
     }
 
+    // ---- batch slots (--batch N), as q4e keeps them: request slot p's conversation in engine slot es_[p]; a prompt is read in
+    // engine slot 0 (slot 0's decoding conversation moved to a free slot first) or, when only an extra slot takes it, there; a
+    // full extra slot moves to slot 0 when that is free, or changes places with slot 0's conversation when that one fits it.
+    // Q4E_MOCK_LOG: a line for every move ("ev":"move"), read in a slot ("ev":"bread") and window ("ev":"bwin")
+    int batch_slots() const override { return nslot_ > 1 ? nslot_ : 0; }
+    void batch_hold() override {
+        if (owner_.empty() || owner_[0] < 0) return;
+        const int h = (int) toks_.size();
+        int k = free_fit(h + spare_);
+        if (k < 0) k = free_fit(h + 8);
+        if (k < 0) throw std::runtime_error("refused: the decoding slot in engine slot 0 (" + std::to_string(h) + " positions) has nowhere to go");
+        move(0, k);
+    }
+    int batch_read(int p, const int* ids, int n, int& kept, const std::function<bool(int)>& chunk_done) override {
+        load_script();
+        if (owner_[0] >= 0) {
+            const int mv = free_fit((int) toks_.size() + spare_);
+            int rd = free_fit(n + spare_);
+            if (rd < 0) rd = free_fit(n + 64);
+            if (mv < 0 && rd >= 0) {
+                sh_[(size_t) rd].assign(ids, ids + n);
+                kept = 0;
+                if (!chunk_done(n)) return -1;
+                owner_[(size_t) rd] = p, es_[(size_t) p] = rd;
+                log("{\"ev\":\"bread\",\"slot\":" + std::to_string(p) + ",\"engine_slot\":" + std::to_string(rd) + ",\"n\":" + std::to_string(n) + "}");
+                last_ = -2, read_tok_ = predict(sh_[(size_t) rd]);
+                return read_tok_;
+            }
+        }
+        batch_hold();
+        int same = 0;
+        while (same < (int) toks_.size() && same < n && toks_[(size_t) same] == ids[same]) ++same;
+        kept = std::min(same, n - 1);
+        toks_.assign(ids, ids + n);
+        if (!chunk_done(n - kept)) return -1;
+        owner_[0] = p, es_[(size_t) p] = 0;
+        log("{\"ev\":\"bread\",\"slot\":" + std::to_string(p) + ",\"engine_slot\":0,\"n\":" + std::to_string(n) + "}");
+        last_ = -2, read_tok_ = predict(toks_);
+        return read_tok_;
+    }
+    void batch_step(const int* slots, const int* toks, int n, int* next) override {
+        std::vector<int> rows((size_t) n, 1), keep((size_t) n, 0);
+        batch_verify(slots, rows.data(), n, toks, next, false);
+        batch_commit(slots, n, keep.data());
+        last_ = -1;
+    }
+    const float* batch_logits(int p) override { return batch_logits_row(p, 0); }
+    const float* batch_logits_row(int p, int r) override {
+        if (last_ == -2) return logits_of(read_tok_);
+        const int e = es_.at((size_t) p);
+        return logits_of(vrows_.at((size_t) e).at((size_t) r));
+    }
+    bool batch_drafts_sampled() const override { return true; }
+    int batch_room(int p) const override {
+        const int e = es_.at((size_t) p);
+        return e < 0 ? 0 : cap_[(size_t) e] - (int) hist(e).size();
+    }
+    int batch_grow(int p) override {
+        const int k = es_.at((size_t) p);
+        if (k < 0) return -1;
+        const int h = (int) hist(k).size();
+        if (h + 2 <= cap_[(size_t) k]) return 1;
+        if (k == 0) return -1;
+        if (owner_[0] < 0) {
+            move(k, 0);
+            return 1;
+        }
+        if ((int) toks_.size() + spare_ > cap_[(size_t) k]) return 0;
+        const std::vector<int> mine = sh_[(size_t) k];
+        const int q = owner_[0];
+        move(0, k);   // (over this one's: a copy above, as q4e parks it)
+        toks_ = mine;
+        owner_[0] = p, es_[(size_t) p] = 0;
+        log("{\"ev\":\"swap\",\"slot\":" + std::to_string(p) + ",\"with\":" + std::to_string(q) + "}");
+        return 1;
+    }
+    void batch_end(int p) override {
+        const int e = es_.at((size_t) p);
+        if (e >= 0) owner_[(size_t) e] = -1;
+        es_[(size_t) p] = -1;
+    }
+    bool batch_drafts() const override { return true; }
+    void batch_mtp(const int* slots, const int* cur, const int* want, int n, std::vector<std::vector<int>>& out) override {
+        out.assign((size_t) n, {});
+        if (!mtp_) return;
+        for (int i = 0; i < n; ++i) {
+            std::vector<int> h = hist(es_.at((size_t) slots[i]));
+            h.push_back(cur[i]);
+            for (int j = 0; j < want[i]; ++j) {
+                int t = predict(h);
+                if (++drafted_ % miss_ == 0) t = (t + 1) % vocab_;
+                out[(size_t) i].push_back(t);
+                h.push_back(t);
+            }
+        }
+    }
+    void batch_verify(const int* slots, const int* rows, int n, const int* toks, int* next, bool) override {
+        if (token_ms_ > 0) std::this_thread::sleep_for(std::chrono::milliseconds(token_ms_));
+        vtoks_.assign((size_t) nslot_, {});
+        std::string lay;
+        for (int i = 0, o = 0; i < n; ++i) {
+            const int e = es_.at((size_t) slots[i]);
+            if (e < 0) throw std::runtime_error("q4e-mock: a window for slot " + std::to_string(slots[i]) + ", which is in no engine slot");
+            std::vector<int> h = hist(e);
+            if ((int) h.size() + rows[i] > cap_[(size_t) e]) throw std::runtime_error("q4e-mock: a slot is full");
+            vrows_[(size_t) e].clear();
+            for (int r = 0; r < rows[i]; ++r, ++o) {
+                h.push_back(toks[o]);
+                vtoks_[(size_t) e].push_back(toks[o]);
+                vrows_[(size_t) e].push_back(next[o] = predict(h));
+            }
+            lay += (lay.empty() ? "" : ",") + std::to_string(e) + ":" + std::to_string(rows[i]);
+        }
+        last_ = -1;
+        log("{\"ev\":\"bwin\",\"lay\":\"" + lay + "\"}");
+    }
+    void batch_commit(const int* slots, int n, const int* keep) override {
+        for (int i = 0; i < n; ++i) {
+            const int e = es_.at((size_t) slots[i]);
+            std::vector<int>& h = hist(e);
+            h.insert(h.end(), vtoks_[(size_t) e].begin(), vtoks_[(size_t) e].begin() + keep[i] + 1);
+        }
+    }
+    double batch_ms(int T, int n, bool) const override { return 8.0 + 2.0 * T + 0.5 * n; }
+
     std::string info() const override { return "mock=1"; }
 
 private:
+    std::vector<int>& hist(int e) { return e == 0 ? toks_ : sh_.at((size_t) e); }
+    const std::vector<int>& hist(int e) const { return e == 0 ? toks_ : sh_.at((size_t) e); }
+    int free_fit(int npos) const {
+        int best = -1;
+        for (int k = 1; k < nslot_; ++k)
+            if (owner_[(size_t) k] < 0 && npos <= cap_[(size_t) k] && (best < 0 || cap_[(size_t) k] < cap_[(size_t) best])) best = k;
+        return best;
+    }
+    void move(int from, int to) {
+        hist(to) = hist(from);
+        const int p = owner_[(size_t) from];
+        owner_[(size_t) to] = p;
+        if (p >= 0) es_[(size_t) p] = to;
+        owner_[(size_t) from] = -1;
+        if (from != 0) sh_[(size_t) from].clear();
+        log("{\"ev\":\"move\",\"from\":" + std::to_string(from) + ",\"to\":" + std::to_string(to) + ",\"slot\":" + std::to_string(p) +
+            ",\"n\":" + std::to_string(hist(to).size()) + "}");
+    }
+    const float* logits_of(int t) {
+        for (int i : hot_) row_[(size_t) i] = 0.f;
+        hot_ = {t, (t + 1) % vocab_, (t + 7) % vocab_};
+        row_[(size_t) hot_[0]] = 10.f;
+        row_[(size_t) hot_[1]] = 10.f - margin_;
+        row_[(size_t) hot_[2]] = 9.5f - margin_;
+        return row_.data();
+    }
     struct Rule {
         std::vector<int> when, reply;
     };
@@ -224,6 +387,10 @@ private:
     std::vector<Rule> rules_;
     std::vector<int> toks_, win_, rows_, hot_;
     std::vector<float> row_;
+    // batch slots
+    int nslot_ = 0, spare_ = 2048, last_ = 0, read_tok_ = -1;
+    std::vector<int> cap_, owner_, es_;
+    std::vector<std::vector<int>> sh_, vrows_, vtoks_;
 };
 
 }  // namespace

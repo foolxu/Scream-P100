@@ -1693,6 +1693,20 @@ none of them was measured on another machine.
   `nvidia-smi topo -m` shows the layout: `SYS` between two cards means two CPUs, `PIX` or `PXB` one switch. With more
   than two P100, `setup.sh` picks a pair from two CPUs with the least VRAM in use by itself (`--gpu A,B` chooses), and
   `tune/check.py --gpu A,B` looks at a given pair.
+- **q4e in a virtual machine, x16 + x8, DDR3** (measured on a user's machine, #55, 11 Dec): a Dell R720 with two Xeon
+  E5-2690 v2 (Ivy Bridge-EP, no AVX2), 128 GB DDR3, two P100-PCIE-16GB on x16 and x8 links passed through to a Proxmox
+  guest (no `iommu=pt` in the guest, one NUMA node as it sees it), 225 W a card. q4e `01c0535` in the four-chat profile
+  with `Q4E_XCHG=host`, `bench.py` against our one-chat reference at 125 W:
+
+  | | that machine | ours | |
+  |---|---:|---:|---:|
+  | fresh (12 prompts) | 141.4 tok/s | 152.7 | −7 % |
+  | edits (py / md) | 308.2 / 320.7 | 291.2 / 303.0 | +6 % |
+  | a 38,844-token read | 1,887.9 | 1,730.9 | +9 % |
+  | writing after it | 113.3 | 127.3 | −11 % |
+
+  Reading stayed flat with the conversation's size (1,706-1,841 tok/s up to 72k characters). The slower writing may be
+  the four-chat profile or the guest's copies through the host's IOMMU; it was not measured apart.
 - **Three or four cards in one engine:** Strata's code has them; this port runs on two (an unverified four-card build is
   on branch `poc-4x-p100`).
 - **An older processor** (no AVX2, e.g. Sandy Bridge or Ivy Bridge Xeons): the engine and Strata's server need none, but
