@@ -46,6 +46,7 @@ inline std::string exe_path() {
 #include <sys/stat.h>
 
 #include <cstddef>
+#include <cstdlib>
 #include <mutex>
 #include <unordered_set>
 
@@ -161,8 +162,15 @@ inline std::string exe_path() {
     return n > 0 ? std::string(buf, n) : std::string();
 }
 
+// POSIX setenv(name, value, overwrite). _putenv_s has no overwrite argument, so honour it here.
+inline int setenv_impl(const char* name, const char* value, int overwrite) {
+    if (!overwrite && std::getenv(name) != nullptr) return 0;
+    return _putenv_s(name, value);
+}
+
 }  // namespace q4e_win
 
+#define setenv q4e_win::setenv_impl
 #define mmap q4e_win::mmap_impl
 #define munmap q4e_win::munmap_impl
 #define syscall q4e_win::syscall_impl
