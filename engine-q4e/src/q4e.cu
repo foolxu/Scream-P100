@@ -3167,11 +3167,11 @@ struct Engine {
                     // the row groups of a token cut to the blocks that fit on the card at once (each block loops over its groups: no
                     // second wave of a few blocks; 126 registers, 2 blocks an SM at RPW 2); Q4E_OFF=moewave: the full grid
                     auto gy = [&](auto kern, int rpw) {
-                        static const int bps = occupancy(kern, 256, 0);
+                        const int bps = occupancy(kern, 256, 0);
                         const int full = blocks_for(TOPK * FFH, rpw);
                         // only the big windows gain (5 Dec: T 8 31.5 against 32.1 ms, T 16 58.9 / 60.3; T 3..5 lost 0.2-0.5 ms)
                         // Q4E_MOEWAVE_T: the least window with the capped grid (7 since 6 Dec, po99: T 7 27.18 -> 26.54 ms; at 6 T 6 lost 0.6)
-                        static const int wt = [] { const char* v = std::getenv("Q4E_MOEWAVE_T"); return v ? std::atoi(v) : 7; }();
+                        const int wt = [] { const char* v = std::getenv("Q4E_MOEWAVE_T"); return v ? std::atoi(v) : 7; }();
                         return off("moewave") || s_T < wt ? full : std::min(full, std::max(1, (nsm() * bps + s_T - 1) / s_T));
                     };
                     if (!q6t(TY) && s_T >= 6 && on("moee")) {   // big windows: jobs, each row decoded once (k_w_moe_gue: the same bits)
@@ -3206,10 +3206,10 @@ struct Engine {
                     // bits every way: 32 of 32 files)
                     static const int iqe = [] { const char* v = std::getenv("Q4E_IQ_RPW"); const int r = v ? std::atoi(v) : 0; return r == 1 || r == 2 || r == 4 ? r : 0; }();
                     const int iqr = iqe ? iqe : (s_T == 1 ? 1 : 2);
-                    static const int wt = [] { const char* v = std::getenv("Q4E_MOEWAVE_T"); return v ? std::atoi(v) : 7; }();
+                    const int wt = [] { const char* v = std::getenv("Q4E_MOEWAVE_T"); return v ? std::atoi(v) : 7; }();
                     const bool gs = !off("iqsmem");
                     auto go = [&](auto kern, int rpw) {
-                        static const int bps = occupancy(kern, 256, 0);
+                        const int bps = occupancy(kern, 256, 0);
                         const int full = blocks_for(TOPK * FFH, rpw);
                         const int gyn = off("moewave") || s_T < wt ? full : std::min(full, std::max(1, (nsm() * bps + s_T - 1) / s_T));
                         kern<<<dim3(s_T, gyn), 256, 0, kc.st>>>(L.gate_e, L.up_e, L.gu_rb, L.gu_eb, kc.w_sel, kc.w_mixed, kc.w_h, FFH);
@@ -3240,8 +3240,8 @@ struct Engine {
                     // Q4E_ON=dwave (7 Dec, P1b): windows of Q4E_MOEWAVE_T (7) and more cap the row groups to the blocks that fit at once,
                     // as k_w_moe_gu3's (each block loops over its groups: no second wave)
                     auto dgy = [&](auto kern) {
-                        static const int bps = occupancy(kern, 256, 0);
-                        static const int wt = [] { const char* v = std::getenv("Q4E_MOEWAVE_T"); return v ? std::atoi(v) : 7; }();
+                        const int bps = occupancy(kern, 256, 0);
+                        const int wt = [] { const char* v = std::getenv("Q4E_MOEWAVE_T"); return v ? std::atoi(v) : 7; }();
                         const int full = blocks_for(N, 2);
                         return !on("dwave") || s_T < wt ? full : std::min(full, std::max(1, (nsm() * bps + s_T - 1) / s_T));
                     };
