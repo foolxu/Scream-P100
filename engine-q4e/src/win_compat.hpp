@@ -47,6 +47,8 @@ inline std::string exe_path() {
 
 #include <cstddef>
 #include <cstdlib>
+#include <cstdio>
+#include <stdio.h>
 #include <mutex>
 #include <unordered_set>
 
@@ -168,6 +170,16 @@ inline int setenv_impl(const char* name, const char* value, int overwrite) {
     return _putenv_s(name, value);
 }
 
+// 17 Dec 2026: Q4E_READ_POWER's ReadPower (q4e_pf_read.cuh) uses a few POSIX calls.
+// It is off by default on Windows (Q4E_READ_POWER unset => no thread, no work), but the
+// translation unit still has to compile. getuid() has no Windows equivalent; the mark file
+// (/dev/shm/q4e-read-power-<uid>) is only ever touched when the feature is enabled, so a
+// constant id is enough to satisfy the compiler without activating anything.
+inline int getuid_impl() { return 0; }
+// MSVC spells popen/pclose with a leading underscore (stdio.h, no POSIX names here).
+inline FILE* popen_impl(const char* cmd, const char* mode) { return _popen(cmd, mode); }
+inline int pclose_impl(FILE* f) { return _pclose(f); }
+
 }  // namespace q4e_win
 
 #define setenv q4e_win::setenv_impl
@@ -175,5 +187,17 @@ inline int setenv_impl(const char* name, const char* value, int overwrite) {
 #define munmap q4e_win::munmap_impl
 #define syscall q4e_win::syscall_impl
 #define q4e_exe_path q4e_win::exe_path
+#ifdef getuid
+#undef getuid
+#endif
+#define getuid q4e_win::getuid_impl
+#ifdef popen
+#undef popen
+#endif
+#define popen q4e_win::popen_impl
+#ifdef pclose
+#undef pclose
+#endif
+#define pclose q4e_win::pclose_impl
 
 #endif  // _WIN32
