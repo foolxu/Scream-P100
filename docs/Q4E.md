@@ -426,6 +426,7 @@ The read's switches, set in both configs (off without them):
 | `Q4E_PF_TSKIP=1` | 1 | the read's experts: token groups of a tile that hold no slot leave the products out (+1.5 %) |
 | `Q4E_PF_GDNSIDE=2` | 2 | the read's GDN recurrence on a stream of its own, beside the next half's work (+0.6 %) |
 | `Q4E_SELR=2` | 2 | QSA's one-block selection reads a token's scores once (`1`); `2` also selects in three radix passes of 12, 12 and 8 bits into one histogram (`k_idx_selq`: 40 → 23 µs a layer at 36k) |
+| `Q4E_PF_QSA2=1` | 1 | (16 Dec) the read's QSA attention as `k_pf_qsa2`: 64 threads a block, q in registers, whole K / V rows through shared memory as f32, the parts of `k_pf_qsa` bit for bit (P100 at ~36k: 4.78 µs a token against `k_pf_qsap`'s 7.10; the 36k read −2.0 %, 137k −1.7 %) |
 | `Q4E_PF_CHUNK=4096` | one-chat config | the read's chunk; without it 4096 / 3072 / 2048 by the free memory, 2048 with extra slots |
 
 On by default in the engine since 8 Dec (`Q4E_OFF=name` turns one off; `Q4E_ON=name` turns on the ones not listed here):
@@ -445,6 +446,10 @@ On by default in the engine since 8 Dec (`Q4E_OFF=name` turns one off; `Q4E_ON=n
 | `a3p` | 8 Dec | the windows' attention loads its next tile's K / V rows while it sums the current one |
 
 `Q4E_PF_QSAP=0` turns off the read's counterpart of `a3p` (`k_pf_qsap`, on since 8 Dec: the 36k read −2 %, 137k −1.8 %).
+`Q4E_PF_QSA2=1` (above, in both configs since 16 Dec) takes the place of both; without it the engine runs `k_pf_qsap` as before.
+`bench/mb_qsa2.cu` times the three and checks every part they write (P100 at ~36k: `k_pf_qsa` 7.82, `k_pf_qsap` 7.10,
+`k_pf_qsa2` 4.78 µs a token). The thread layout follows `k_qsa_attend_c` in JahadTK's
+[Project Neo](https://github.com/JahadTK/Project-Neo) (`attnc.cu`, MIT).
 `Q4E_NUMA=1` puts each card's host memory (the K/V tier, the raw keys, the parked conversations) on the card's own NUMA node,
 an alternative to `run.sh`'s `numactl --interleave=all` (the same speed on our board).
 
@@ -454,7 +459,41 @@ file itself, see [The MTP update of 7 Dec](#the-mtp-update-of-7-dec)).
 
 `engine-q4e/DEPTH.md` describes where a window's time goes at depth and the switches for the indexer. `engine-q4e/bench/`
 has the microbenchmarks that time the new kernels against the old ones and check every word they write (`mb_score.cu`,
-`mb_sel.cu`, `mb_a3c.cu`, `mb_a3p.cu`).
+`mb_sel.cu`, `mb_a3c.cu`, `mb_a3p.cu`, `mb_qsa2.cu`).
+
+### A higher power limit while reading (16 Dec 2026)
+
+A long prompt read is bound by its products, and at 125 W a P100 runs them at about 1,139 MHz: the limit, not the work, sets the
+clock. At 185 W it runs at 1,328 MHz, the card's top, and 250 W gives nothing more. Writing is bound by memory and gains little
+from more power. `Q4E_READ_POWER=W[:MIN]` raises the power limit to W watts while a prompt of MIN tokens or more (default 8192)
+is read, and puts back the limit it found 2 s after the last long read ends (reads in a row keep it up):
+
+- The limit to go back to is read from `nvidia-smi` (the first card's) when a raised stretch begins; `Q4E_READ_POWER_BASE`
+  (default 125) if that gives nothing. A limit already at W or above is left alone.
+- The command is `Q4E_READ_POWER_CMD W`, by default `sudo -n nvidia-smi -pl`, which sets every NVIDIA card in the machine
+  (`sudo -n nvidia-smi -i 0,1 -pl` for two of them). It runs on a thread of its own, so a read never waits for it. It needs
+  sudo without a password for `nvidia-smi`, for example a file `/etc/sudoers.d/nvidia-smi` (made with `visudo -f`) holding
+  `youruser ALL=(root) NOPASSWD: /usr/bin/nvidia-smi`. If the command fails, the read goes on at the old limit and the log says
+  `(the command failed)`.
+- While the limit is up, the limit to go back to is kept in `/dev/shm/q4e-read-power-<uid>`. An engine killed during a read,
+  or in the 2 s after it, leaves the cards at W and that file behind; the next start sets the limit in the file again.
+- The cards compute the same at any limit: with both switches on, 16 short prompts and a 36k prompt gave the same logits, bit
+  for bit, as with both off.
+- Off unless the profile's `"env"` has it: `"Q4E_READ_POWER": "185"`. The cards draw up to ~195 W each while they read, so
+  the power supply and the cooling must take that.
+
+Through Strata's server, the configs `setup.sh` writes (17 Dec 2026, 36k prompt read at once, tok/s; the cards at 125 W
+between reads):
+
+| | Reading 36k | Writing right after it | Fresh writing |
+|---|---:|---:|---:|
+| Four-chat config | 1,761 | 127.7 | 156.4 |
+| Four-chat config, `Q4E_READ_POWER=185` + `Q4E_PF_QSA2=1` | **2,076** | 129.3 | 156.3 |
+| One-chat config | 1,857 | 129.6 | 156.3 |
+| One-chat config, `Q4E_READ_POWER=185` + `Q4E_PF_QSA2=1` | **2,239** | 131.1 | 156.2 |
+
+On 16 Dec the same read in our own four-chat config (chunks of 2048) went 1,771 → 2,053 tok/s with `Q4E_READ_POWER=185` alone,
+2,065 at 250 W, and 2,078 with `Q4E_PF_QSA2=1` as well.
 
 ### Two-socket boards
 

@@ -92,6 +92,11 @@ The rest of this page is mostly about `strata-split-2`.
 
 ## ✨ Highlights
 
+- 🆕 **Faster long prompt reads on q4e (16 Dec 2026):** a new kernel for the read's sparse attention (`Q4E_PF_QSA2=1`, the same
+  bits, now in both configs) and an opt-in higher power limit while a long prompt is read (`Q4E_READ_POWER=185`: the engine raises
+  the cards' limit for reads of 8,192 tokens or more and puts it back 2 s after; it needs sudo without a password for `nvidia-smi`).
+  A 36k read in the four-chat config **1,761 → 2,076** tok/s (+18 %), one chat **1,857 → 2,239** (+21 %), every answer the same bit
+  for bit. [How, and the numbers](docs/Q4E.md#a-higher-power-limit-while-reading-16-dec-2026).
 - 🆕 **UD-Q5_K_XL to 262k on two 16 GB cards, more K/V on the cards for every Qwen4 weight (12 Dec 2026, evening):** q4e now
   stores Q6_K experts without their 14-byte pad (the same bits): UD-Q5_K_XL leaves 1.66 GB a card instead of 1.28, so
   `--quant q5_k_xl` sets up one chat of **262,144** positions (was 24,576), and UD-Q4_K_XL's four-chat config keeps 35,200

@@ -43,6 +43,7 @@
   "Q4E_PF_HCSPLIT": "1",
   "Q4E_PF_TSKIP": "1",
   "Q4E_PF_GDNSIDE": "2",
-  "Q4E_SELR": "2"
+  "Q4E_SELR": "2",
+  "Q4E_PF_QSA2": "1"
  }
 }
