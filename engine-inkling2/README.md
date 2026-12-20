@@ -15,10 +15,16 @@ write together, 121 / 136 tok/s in all with 2 / 4 (`ink2_tpb`, alone bit for bit
 (`ink2_pp`, a pipeline), each answer the same as alone.
 **Lighter reading** (2 Dec, opt-in, lossy): `INK2_READ_EXPERTS=3,3,8` reads long prompts 9-15 % faster with fewer experts in the
 loop's first two passes; off by default, and without it the output is the same bit for bit.
+**Quadro P5000 16 GB** (6 Dec one card, 9 Dec two, `build.sh --p5000`, sm_61): the same sources, built for the P5000;
+only the compile target differs. On one P5000 (`INK2_CARDS=1`): **30.6 tok/s** fresh writing, 38.2 on the edit, 246 tok/s
+reading a 53.2k prompt, 22.6 writing after it, with 8.8 GiB of experts in VRAM and 5.9 GiB in RAM (lossy `INK2_LOSSY=1`:
+34.0 / 45.1 / 253 / 24.9 within 4.0 GiB of RAM experts). On two P5000s (the default two-card build): the whole model in
+VRAM, 7.36 GiB of experts a card, **53.9 / 81.7 / 490 / 43.0** at the same CTX 57344. [docs/INKLING2-P5000.md](../docs/INKLING2-P5000.md).
 The full write-up: [docs/INKLING2.md](../docs/INKLING2.md).
 
 ```bash
 bash engine-inkling2/build.sh                 # build/ink2_v1, ink2_1c, ink2_tpb, ink2_pp, ink2_vis, ink2_tok + llama-tokenize (CPU)
+bash engine-inkling2/build.sh --p5000         # the same sources for a Quadro P5000 (sm_61); one card: INK2_CARDS=1, two: default
 bash engine-inkling2/setup.sh /data/inkling2  # model 17.6 GB + drafters 0.99 + 0.4 GB + projector 0.64 GB (--no-pictures: without), a venv
 bash engine-inkling2/run.sh /data/inkling2 [CTX=32768|256k|512k] [PORT=8080]   # log also in /data/inkling2/ink2-PORT.log
 INK2_CARDS=1 bash engine-inkling2/run.sh /data/inkling2   # one P100 (INK2_LOSSY=1: faster, ~2 GB less RAM, output changes)

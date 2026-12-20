@@ -1,8 +1,10 @@
 // p100_compat.h: what the split engine's kernels ask of a card and sm_60 does not have (force-included in every CUDA source).
+// On sm_61 (Quadro P5000, build.sh --p5000) DP4A is a hardware instruction and both forms below compile to it.
 #pragma once
 #include <cuda_runtime.h>
 
-// the four-way signed byte dot product, instruction from sm_61 on, in two forms that give the same sums:
+// the four-way signed byte dot product, instruction from sm_61 on, in two forms that give the same sums (on sm_61 both are
+// the one DP4A instruction):
 //   fnx_dp4a_vmad: vmad with byte selectors, 4 instructions (the C form took about 12 and 4 more per sum).
 //                  "+&r": the accumulator never shares a register with a, b (Strata PR #4274: with "+r" a forced alias gave wrong sums);
 //   fnx_dp4a_xmad: (2026-11-12, idea 63, from KaneQuah/Kmic-68's llama.cpp fork 99eb48176d) PRMT sign-extends byte pairs into 16-bit
@@ -21,7 +23,10 @@ __device__ __forceinline__ int fnx_dp4a_c(int a, int b, int c) {
            (int) (signed char) (a >> 16) * (int) (signed char) (b >> 16) + (a >> 24) * (b >> 24);
 }
 __device__ __forceinline__ int fnx_dp4a_vmad(int a, int b, int c) {
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    asm("dp4a.s32.s32 %0, %1, %2, %0;" : "+&r"(c) : "r"(a), "r"(b));
+    return c;
+#elif defined(__CUDA_ARCH__)
     asm("vmad.s32.s32.s32 %0, %1.b0, %2.b0, %0;" : "+&r"(c) : "r"(a), "r"(b));
     asm("vmad.s32.s32.s32 %0, %1.b1, %2.b1, %0;" : "+&r"(c) : "r"(a), "r"(b));
     asm("vmad.s32.s32.s32 %0, %1.b2, %2.b2, %0;" : "+&r"(c) : "r"(a), "r"(b));
@@ -32,7 +37,10 @@ __device__ __forceinline__ int fnx_dp4a_vmad(int a, int b, int c) {
 #endif
 }
 __device__ __forceinline__ int fnx_dp4a_xmad(int a, int b, int c) {
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    asm("dp4a.s32.s32 %0, %1, %2, %0;" : "+&r"(c) : "r"(a), "r"(b));
+    return c;
+#elif defined(__CUDA_ARCH__)
     int a01, a23, b01, b23;
     asm("prmt.b32 %0, %1, 0, 0x9180;" : "=r"(a01) : "r"(a));   // byte 0, its sign, byte 1, its sign
     asm("prmt.b32 %0, %1, 0, 0xB3A2;" : "=r"(a23) : "r"(a));   // bytes 2 and 3 the same way

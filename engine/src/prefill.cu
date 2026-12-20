@@ -44,6 +44,9 @@ namespace fnx {
 namespace {
 
 constexpr size_t PF_WH = (size_t) 16 << 20;                      // halves: a dense matrix's f16 staging (larger ones go in slices)
+// FNX_ARCH 61 (Quadro P5000): GP104's FP16 runs at 1/64 of its FP32 rate, and CUBLAS_COMPUTE_32F on f16 inputs still
+// runs the f16-input kernels: the dense products there dequantize to f32 (p.wh's 32 MiB as PF_WH/2 floats) and run
+// as f32 SGEMMs, with the f16 activations staged to f32 in p.xf (pf_c_ * D floats, free in the prompt loop)
 
 // buffers carved from a block (aligned to 256 bytes); with base null it only sums the sizes
 struct Arena {
@@ -568,6 +571,8 @@ void pf_gemm(Engine::Pf& p, const __half* W, int rows, int cols, const __half* X
                          CUDA_R_32F, ldo, CUBLAS_COMPUTE_32F, algo), "gemm");
     }
 }
+void pf_sgemm(Engine::Pf& p, const float* W, int rows, int cols, const float* x, int C, float* out, int ldo);
+
 // edge0_patch.py: out = W . X for a split-layout Q8_0 matrix (dequantized to f16, in slices of rows as pf_dense_xh), X f16 [C][cols];
 // out f16 (D's latent rows) or f32 (U's), accumulated in f32
 // edge0_patch2.py, FNX_LAT_CHECK=1: are n values at p (f16 or f32) all finite? A bit `code` in *flag if not
@@ -648,8 +653,27 @@ void lat_dense(Engine::Pf& p, const Q8S& w, int rows, int cols, const __half* X,
                              f16_out ? CUDA_R_16F : CUDA_R_32F, ldo, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP), "latent gemm");
     }
 }
+// the sm_61 dense product: W (split Q8_0) dequantized to f32 in slices of rows (p.wh as PF_WH/2 floats), then SGEMM
+void pf_sgemm32(Engine::Pf& p, const Q8S& w, int rows, int cols, const float* x, int C, float* out, int ldo, cudaStream_t s) {
+    if (!w.q) throw std::runtime_error("prefill: a dense matrix without the split Q8_0 layout");
+    const size_t cap = PF_WH / 2;
+    if (cols % 32 != 0 || (size_t) cols > cap) throw std::runtime_error("prefill: a dense matrix's rows don't fit the f32 staging");
+    float* wf = reinterpret_cast<float*>(p.wh);
+    const int slice = (int) std::min<size_t>(rows, cap / (size_t) cols / 128 * 128);
+    for (int r0 = 0; r0 < rows; r0 += slice) {
+        const int nr = std::min(slice, rows - r0);
+        k_q8s_f32<<<grid_for((size_t) nr * cols), 256, 0, s>>>(w.q + (size_t) r0 * cols, w.d + (size_t) r0 * cols / 32, (size_t) nr * cols, wf);
+        pf_sgemm(p, wf, nr, cols, x, C, out + r0, ldo);
+    }
+}
 // out = W . xh for a split-layout Q8_0 matrix (dequantized to f16), xh: C rows of cols as f16 already in p.xh
 void pf_dense_xh(Engine::Pf& p, const Q8S& w, int rows, int cols, int C, float* out, int ldo, cudaStream_t s) {
+#if FNX_ARCH == 61
+    // X (p.xh, C rows of cols) to f32 in p.xf; p.xf is free here (the embeddings' copy is spent, the draft's input is
+    // written right before its own products) and holds pf_c_ * D floats, more than C rows of N
+    k_f16_f32_flat<<<grid_for((size_t) C * cols), 256, 0, s>>>(p.xh, (size_t) C * cols, p.xf);
+    pf_sgemm32(p, w, rows, cols, p.xf, C, out, ldo, s);
+#else
     if (!w.q) throw std::runtime_error("prefill: a dense matrix without the split Q8_0 layout");
     if (cols % 32 != 0 || (size_t) cols > PF_WH) throw std::runtime_error("prefill: a dense matrix's rows don't fit the f16 staging");
     // in slices of rows that fit the staging buffer (each slice: its rows of out)
@@ -659,11 +683,26 @@ void pf_dense_xh(Engine::Pf& p, const Q8S& w, int rows, int cols, int C, float* 
         k_q8s_f16<<<grid_for((size_t) nr * cols), 256, 0, s>>>(w.q + (size_t) r0 * cols, w.d + (size_t) r0 * cols / 32, (size_t) nr * cols, p.wh);
         pf_gemm(p, p.wh, nr, cols, p.xh, C, out + r0, ldo, s);
     }
+#endif
 }
 // the same from x (f32, C rows of cols), converted into p.xh first
 void pf_dense(Engine::Pf& p, const Q8S& w, int rows, int cols, const float* x, int C, float* out, int ldo, cudaStream_t s) {
+#if FNX_ARCH == 61
+    pf_sgemm32(p, w, rows, cols, x, C, out, ldo, s);
+#else
     k_f32_f16<<<grid_for((size_t) C * cols), 256, 0, s>>>(x, (size_t) C * cols, p.xh);
     pf_dense_xh(p, w, rows, cols, C, out, ldo, s);
+#endif
+}
+// the shared expert's down product (out = sh_down . shh for C rows), f16 X in p.shh
+void pf_shared_down(Engine::Pf& p, const Q8S& w, int ffs, int C, float* out, cudaStream_t s) {
+#if FNX_ARCH == 61
+    k_f16_f32_flat<<<grid_for((size_t) C * ffs), 256, 0, s>>>(p.shh, (size_t) C * ffs, p.xf);
+    pf_sgemm32(p, w, N, ffs, p.xf, C, out, N, s);
+#else
+    k_q8s_f16<<<grid_for((size_t) N * ffs), 256, 0, s>>>(w.q, w.d, (size_t) N * ffs, p.wh);
+    pf_gemm(p, p.wh, N, ffs, p.shh, C, out, N, s);
+#endif
 }
 // out = W . x, f32 weights [rows][cols] and activations
 void pf_sgemm(Engine::Pf& p, const float* W, int rows, int cols, const float* x, int C, float* out, int ldo) {
@@ -686,6 +725,18 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
     static const bool prep4 = env_flag("FNX_PF_PREP");   // prep_patch.py
     if (prep4) k_hcb_prep4<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, p.xh, eps, w_inj, inject);
     else k_hcb_prep<<<C, HCB_THREADS, 0, s>>>(R, bo, inj_prev, w_norm, p.rs, p.xh, eps, w_inj, inject);   // the inject rows here
+#if FNX_ARCH == 61
+    // f32 down and up products (sm_61): X in p.xf (pf_c_ * D floats), the weights in p.wh as floats
+    float* wf = reinterpret_cast<float*>(p.wh);
+    k_f16_f32_flat<<<grid_for((size_t) C * D), 256, 0, s>>>(p.xh, (size_t) C * D, p.xf);
+    k_q8s_f32<<<grid_for((size_t) LR * D), 256, 0, s>>>(w_down.q, w_down.d, (size_t) LR * D, wf);
+    pf_sgemm(p, wf, LR, D, p.xf, C, p.lo32, LR);
+    k_hcb_lo<<<grid_for((size_t) C * LR), 256, 0, s>>>(p.lo32, C * LR, p.lo16);
+    k_f16_f32_flat<<<grid_for((size_t) C * LR), 256, 0, s>>>(p.lo16, (size_t) C * LR, p.xf);
+    k_q8s_f32<<<grid_for((size_t) D * LR), 256, 0, s>>>(w_up.q, w_up.d, (size_t) D * LR, wf);
+    pf_sgemm(p, wf, D, LR, p.xf, C, p.up32, D);
+    k_hcb_mixinj<<<C, HCM_THREADS, 0, s>>>(R, w_norm, p.rs, p.up32, mixed, p.xh, nullptr, nullptr);   // prep made the inject rows
+#else
     k_q8s_f16<<<grid_for((size_t) LR * D), 256, 0, s>>>(w_down.q, w_down.d, (size_t) LR * D, p.wh);
     pf_gemm(p, p.wh, LR, D, p.xh, C, p.lo32, LR, s, a_down);
     k_hcb_lo<<<grid_for((size_t) C * LR), 256, 0, s>>>(p.lo32, C * LR, p.lo16);
@@ -709,6 +760,7 @@ void pf_hc_read(Engine::Pf& p, float* R, const float* bo, const float* inj_prev,
     }
     if (up_h) k_hcb_mix_h<<<C, HCM_THREADS, 0, s>>>(R, w_norm, p.rs, reinterpret_cast<const __half*>(p.up32), mixed, p.xh);
     else k_hcb_mixinj<<<C, HCM_THREADS, 0, s>>>(R, w_norm, p.rs, p.up32, mixed, p.xh, nullptr, nullptr);   // prep made the inject rows
+#endif
     // FNX_PF_HC_CHECK=1 (debugging): the inject rows the way k_hcb_mixinj made them, against prep's
     static const bool check = std::getenv("FNX_PF_HC_CHECK") != nullptr;
     if (check && w_inj) {
@@ -1019,6 +1071,11 @@ void Engine::prefill_alloc() {
         ckb(cublasSetStream(p->blas, b.st), "stream");
         ckb(cublasSetMathMode(p->blas, CUBLAS_TENSOR_OP_MATH), "math mode");
         p->f16acc = env_flag("FNX_PF_F16ACC");
+#if FNX_ARCH == 61
+        if (p->f16acc)   // GP104's half2 runs at 1/64 of its f32 rate: the f16-accumulating dense path is the P100's
+            std::fprintf(stderr, "fnx: FNX_PF_F16ACC ignored on sm_61 (FP16 at 1/64 of FP32): the dense prompt products run in f32\n");
+        p->f16acc = false;
+#endif
         const int ffs = w.ff1 - w.ff0, rs_qkvz = w.conv_ch() + w.nv() * HS;
         // the borrowed block (the recurrent snapshots): the phase region, then whole-chunk scratch; the rest on its own
         Arena big{(char*) b.snap_block, b.snap_block_bytes};
@@ -2288,8 +2345,7 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                     pf_prof_mark(b, PF_SHARED);
                     pf_dense_xh(p, L.sh_gu.s, 2 * ffs, N, C, p.shg, 2 * ffs, s);   // xh: still the f16 of mixed
                     k_pf_swiglu<<<grid_for((size_t) C * ffs), 256, 0, s>>>(p.shg, ffs, C, p.shh);
-                    k_q8s_f16<<<grid_for((size_t) N * ffs), 256, 0, s>>>(L.sh_down.s.q, L.sh_down.s.d, (size_t) N * ffs, p.wh);
-                    pf_gemm(p, p.wh, N, ffs, p.shh, C, p.part + (size_t) P * N, N, s);
+                    pf_shared_down(p, L.sh_down.s, ffs, C, p.part + (size_t) P * N, s);
                     ckc(cudaGetLastError(), "ffn");
                 }
             });

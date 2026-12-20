@@ -5,7 +5,23 @@ cd "$(dirname "$0")"
 H=$(pwd)
 LB="$H/build/llama.cpp"
 OUT="$H/build/llama-vision-cuda"
-HOST_CXX=${HOST_CXX:-g++}
+# CUDA 12.0-12.3 accept gcc <= 12, 12.4-12.7 <= 13: pick the newest g++ the toolkit accepts (or honour HOST_CXX)
+[ -n "${CUDA:-}" ] && export PATH=$CUDA/bin:$PATH
+if [ -z "${HOST_CXX:-}" ]; then
+  NVCC=${NVCC:-$(command -v nvcc || true)}
+  CUDA_VER=$("$NVCC" --version 2>/dev/null | sed -n 's/.*release \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')
+  case "$CUDA_VER" in
+    12.[0-3]*) gcc_max=12 ;;
+    12.[4-7]*) gcc_max=13 ;;
+    *) gcc_max=14 ;;
+  esac
+  for c in g++-$gcc_max g++-$((gcc_max - 1)) g++-$((gcc_max - 2)) g++; do
+    if command -v "$c" >/dev/null 2>&1 && [ "$("$c" -dumpversion | cut -d. -f1)" -le "$gcc_max" ]; then
+      HOST_CXX=$(command -v "$c"); break
+    fi
+  done
+fi
+[ -n "${HOST_CXX:-}" ] || { echo "no host C++ compiler the CUDA toolkit accepts; set HOST_CXX" >&2; exit 1; }
 
 [ -f "$LB/CMakeLists.txt" ] || { echo "Run build.sh first to prepare the pinned llama.cpp source." >&2; exit 2; }
 cmake -S "$LB" -B "$OUT" -DCMAKE_BUILD_TYPE=Release \

@@ -8,7 +8,8 @@
 and since 8 Dec 2026 the engine `setup.sh` sets up for it. It serves **one conversation at a time, or several at once**: up
 to four decode together in one window, each with its own drafts (the model's MTP layer and prompt lookup), and every answer
 is the one that conversation gets alone, bit for bit. For one conversation it writes and edits code faster than
-`strata-split-2`, reads faster, and writes a little slower right after a long read (below).
+`strata-split-2`, reads faster, and writes a little slower right after a long read (below). As a test build it also runs on
+two Quadro P5000 16 GB ([below](#two-quadro-p5000-16-gb)).
 
 It holds no Strata code. Strata's server (v0.2.9, taught Qwen4 by `engine-q35/serve_qwen4.py`) runs it over Strata's engine
 line protocol, so the OpenAI and Anthropic APIs, tool calls, streaming, reasoning efforts and pictures are the same as with
@@ -380,6 +381,72 @@ Checked on two P100 (12 Dec 2026, 16 prompts, greedy 64, `Q4E_PF=0`): with these
 before them (32 of 32 files), UD-Q5_K_XL and the abliterated file the same bits as the builds measured above; with MTP 2 each
 gives its undrafted answers (16 of 16). UD-Q5_K_XL's first tokens match llama.cpp's on 16 of 16 prompts (UD-Q4_K_XL: 15).
 
+## Two Quadro P5000 16 GB
+
+> ⚠️ **Test build, a contributor's run**: measured by mdh-technics on two Quadro P5000 16 GB (Pascal GP104, sm_61),
+> 96 GB of RAM. The P100 numbers above are the reference; mdh-technics keeps the P5000s for compatibility testing.
+
+The same sources also build for two **Quadro P5000 16 GB**. The cards have the P100's 16 GB, but 20 SMs in place of 56,
+288 GB/s in place of 732, and **FP16 arithmetic at 1/64 of FP32**. q4e's windows, attention, GDN and elementwise pieces
+are f32 on both cards already (f16 is storage and decode there), so decode and the windows run the P100's kernels
+unchanged. Its prompt path multiplied f16 tiles, which GP104 is the wrong card for; `--p5000` selects sm_61 into
+`build-p5000/` and gives that path f32 products (`k_gemm32`, `engine-q4e/src/q4e_pf.cuh`):
+
+- **f32 weights and products.** Each 32-value weight run is decoded to f32 (Q8_0, Q4_K, Q5_K, Q6_K, and IQ3_S/IQ4_XS
+  through the P100's f16 units, widened exactly), the f16 activations are staged to f32 once a tile, and the sums are f32
+  FMAs. The products are the P100's at rounding level, not bit for bit: the P100 rounds each product and its f16 sums, the
+  f32 path rounds the product and the sums in f32.
+- **Tiles.** A dense block is 128 weight rows by 32 tokens: 43.5 KB of shared memory, two blocks an SM. The experts' tile
+  is 128 rows by 32 slots; `Q4E_PF_MBT=64` keeps its 64 x 64 tile (34.8 KB), and `Q4E_PF_MBT=16` would need 69 KB, so the
+  sm_61 build clamps it to 32 and says so.
+- **Everything else is the P100's.** The graphs, the two-card split and exchange, the chunked reader and the windows are
+  the same kernels and the same bits as the P100 build; the P100 build itself is unchanged.
+
+```bash
+CUDA=/path/to/cuda-12.4 bash engine-q4e/build.sh --p5000    # build-p5000/q4e
+bash setup.sh DATA --model qwen4_35b --engine q4e --p5000   # the 768k profile; pictures on the CPU
+bash run.sh DATA
+```
+
+Pictures are the P100's CPU encoder: `setup.sh` builds `strata-vision` and downloads the projector unless
+`--no-pictures`; on the CPU path the encoder hides the cards before CUDA starts, so the P5000's sm_61 does not matter.
+`--pictures-gpu` (the encoder on a card) is not enabled for `--p5000`. mdh-technics checked the CPU path on 15 Dec 2026:
+a 64 x 64 red square came back as "Red" with the encoder on the CPU.
+
+The build is sm_61 only: it does not run on P100 (sm_60) cards, and the P100 build does not run on P5000s. `CUDA=` needs a
+CUDA 12.x toolkit (12.0 cannot compile q4e's host code with the profiles' compiler; `scripts/toolchain.sh` picks g++-12,
+13 or 14 to match). `profile/fill_profile.py --p5000` keeps the q4e profile's arguments and env: q4e's sm_61 path is chosen
+at compile time, and the main engine's `FNX_P5000_*` switches and `--lookup 3` do not apply here.
+
+A card that drives a display has about 0.9 GB less free. The 768k profile's 20,480-position cache then does not fit beside the
+template's 1500 MiB keep tier, and the engine refuses to start (the cache would fall below the floor its windows need).
+`fill_profile.py --p5000` asks `nvidia-smi` for `display_active` and writes `Q4E_KV_KEEP_TIER_MIB=900` when one does; the
+chunked reader's buffers and one conversation still fit, so `--batch 4` runs one at a time (Strata's server says so). On a
+headless machine the template's 1500 MiB stands and the extra slots fit as the memory allows. mdh-technics's test P5000
+desktop uses card 1 (886 MiB), which is why its server reads 40,111 tokens at 637 tok/s in 2048-token chunks with one
+slot. A profile written before this check needs `"Q4E_KV_KEEP_TIER_MIB": "900"` added to its `env`, or deleting and
+running `setup.sh` again.
+
+`F16=1 bash engine-q4e/build.sh --p5000` builds the P100's f16 prompt kernels and tiles into `build-f16/q4e` instead: on
+GP104 they are much slower, but they are the P100 release's bits, and they are the reference the f32 path is checked
+against on the same cards.
+
+**Numbers.** On mdh-technics's P5000 server: **81 tok/s** on a 400-token fresh answer (the 16-token continuations after
+prompts of 26 to 3,000 tokens ran at 72-84), **696 tok/s** reading 38,862 tokens in 4096-token chunks (55.8 s), and **503**
+with 512-token chunks. The P100 does 145 fresh and 1,497 reading the same 38,862. 4096-token chunks are the fastest
+mdh-technics measured (2048: 643 tok/s), and the `MBT=32` expert tile beats `MBT=64` on this read (696 against 640). The
+f16 comparison build shows why the f32 path is needed: the same 3,000-token prompt takes 85.0 s there, against 4.13 s
+with `k_gemm32`.
+
+**Correctness.** The chunk path against the windows on the same inputs, layer by layer: every dense and expert product
+agrees to `rel` 5e-5-3.5e-4, and the router's top-8 is the same 4,096 of 4,096. End to end on the 9 prompts (26 to 3,000
+tokens): the 26-token prompt (read by the windows in both builds) is bit for bit identical; of the 8 prompts that take the
+chunk path, the first token is the same on 7, and 16 greedy tokens match on 5 (15 on a sixth, 5 on a seventh, 0 on the
+eighth, where the reference's top two logits are 0.005 apart). KL against the f16 path: median 0.0065, max 0.031. Against
+the unchanged window kernels the f32 read is at least as close as the release's own chunk path: median KL 0.0059, max 0.044,
+6 of 9 greedy sequences the same, against 0.010 / 0.10 and 5 of 9 for the f16 chunk path. The windows and decode graphs are
+the P100's kernels and bits.
+
 ## Settings
 
 | Variable | Default (profile) | What |
@@ -418,16 +485,17 @@ gives its undrafted answers (16 of 16). UD-Q5_K_XL's first tokens match llama.cp
 
 Every switch below keeps every bit: the same tokens and logits as with all of them off.
 
-The read's switches, set in both configs (off without them):
+The read's switches. The engine leaves each one **off unless its variable is set**; the two shipped configs set them, so a
+profile written by hand has to name them itself (`Q4E_PF_HCSPLIT` alone is 9 % of the 36k read; #64, #68):
 
-| Variable | Configs | What |
-|---|---|---|
-| `Q4E_PF_HCSPLIT=1` | 1 | the read's hyper-connection mixers: each card over its own half of a chunk's rows (the 36k read +9 %) |
-| `Q4E_PF_TSKIP=1` | 1 | the read's experts: token groups of a tile that hold no slot leave the products out (+1.5 %) |
-| `Q4E_PF_GDNSIDE=2` | 2 | the read's GDN recurrence on a stream of its own, beside the next half's work (+0.6 %) |
-| `Q4E_SELR=2` | 2 | QSA's one-block selection reads a token's scores once (`1`); `2` also selects in three radix passes of 12, 12 and 8 bits into one histogram (`k_idx_selq`: 40 → 23 µs a layer at 36k) |
-| `Q4E_PF_QSA2=1` | 1 | (16 Dec) the read's QSA attention as `k_pf_qsa2`: 64 threads a block, q in registers, whole K / V rows through shared memory as f32, the parts of `k_pf_qsa` bit for bit (P100 at ~36k: 4.78 µs a token against `k_pf_qsap`'s 7.10; the 36k read −2.0 %, 137k −1.7 %) |
-| `Q4E_PF_CHUNK=4096` | one-chat config | the read's chunk; without it 4096 / 3072 / 2048 by the free memory, 2048 with extra slots |
+| Variable | Without it | Both configs | What |
+|---|---|---|---|
+| `Q4E_PF_HCSPLIT=1` | 0 (off) | 1 | the read's hyper-connection mixers: each card over its own half of a chunk's rows (the 36k read +9 %) |
+| `Q4E_PF_TSKIP=1` | 0 (off) | 1 | the read's experts: token groups of a tile that hold no slot leave the products out (+1.5 %) |
+| `Q4E_PF_GDNSIDE=2` | 0 (off) | 2 | the read's GDN recurrence on a stream of its own, beside the next half's work (+0.6 %) |
+| `Q4E_SELR=2` | 0 (off) | 2 | QSA's one-block selection reads a token's scores once (`1`); `2` also selects in three radix passes of 12, 12 and 8 bits into one histogram (`k_idx_selq`: 40 → 23 µs a layer at 36k) |
+| `Q4E_PF_QSA2=1` | 0 (`k_pf_qsap`) | 1 | (16 Dec) the read's QSA attention as `k_pf_qsa2`: 64 threads a block, q in registers, whole K / V rows through shared memory as f32, the parts of `k_pf_qsa` bit for bit (P100 at ~36k: 4.78 µs a token against `k_pf_qsap`'s 7.10; the 36k read −2.0 %, 137k −1.7 %) |
+| `Q4E_PF_CHUNK=4096` | 4096 / 3072 / 2048 by the free memory, 2048 with extra slots | one-chat config only | the read's chunk |
 
 On by default in the engine since 8 Dec (`Q4E_OFF=name` turns one off; `Q4E_ON=name` turns on the ones not listed here):
 
@@ -533,6 +601,32 @@ Two things we measured that the knobs do not say:
   the oldest still goes first). The pool's size is the main lever: a conversation that must not be thrown out has to
   stay within reach of one of the cards' slots.
 
+### Swapped, not thrown out (17 Dec 2026)
+
+Three Hermes agents with conversations of 330-390k tokens each and a pool of 12000 MiB a card: two parked conversations fit, and
+slot 0 holds the third. But slot 0's conversation was parked before the next one came out of the pool, so for that moment the
+pool had to hold all three, and each turn's parking threw out the conversation the turn after it needed. In three days of our
+server's log that was 420 prompts of up to 368k tokens read again whole: 9.7 hours of reading.
+
+- **The swap:** when parking slot 0's conversation the usual way would throw out another conversation (not an older form of
+  it), the parked conversation the prompt goes on from comes in in its place. Its host rows go to the far end of slot 0's host
+  arrays first (they hold `--max-context` positions, and the two conversations fit side by side when their positions add up to
+  that or fewer), its card parts to plain memory; it leaves the pool, slot 0's conversation is parked in the room that leaves,
+  and its rows move to the arrays' start. The same bytes as bringing it back the usual way. `Q4E_PARK_SWAP=0` turns it off.
+- **Parks that never cost another conversation:** a prompt parked as read, and a dead branch (slot 0's conversation when the
+  next prompt shares 90 % or more of it: a turn cut at the thinking budget and sent again with a wrap-up, a tool call written
+  again) throw out only older forms of themselves. Before, the dead branch of one agent threw out the other agent's
+  conversation. `Q4E_PARK_PROMPT_EVICT=1`: as before.
+
+`bench/two_agents.py` (two agents, 8 turns each, one at a time, greedy), through Strata's server, 125 W, our four-chat config:
+
+| Pool a card | Prompt tokens read again | The 16 calls | Replies |
+|---|---:|---:|---|
+| 6000 MiB (nothing thrown out), before | 133,018 | 151.7 s | the reference |
+| 6000 MiB, now | 133,018 | 152.1 s | the same, 16 of 16 |
+| 1200 MiB, before | 362,964 | 259.2 s | |
+| 1200 MiB, now (10 swaps) | **145,585** | **148.3 s** | the same in every call that kept as much |
+
 ## Pictures
 
 The profile runs Strata's picture encoder (`strata-vision`, Unsloth's `mmproj-F16.gguf`, on the CPU) as for `strata-split-2`;
@@ -589,9 +683,156 @@ exercises with unit tests, two rounds, temperature 0.2.
 | Strata 0.2.29, MTP | 81.6 | 4.7 | 1,212 | 21/24 |
 | **q4e, `ARCH=sm_61`, MTP 3** | **121.8** | **3.2** | 840 | 20/24 |
 
-Limits: no pictures; prompts read slower than llama.cpp (1,150 tokens/s) and Strata (1,212) on the same cards; Titan Xp
+Limits: no pictures (the 24 GB cards below do take them); prompts read slower than llama.cpp (1,150 tokens/s) and Strata (1,212) on the same cards; Titan Xp
 only (a GTX 1080 Ti's 11 GB will most likely not fit); 64k of context (K/V past 6,144 positions in host memory; 128k does not
 fit, the MTP layer's K/V stays on the cards); Pascal stops at driver 580 and CUDA 12.9.
+
+## Tesla P40 (sm_61, 24 GB cards)
+
+`ARCH=sm_61 bash engine-q4e/build.sh` runs q4e on two **Tesla P40 24 GB** — GP102, the Titan Xp's die with twice the
+memory. The build defines `Q4E_TITAN` exactly as for the Titan Xp, and nothing behind `#ifdef Q4E_TITAN` had to change:
+on 24 GB the parts written for 12 GB simply are not needed. Checked on one machine, 15-17 Dec 2026: a Proxmox VM, Xeon
+E5-2697 v4, 8 cores, 192 GiB RAM, one NUMA node, the two cards vfio-passthrough, driver 580.196.11, built in
+`nvidia/cuda:12.6.1-devel-ubuntu24.04` with gcc 13, cards limited to 200 W. Unsloth's UD-Q4_K_XL, the file the main
+profiles use (not ggml-org's GGUF); the engine reports 22,906 MiB usable per card.
+
+- **Nothing is down-quantised.** `Q4E_KEEP_Q6K=1` keeps the Q6_K down experts: 790 MiB more a card than the Titan
+  profile, and 3,131 MiB per card are still free with the four-chat config below.
+- **The read in 4,096-token chunks** instead of 512. `Q4E_PF32_MOE=1`, `Q4E_PF_TSKIP=1`, `Q4E_PF_HCSPLIT=1` and
+  `Q4E_PF_GDNSIDE=2` as in the Titan section; `k_gemm32` is what makes the read fast on GP102. 8,192 is about 1 % more
+  than 4,096.
+- **`Q4E_PF_QSA2=1` pays here too.** It is in the two shipped configs since 17 Dec, but it is not a code default
+  (`q4e_pf.cuh` reads the variable), so a hand-written profile has to name it. Rebuilt against `d1fbd26f` on 17 Dec:
+  a 140,043-token read 125.7 s = 1,115 tok/s against 129.5 s = 1,080 with it off, a 36,710-token read 31.64 s =
+  1,160 tok/s against 32.70 s with the previous binary — about 3 %, the same direction as upstream's −2.0 % at 36k.
+  Decode and every token identical (coding ladder 12/12).
+- **`Q4E_READ_POWER` is a no-op on these cards.** The code leaves a limit that is already at or above the requested
+  watts alone (`q4e_pf_read.cuh`), and ours are capped at 200 W, so there is nothing to raise. Upstream's gain
+  (1,724 -> 2,000 tok/s at 36k on a P100 at 125 W) needs headroom these cards do not have.
+- **No K/V cap.** `Q4E_KV_CACHE`, `Q4E_KV_KEEP_MIB` and `Q4E_KV_KEEP_TIER_MIB` are not set: K/V for all 131,072
+  positions sits on the cards, and the warm load is 21.5 s rather than 118.9 s.
+- **Context is free up to 384k.** 131,072, 262,144 and 393,216 positions measure the same in every probe. 786,432 is
+  where it stops fitting: the log then reads `K/V for 786432 positions: in host memory, a cache of 682708 on the
+  cards`, only 132 MiB per card is left, and RAM goes from ~112 GiB to ~131 GiB. Writing is unchanged (112.9 against
+  113.2), so 768k works — there is just nothing left on the cards for anything else.
+- **Pictures work.** `--vision`, `strata-vision` on the CPU, Unsloth's `mmproj-F16.gguf`: four probes (read text off a
+  picture, count shapes, read a bar chart, read an invoice) answered right, 6.2-9.7 s for a 640x480 image. So the "no
+  pictures" in the Titan limits is the 12 GB build, not the arch — we have no Titan cards to check. The projector has
+  to be the one for this model: a projector from another model answers every picture request with `bad embeddings file
+  (expected strata-vision records of width 2048)`.
+- **P2P is not there, and the engine does not need it.** The cards are passthrough into a VM, so `peer_probe` reports
+  "the cards report no peer access" in 0.1 s on its own and the sums go through pinned host memory. Nothing has to be
+  set. "Two cards that can reach each other (P2P)" in "Build and run" is not a requirement on a machine like this one.
+
+The four-chat server on 2 x 24 GB (Strata 0.2.32-cuda12, `serve.server --engine strata`, the binary built with
+`ARCH=sm_61`: 24,956,040 B, sha256 `036fafe49dab0908873e1e970365b53184677b5af619ec5a9a4bd2c8322f7fdb`, from `d1fbd26f`
+on 17 Dec; the 16 Dec build off `64a73ef` is 24,888,600 B, sha256 `fae139c1a0692fe4265b050e498f5b1212b168a34ceae20f54df8324d0e0aee6`,
+and behaves the same apart from the read rate above). It is statically
+linked against the CUDA runtime — `ldd` shows only libc, libstdc++, libm and libgcc_s — so the container needs the
+driver and nothing else):
+
+```
+Q4E_KEEP_Q6K=1 Q4E_PF=1 Q4E_PF_CHUNK=4096 Q4E_PF_TSKIP=1 Q4E_PF32_MOE=1 Q4E_PF_HCSPLIT=1
+Q4E_PF_GDNSIDE=2 Q4E_SELR=2 Q4E_PF_QSA2=1 Q4E_SLOT_CTX=32768,8192,8192 Q4E_PARK_PROMPT_MAX=131072
+--native Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --mtp nextn --draft-vocab draft_vocab_sl.bin
+--max-context 393216 --spec 2 --lookup 15 --batch 4 --conversation-cache-mib 16384 --vision
+```
+
+That is `profile/qwen4-35b-q4e-p40-384k.template.json`, in the same template form as the others (`setup.sh` has no
+`--template` option, so the config is written directly):
+
+```
+python3 profile/fill_profile.py --models /data/qwen4-35b/models --model qwen4_35b --engine q4e --mtp nextn \
+  --tokenizer /data/qwen4-35b/prep/tokenizer \
+  --vision-exe /data/qwen4-35b/strata-v0.2.9/build-vision/bin/strata-vision \
+  --template profile/qwen4-35b-q4e-p40-384k.template.json --out /data/qwen4-35b/profile-p40.json
+```
+
+Measured 16 Dec 2026, temperature 0, the engine's own numbers from `q4e.log`. The first column is the Titan run block
+above on these same cards and the same GGUF:
+
+| | 64k, the Titan caps | 128k, retuned | 384k, four slots, `--spec 2` |
+|---|---:|---:|---:|
+| warm load | 118.9 s | 21.5 s | 30.7 s |
+| free a card when serving | 10,523 MiB | 7,143 MiB | 3,131 MiB |
+| K/V | 6,144 positions cached, the rest in host memory | all 131,072 on the cards | all 393,216 on the cards |
+| writing, one chat | 101.1 tok/s (`bench.py --tests fresh`) | 113.2 tok/s (the engine's log line, a 1,500-token answer) | **117.9** tok/s, same measure |
+| writing, four chats at once | - | - | **151.3** tok/s in all four together |
+| reading, a cold 12k prompt | 727 tok/s | 1,133 tok/s | 1,076 tok/s (11.15 s wall) |
+| RAM | ~23 GiB | ~23 GiB | ~49.6 GiB |
+| energy | - | - | 1.19 J/token (idle 108 W, mean 241.5 W while writing) |
+
+Writing does not fall off with depth (900-token answers): 110.4 tok/s at 1,000 positions, 106.5 at 8,000, 108.8 at
+32,000, 104.9 at 131,072, 103.7 at 262,144. `--spec 2` is the better spec here: 117.9 against 113.2 at `--spec 3`
+(133.1 against 138.3 at `--spec 4`, wall-clock). The Titan section uses `--spec 3`, so which spec is best depends on
+the card. `--batch 2` instead of 4 gives 124.0 with four chats and 3,269 MiB free per card.
+
+Coding, `bench/coding/` run exactly as written (reasoning effort low, temperature 0), 16 Dec 2026: **40 of the 45
+functions** (37 of the 41 in English; missed `mediana`, `rotacija`, `tabela`, `slug`, `diff`), **25 of the 26 edits**
+(14 of the 15 English; only `sekunde_en` failed; no `oldString` was ever refused), **16 of the 16 English questions**,
+the four open prompts clean. 41,303 tokens in the two runs, 115.3 and 162.9 tok/s. These are not comparable to
+docs/GUIDE.md's 41/41 and 15/15 — that is `strata-split-2` on P100 cards — but they are the same tasks and the same
+runner, and they are the first `bench/coding` numbers we have seen for q4e.
+
+Two things worth knowing before running one for a week:
+
+- `restart: unless-stopped` brings the server back when the engine dies inside the container (serving again in about a
+  minute), but not after `docker kill`: exit 137 and the container stays down.
+- A prompt longer than `Q4E_PARK_PROMPT_MAX` (32,768 by default) is read again in full on the next turn even when the
+  conversation is parked: `prompt 100882 = 0 reused + 100882 read`, 92 s. At 131,072 the next turn reuses 100,032 of
+  the 100,033 positions and takes 1.23 s.
+
+## Two Tesla M40 24 GB (sm_52)
+
+`ARCH=sm_52 bash engine-q4e/build.sh` builds q4e for two **Tesla M40 24 GB** (Maxwell, 2015). Maxwell has no f16
+arithmetic, so:
+
+- **The prompt is read in f32.** An sm_52 build is always a `Q4E_TITAN` build, as for the Titan Xp, so the prompt's
+  products are f32 (`k_gemm32`). The f16 prompt kernels are compiled but never run.
+- **`__hfma2` comes from `src/q4e_sm52.cuh`.** CUDA 12.x emulates `__hadd2`, `__hmul2` and `__hsub2` on sm_52 but not
+  `__hfma2`. The header adds it the same way: two f32 FMAs, each rounded to f16 once. plutext's report of q4e on two
+  M40s used the same shim (#64).
+- **Answers are the P100's at rounding level, not bit for bit:** the M40 multiplies in f32 where the P100 rounds f16
+  products. Within the M40 build, the MTP drafts, `Q4E_PF_QSA2` and the chunked read keep their bits.
+- **CUDA 12.x is required.** CUDA 13 dropped Maxwell.
+
+Two fixes came from the M40:
+
+- **Parking on Maxwell.** Registered host memory (`Q4E_NUMA=1`) has a different address on an M40 card than on the host.
+  Parking a conversation copied QSA's raw keys from the card's address, and the engine ended at the second conversation.
+  Host code now reaches mapped buffers through their host address. On Pascal the two addresses are the same, and nothing
+  changes there.
+- **`Q4E_TABLES_PIN=1`** page-locks PLE's 10.7 GB table. On a 30 GB server, the model's 36 GB read at load filled the page
+  cache, and the kernel swapped the table out. A 36k read then waited on the swap and took 94-158 s; pinned, it took
+  45.1 s, with the same bits.
+
+`profile/qwen4-35b-q4e-m40-512k.template.json` is the config we ran. It fills like the P40 one above
+(`fill_profile.py ... --template profile/qwen4-35b-q4e-m40-512k.template.json`):
+
+- UD-Q4_K_XL at 512k, three conversations at once (`--batch 3`, slots of 53,248 and 8,192), every K/V row on the cards,
+  `--spec 2`;
+- `Q4E_KEEP_Q6K=1`, without which the Titan build lowers the Q6_K down experts to Q5_K for 12 GB cards;
+- plutext's read switches: `Q4E_PF_CHUNK=8192`, `Q4E_PF_MBT=64`, `Q4E_PF_HCSPLIT=1`, `Q4E_PF_GDNSIDE=2`, `Q4E_SELR=2`;
+- `Q4E_PF_QSA2=1`, which keeps the same bits on the M40;
+- `Q4E_NUMA=1` and `Q4E_TABLES_PIN=1`;
+- for 30 GB of RAM: a 2,000 MiB parking pool a card, checkpoints every 16,384 positions and no conversation cache;
+- no `Q4E_READ_POWER`: the cards stay at their 220 W.
+
+Measured on 17 Dec 2026 on our two-M40 server (Xeon Bronze 3106, 30 GiB RAM, cards at 220 W and 1114 MHz, CUDA 12.4,
+driver 580), through Strata v0.2.9's server:
+
+| Test | Result |
+|---|---:|
+| fresh answer | **89.7 tok/s** (79-98) |
+| edits (Python / Markdown) | 173 / 178 tok/s |
+| reading a 36.4k prompt | **787 tok/s** |
+| writing after it | 79 tok/s |
+
+Other results from the same run:
+
+- Three conversations at once answered correctly, and a picture was described correctly.
+- RAM peaked at 21.9 GB and the cards used 22.1 GB each.
+- While writing, both cards are busy 96-97 % of the time, so the cards limit writing, not the CPU.
 
 ## Limits
 

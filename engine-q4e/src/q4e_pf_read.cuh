@@ -176,6 +176,9 @@ T* dmal(size_t n, const char* who = __builtin_FUNCTION()) {
 
 template <class P, int NT, int RG, int RL, int TL>
 void run_gemm(const P& p, dim3 g, cudaStream_t st) {
+#if Q4E_F32
+    k_gemm32<P, NT, RG, RL, TL><<<g, NT, 0, st>>>(p);   // f32 (GP104's FP16 is 1/64 of its f32)
+#else
 #ifdef Q4E_TITAN
     if constexpr ((RG * RL + (NT / RG) * TL) * 256 <= 49152) {   // the f32 product (Q4E_PF32=0: the f16 one)
         if (titan_pf32()) {
@@ -187,6 +190,7 @@ void run_gemm(const P& p, dim3 g, cudaStream_t st) {
     if (g_fold == 1) k_gemm<P, NT, RG, RL, TL, 1><<<g, NT, 0, st>>>(p);
     else if (g_fold == 2) k_gemm<P, NT, RG, RL, TL, 2><<<g, NT, 0, st>>>(p);
     else k_gemm<P, NT, RG, RL, TL, 0><<<g, NT, 0, st>>>(p);
+#endif
 }
 // Y (+)= g scale W . X for Q8_0 rows 0..M-1 of m (rows ldw = m.ncols long), splits of K columns
 inline void dense8(const Mat& m, int M, int K, int splits, const __half* X, int ldx, int T, float* Y, int ldy, size_t ysplit, float scale, int acc,
@@ -194,9 +198,14 @@ inline void dense8(const Mat& m, int M, int K, int splits, const __half* X, int 
     if (!m.q8) throw std::runtime_error("q4e-pf: a dense product needs Q8_0");
     const Dense8 p{m.q8, m.q8d, M, K, m.ncols, X, ldx, T, Y, ldy, ysplit, scale, acc, gs, gstride};
     cfg = cfg < 0 ? g_cfg : cfg;
+#if Q4E_F32
+    (void) cfg;   // the f32 build's one dense tile: 128 rows x 32 tokens
+    run_gemm<Dense8, 128, 16, 8, 4>(p, dim3(cdiv(M, 128), cdiv(T, 32), splits), st);
+#else
     if (cfg == 1) run_gemm<Dense8, 128, 16, 8, 8>(p, dim3(cdiv(M, 128), cdiv(T, 64), splits), st);
     else if (cfg == 2) run_gemm<Dense8, 128, 8, 8, 4>(p, dim3(cdiv(M, 64), cdiv(T, 64), splits), st);
     else run_gemm<Dense8, 256, 16, 8, 4>(p, dim3(cdiv(M, 128), cdiv(T, 64), splits), st);
+#endif
 }
 template <class F>
 void kq_dispatch(int type, F&& f) {
@@ -377,8 +386,12 @@ struct Chunk {
         k_pf_inject<<<cdiv(T, 2), 256, 0, b.st>>>(di.q8, di.q8d, b.res, norm, b.rs, b.li, T);
         k_pf_lo<<<T, LR, 0, b.st>>>(b.lip, (size_t) T * LR, b.li, b.lo);
         const HcUp p{up.q8, up.q8d, b.lo, T, LR, b.res, b.rs, norm, b.mixed, b.mixed_h};
-        // tiles of 64 x 64 (5 Dec, 2,048 tokens: 1.259 ms against 1.353 with 128 x 64; the same sums)
+        // P100: tiles of 64 x 64 (5 Dec, 2,048 tokens: 1.259 ms against 1.353 with 128 x 64; the same sums); P5000: 128 x 32 f32
+#if Q4E_F32
+        run_gemm<HcUp, 128, 16, 8, 4>(p, dim3(D / 128, cdiv(T, 32)), b.st);
+#else
         run_gemm<HcUp, 128, 8, 8, 4>(p, dim3(D / 64, cdiv(T, 64)), b.st);
+#endif
     }
     static void ple(Bufs& b, const Layer& L, int T) {
         for (int s0 = 0; s0 < T; s0 += Bufs::PS) {
@@ -592,6 +605,10 @@ struct Chunk {
         kq_dispatch(L.gu_type, [&](auto ty) {
             constexpr int TY = decltype(ty)::value;
             const MoeGU<TY> p{L.gate_e, L.up_e, L.gu_rb, L.gu_eb, mt, b.mixed_h, N, b.h, g_hscale};
+#if Q4E_F32
+            if (g_mbt == 64) run_gemm<MoeGU<TY>, 128, 8, 8, 4>(p, dim3(maxt, 2 * FFH / 64), b.st);   // 64 rows x 64 slots
+            else run_gemm<MoeGU<TY>, 128, 16, 8, 4>(p, dim3(maxt, FFH / 64), b.st);   // 128 rows x 32 slots (g_mbt 16 is clamped to 32)
+#else
 #ifdef Q4E_TITAN
             const int tsh = titan_pf32() ? titan_moe_shape() : 0;   // Q4E_PF32_MOE
             if (tsh == 1) k_gemm32<MoeGU<TY>, 128, 16, 8, 2><<<dim3(maxt, FFH / 64), 128, 0, b.st>>>(p);
@@ -603,6 +620,7 @@ struct Chunk {
 #endif
             else if (g_mbt == 64) run_gemm<MoeGU<TY>, 128, 8, 8, 4>(p, dim3(maxt, 2 * FFH / 64), b.st);   // 64 rows x 64 slots
             else run_gemm<MoeGU<TY>, 128, 16, 8, 4>(p, dim3(maxt, FFH / 64), b.st);
+#endif
         });
     }
     static void down(Bufs& b, const Layer& L, int T) {
@@ -611,6 +629,10 @@ struct Chunk {
         kq_dispatch(L.d_type, [&](auto ty) {
             constexpr int TY = decltype(ty)::value;
             const MoeDown<TY> p{L.down_e, L.d_rb, L.d_eb, mt, b.h, b.wsel, b.ye, 1.f / g_hscale, FFH};
+#if Q4E_F32
+            if (g_mbt == 64) run_gemm<MoeDown<TY>, 128, 8, 8, 4>(p, dim3(maxt, N / 64), b.st);
+            else run_gemm<MoeDown<TY>, 128, 16, 8, 4>(p, dim3(maxt, N / 128), b.st);
+#else
 #ifdef Q4E_TITAN
             const int tsh = titan_pf32() ? titan_moe_shape() : 0;   // Q4E_PF32_MOE
             if (tsh == 1) k_gemm32<MoeDown<TY>, 128, 16, 8, 2><<<dim3(maxt, N / 128), 128, 0, b.st>>>(p);
@@ -622,6 +644,7 @@ struct Chunk {
 #endif
             else if (g_mbt == 64) run_gemm<MoeDown<TY>, 128, 8, 8, 4>(p, dim3(maxt, N / 64), b.st);
             else run_gemm<MoeDown<TY>, 128, 16, 8, 4>(p, dim3(maxt, N / 128), b.st);
+#endif
         });
     }
     static void experts(Bufs& b, const Layer& L, int T) {
@@ -1264,6 +1287,12 @@ inline Reader* make_reader(Engine& en, bool mtp, bool slots = false) {
     if (const char* e = std::getenv("Q4E_PF_MBT")) g_mbt = std::atoi(e) == 16 || std::atoi(e) == 64 ? std::atoi(e) : 32;   // expert tile slots
 #ifdef Q4E_TITAN
     if (titan_pf32() && titan_moe_shape()) g_mbt = titan_moe_shape() == 3 ? 8 : 16;   // the f32 tiles' slots
+#endif
+#if Q4E_F32
+    if (g_mbt == 16) {   // 256 f32 rows x 16 slots would take 69 KB of shared memory (48 KB a block at most)
+        g_mbt = 32;
+        std::fprintf(stderr, "q4e: Q4E_PF_MBT=16 on sm_61: expert tiles of 32 slots (f32 shared memory)\n");
+    }
 #endif
     size_t fr = SIZE_MAX, f0 = 0, t0 = 0;
     for (auto& kc : en.k) {

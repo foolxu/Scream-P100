@@ -1551,7 +1551,7 @@ static void check_supported(const Gguf& g) {
     }
 }
 
-Model::Model(const std::string& path, Load how, Store* store, const std::string* image) : g(path) {
+Model::Model(const std::string& path, Load how, Store* store, const std::string* image, bool force_rope_none) : g(path), rope_none(force_rope_none) {
     // the cards first: reading the embeddings into RAM below takes seconds on a cold cache
     {
         int ndev = 0;
@@ -1610,15 +1610,17 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
 #endif
     eps = (float) g.f(p + "attention.layer_norm_rms_epsilon");
     rope_base = (float) g.f(p + "rope.freq_base");
-    // the trained length bounds the context (Engine refuses past it, or past it x FNX_ROPE_SCALE), so a model must name it
+    // The trained length normally bounds the context (Engine refuses past it, or past it x FNX_ROPE_SCALE). The serving
+    // engine can explicitly override scaling with --rope-scaling none and keep native angles at longer contexts.
     {
         const int64_t n = g.i(p + "context_length");
         if (n <= 0 || n > INT32_MAX) throw std::runtime_error("fnx: " + p + "context_length " + std::to_string(n) + " is not a context length");
         ctx_train = (int) n;
     }
-    // the model's own rotary scaling, which Engine runs by default (choose_rope); what sFNX cannot follow throws here
+    // the model's own rotary scaling, which Engine runs by default (choose_rope); an explicit --rope-scaling none
+    // overrides the scaling metadata but still validates the model's M-RoPE layout and per-pair frequency table.
     {
-        const ModelRope mr = model_rope(g, p);
+        const ModelRope mr = model_rope(g, p, rope_none);
         yarn_factor = mr.yarn_factor;
         yarn_orig = mr.yarn_orig;
     }

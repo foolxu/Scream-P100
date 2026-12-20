@@ -12,6 +12,7 @@
 | `CMakeLists.txt`, `build.sh`, `setup.sh`, `run.sh`, `scripts/`, `profile/`, `bench/`, `docs/`, `history/` | ours; `bench/bench.py` reads its texts from a Strata checkout at run time | MIT (ours) |
 | `engine-32g/` | ours: the low-RAM engine's four patches and `ssd.hpp` (the 32 GB and 64 GB modes), which `build.sh --32g` applies to a copy of `engine/` | MIT (ours) |
 | `engine-q4e/` | ours, written from scratch: q4e, the engine for Qwen4-35B-A3B and several conversations at once (its CUDA kernels, GGUF reader and engine line protocol). It holds no Strata or sFNX code; the model's math follows llama.cpp's `src/models/qwen4exp.cpp`, written from its description | MIT (ours) |
+| `engine-m5n/` | ours, written from scratch: m5n, the engine and server for Mistral 5 Nano. `src/q4e_serve.*`, `src/gguf_min.*` and `src/m5n_power.hpp` come from our `engine-q4e/`; the model's math follows llama.cpp's `src/models/nemochonk.cpp`, written from its description; `serve/m5n_tok.cpp` and `ref/ref_dump.cpp` link llama.cpp (MIT) as a library | MIT (ours) |
 
 [docs/PROVENANCE.md](docs/PROVENANCE.md) says for every file in `engine/` whether it is Strata's unchanged, Strata's
 modified, or new, with its SHA-256. [docs/upstream-v0.2.10.diff](docs/upstream-v0.2.10.diff) is every change against

@@ -66,6 +66,81 @@ included: you download them yourself (see "Prepare the model files").
   every change in [docs/upstream-v0.2.10.diff](upstream-v0.2.10.diff).
 - Engine switches: [docs/SWITCHES.md](SWITCHES.md). How the port came about: [docs/HISTORY.md](HISTORY.md).
 
+### Two Quadro P5000 16 GB
+
+The same sources also build for **two Quadro P5000 16 GB** (Pascal GP104, sm_61). The cards have the P100's 16 GB and its
+integer dot products — DP4A is a hardware instruction on sm_61, which the `hc` read and the attention kernels' int8 dots
+take — but 20 SMs in place of 56, 288 GB/s in place of 732, and **FP16 arithmetic at 1/64 of FP32** instead of twice it.
+The P100 kernels that multiply f16 tiles and f16 rows are therefore the wrong tool for the prompt path and for decode, and
+those two paths change:
+
+```bash
+CUDA=/path/to/cuda-12.4 bash build.sh --p5000   # build-p5000/split/strata-split-2
+bash setup.sh DATA --p5000 --gpu 0,1            # the IQ3_S model, the default 96 GB mode only
+bash run.sh DATA
+```
+
+`setup.sh --p5000` is the IQ3_S file in the default 96 GB mode (no `--ram`, `--coder`, `--fast`, `--cpu-experts` or
+`--pictures-gpu`), and the build is sm_61 only: it does not run on P100 (sm_60) or M40 (sm_52) cards, and those builds
+do not run on P5000s. `CUDA=` needs a CUDA 12.x toolkit: 12.0 does not compile this engine, and `scripts/toolchain.sh`
+picks the host compiler to match (12.0–12.3 g++-12, 12.4–12.7 g++-13, 12.8+ g++-14; `HOSTCXX` overrides).
+
+- **Prompt-path experts.** `engine/src/p5000_pf_gemm.cuh` (new; `FNX_P5000_PF` on by default in an sm_61 build) replaces
+  the f16 tiles of `k_gemm4_job` with an f32 tile GEMM, the design of the M40 port (`m40_pf_gemm.cuh` on `origin/m40-2x`):
+  a block is 128 rows of the expert by 96, 48 or 16 tokens of a job, each thread decodes its row's 32-value run straight
+  to f32 (the scale times the grid value is exact in f32) and the token values go to f32 once per block in shared memory;
+  the sums are f32 FMAs in k order, so the same result from run to run. The weights are not rounded to f16 first like the
+  P100's, so a P5000 answer is the P100 release's at rounding level — the bar the M40 build was held to (see "Exact and
+  lossy"). `FNX_P5000_PF=0` puts the f16 kernel back, which is the P100's bits and much slower here.
+- **Decode-path experts.** `engine/src/p5000_rows.cuh` (new; `FNX_P5000_ROWS` on by default in an sm_61 build) is the
+  decode counterpart, a port of the M40's `m40_moe_rows.cuh` adapted to this engine's f16 activation rows: a lane owns a
+  row of the expert and the job's tokens, the rows are converted to f32 once into shared memory a group at a time, and
+  each weight run is decoded straight to f32 (the grids' bytes and a scale, as ggml's `dequantize_row_*`). A run's sums
+  stay on the grid's small integers and its scale goes on once, so a token costs f32 FMAs instead of half2 ones; the
+  weights are not rounded to f16, so a P5000 answer is the P100 release's at rounding level. `FNX_P5000_ROWS=0` puts the
+  P100's f16 row kernel back (much slower here). Gate|up of a window of up to 4 rows spreads five lanes over a row's
+  chunks (`FNX_P5000_LPR`, default 5; 1 off): a row a lane would give 640 rows five blocks, too few warps to hide the
+  loads.
+- **Everything else stays the P100's kernels.** The attention (prompt, and decode with the profile's `FNX_P100_ATTN_DEC=1`)
+  and the dense matrices run the f32/int8 P100 kernels on any sm < 70 build. The sm_60 kernels and the P100 build's bits
+  are unchanged: `--p5000` adds sm_61 paths instead of editing the sm_60 ones.
+- **The prompt path's dense products are f32.** The P100 profile sets `FNX_PF_F16ACC=1`, which makes cuBLAS run the
+  dense prompts' GEMMs with `CUBLAS_COMPUTE_16F`; on GP104 half2 is 1/64 of f32, and that alone took a 1,361-token read
+  to 57.8 s (25 tok/s). The sm_61 engine ignores the switch (it logs that it did): it dequantizes the Q8_0 weights to f32
+  and runs SGEMM (`engine/src/prefill.cu`'s `pf_sgemm32`, staging the f16 activations to `p.xf`), and the same read takes
+  3.5 s (385 tok/s). `profile/fill_profile.py --p5000` writes `FNX_PF_F16ACC=0` so the profile says what runs.
+- **`--lookup 3` and `FNX_READ_WINDOWS=32`** (P100: 15 and 144). As on the M40, whose cards have the same f16 arithmetic,
+  a verify window over four rows costs more per token than it pays: the f32 row kernels' fast form is the five-lanes-a-row
+  gate|up for up to 4 rows, and `--lookup 3` keeps lookup windows at four rows. Edits with 15: 39.5 / 38.8 tok/s; with 3:
+  58.9 / 60.9. `FNX_READ_WINDOWS=32` sends prompts over 32 rows through the prompt path, whose f32 GEMMs are several times
+  faster per token than the row kernels. `setup.sh --p5000` writes both; the other builds keep the P100's values.
+
+**mdh-technics's numbers** (measured by mdh-technics on two Quadro P5000 16 GB, 96 GB of RAM; this folder's sources, one
+freshly loaded engine, `bench/bench.py` through Strata v0.2.9's server at `FNX_ROUTE_PRIOR=0`; the P100 columns are
+"Our numbers" below, same tests):
+
+| Test | 2 x P5000 | 2 x P100 |
+|---|---:|---:|
+| Fresh writing: 12 new prompts, 300 tokens each (tok/s) | 46.9 | 66.5 |
+| Edit: `tools/collect_profile_traces.py`, 1,197 tokens (tok/s) | 58.9 | 110.7 |
+| Edit: 5,000 characters of `docs/SECOND_GPU.md`, 1,228 tokens (tok/s) | 60.9 | 115.8 |
+| Cold read of 38,862 tokens (tok/s) | 487.5 | 1,012 |
+| Writing right after that read (tok/s) | 44.4 | 61.5 |
+| New messages: 2,029 / 3,586 / 5,259 / 7,142 / 11,081 / 14,212 / 20,243 tokens (tok/s) | 416 / 450 / 453 / 428 / 467 / 457 / 460 | 729 / 854 / 900 / 842 / 1,000 / 927 / 961 |
+| Load, until the server reports loaded | 481 s (29 GiB of experts read into RAM) | 308 s |
+
+The P5000 build is not the P100 build's bits: its f32 paths round differently. Four prompts were run through both this
+engine and the same engine with the P100's f16 kernels forced on (`FNX_P5000_ROWS=0 FNX_P5000_PF=0`): two completions were
+byte for byte the same, and the other two differed only in the reasoning's wording and ended with the same final answer;
+a wider 12-prompt set agreed on the first 16 tokens in all 12. That is the M40 build's bar (see "Exact and lossy"): the
+same tokens at rounding level, not the same bits.
+
+The cards' 288 GB/s in place of 732 and 20 SMs in place of 56 explain most of the distance (the long read is at 2.1x the
+P100's time for 2.5x less bandwidth). The two rewritten paths add no further penalty: the profile's `gu`/`down` (the
+routed experts) take about 29 ms of a four-row edit window's 60 ms, and the f32 prompt GEMMs keep a full prompt read
+within 2.1x of the P100's.
+
+
 ## Our numbers
 
 > All numbers in this guide come from one machine: **two Tesla P100 16 GB, each on its own PCIe 3.0 x16 link** (11.9-12.3
@@ -1116,6 +1191,7 @@ after about 5 minutes; then the API is at `http://127.0.0.1:8080/v1`.
 | `--native` | shard 1 | the model; shard 2 is found beside it |
 | `--mtp`, `--draft-vocab` | the MTP folder, `draft_vocab_sl.bin` | the draft layer and the tokens it may propose |
 | `--max-context` | 524288 | with `FNX_ROPE_SCALE=2 FNX_YARN_ORIG_CTX=262144` (YaRN x2); longer requests get HTTP 400 |
+| `--rope-scaling none` | optional | keep native RoPE frequencies without interpolation. Remove `--rope-scale`, `FNX_ROPE_SCALE` and `FNX_YARN_ORIG_CTX` first. The engine warns above the original trained length and still checks the model's rotary type and unsupported keys |
 | `--spec`, `--lookup` | 4, 15 | MTP draft depth; prompt-lookup drafts of up to 15 tokens (edits) |
 | `--conversation-cache-mib` | 4000 | parked conversations in RAM, so returning to one does not read it again |
 | `--batch` | 1 | one request at a time |

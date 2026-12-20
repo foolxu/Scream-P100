@@ -1,0 +1,24 @@
+def fibonacci(n):
+    """Return the n-th Fibonacci number using an iterative approach."""
+    if n < 2:
+        return n
+    a, b = 0, 1
+    for _ in range(n - 1):
+        a, b = b, a + b
+    return b
+
+
+def is_prime(n):
+    """Return True if n is a prime number."""
+    if n < 2:
+        return False
+    i = 2
+    while i * i <= n:
+        if n % i == 0:
+            return False
+        i += 1
+    return True
+
+
+def primes_up_to(limit):
+    """Return a list of all prime numbers up to limit (inclusive)."""

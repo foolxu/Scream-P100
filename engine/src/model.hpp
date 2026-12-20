@@ -298,7 +298,8 @@ struct Model {
     int64_t ple_eos = 0;
     int64_t ple_image = 0;   // what the PLE n-grams read for an image cell (the 27B: its image-pad token)
     float eps = 1e-6f, rope_base = 1e7f;
-    int ctx_train = 0;   // the GGUF's context_length: the longest context the engine takes unscaled, and YaRN's n_ctx_orig
+    const bool rope_none;
+    int ctx_train = 0;   // the GGUF's trained context_length and YaRN's default n_ctx_orig; --rope-scaling none may exceed it
     double yarn_factor = 0;   // the GGUF's own YaRN (rope.scaling.type yarn): its factor, 0 for none
     int yarn_orig = 0;        // and its original_context_length, 0 when it names none (choose_rope, src/rope.hpp)
     int vocab = 0;
@@ -319,7 +320,8 @@ struct Model {
     std::vector<char> keep;
     bool kept(int g) const { return keep.empty() || keep[(size_t) g] != 0; }
     void load_expert_mask();   // reads FNX_EXPERT_MASK once (unset: keep stays empty)
-    explicit Model(const std::string& gguf_first_shard, Load how = Load::PLAIN, Store* store = nullptr, const std::string* image = nullptr);
+    explicit Model(const std::string& gguf_first_shard, Load how = Load::PLAIN, Store* store = nullptr, const std::string* image = nullptr,
+                   bool force_rope_none = false);
     // the residency and arena settings (FNX_EXPERT_RAM_GIB, FNX_ARENA, FNX_EXPERT_PROFILE) read again
     void choose_residency();
     // a worker's routed experts from their host copies: every one in VRAM, or an ExpertCache (with the arena: its

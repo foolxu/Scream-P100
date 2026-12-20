@@ -1,6 +1,7 @@
 # Builds the all-cards split engine (engine/, Strata's src/split ported to the Tesla P100) on its own, without the
-# rest of the Strata tree: one executable, strata-split-2, for two sm_60 cards. Use build.sh, which fetches the pinned
-# llama.cpp headers and passes the values below; the same flags built the production binary (see README, "Build").
+# rest of the Strata tree: one executable, strata-split-2, for two cards: sm_60 (P100, the default) or sm_61 (Quadro
+# P5000, build.sh --p5000). Use build.sh, which fetches the pinned llama.cpp headers and passes the values below; the
+# same flags built the production binary (see README, "Build").
 #
 #   -DSTRATA_GGML_DIR=<llama.cpp checkout at 3cf03257f219afbe7334045ff7c6a06ac68c627d>   (required: ggml-cuda headers)
 #   -DCMAKE_CUDA_ARCHITECTURES=60 -DSTRATA_SPLIT_ARCH=60 -DSTRATA_SPLIT_CARDS=2 -DSTRATA_SPLIT_PF_JOB=64   (the defaults here)
@@ -32,8 +33,8 @@ if(NOT STRATA_GGML_DIR OR NOT EXISTS "${STRATA_GGML_DIR}/ggml/src/ggml-cuda/vecd
   message(FATAL_ERROR "-DSTRATA_GGML_DIR=<llama.cpp checkout at 3cf03257f219afbe7334045ff7c6a06ac68c627d> is required "
                       "(build.sh fetches it); got '${STRATA_GGML_DIR}'")
 endif()
-if(NOT STRATA_SPLIT_ARCH STREQUAL "60")
-  message(WARNING "STRATA_SPLIT_ARCH=${STRATA_SPLIT_ARCH}: this release has only been built and run for sm_60 (Tesla P100)")
+if(NOT STRATA_SPLIT_ARCH STREQUAL "60" AND NOT STRATA_SPLIT_ARCH STREQUAL "61")
+  message(WARNING "STRATA_SPLIT_ARCH=${STRATA_SPLIT_ARCH}: this release has been built and run for sm_60 (Tesla P100) and sm_61 (Quadro P5000)")
 endif()
 
 if(STRATA_BUILD_TESTS)

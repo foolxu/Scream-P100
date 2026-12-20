@@ -13,6 +13,22 @@
 #pragma once
 #include "q4e_win.cuh"
 
+// the build's SM (q4e.cu / build.sh: -DQ4E_ARCH=61 for Quadro P5000, 60 otherwise); Q4E_F16=1: the P100's f16 prompt path on
+// sm_61, the comparison build (q4e.cu). Direct includers get the defaults.
+#ifndef Q4E_ARCH
+#define Q4E_ARCH 60
+#endif
+#ifndef Q4E_F16
+#define Q4E_F16 0
+#endif
+#ifndef Q4E_F32
+#if defined(Q4E_TITAN)
+#define Q4E_F32 0   // Titan Xp has its own f32 prompt path (k_gemm32 under Q4E_TITAN)
+#else
+#define Q4E_F32 (Q4E_ARCH >= 61 && !Q4E_F16)
+#endif
+#endif
+
 // x staged a quarter turn on in k_gemm (fewer register bank clashes, the same bits); -DQ4E_PF_ROT=0: as it was
 #ifndef Q4E_PF_ROT
 #define Q4E_PF_ROT 1
@@ -236,6 +252,93 @@ __device__ __forceinline__ void kq_dec(const Raw& r, int k0, int h, uint4* out) 
         out[3] = make_uint4(cv(vb[2], a1, 0x4140u), cv(vb[2], a1, 0x4342u), cv(vb[3], a1, 0x4140u), cv(vb[3], a1, 0x4342u));
     }
 }
+
+#if Q4E_F32
+// ---------------------------------------------------------------- f32 units (sm_61)
+// On GP104 (Quadro P5000) FP16 runs at 1/64 of the f32 rate: the decoders below produce f32 values, and k_gemm32 multiplies
+// them in f32. Same weights, activations and sums as the f16 path, rounded differently (f32, not f16): the P100 release's
+// answers at rounding level, as the M40 port's were. A byte becomes a float with a permute into 2^23's mantissa and one add
+// (I2F is quarter rate); the bias and scale fold into one FMA a value.
+__device__ __forceinline__ float b2f(uint32_t w, int i) {
+    return __uint_as_float(__byte_perm(w, 0x4B000000u, 0x7440u | i)) - 8388608.0f;
+}
+__device__ __forceinline__ float h2f(uint32_t u) { return __half2float(__ushort_as_half((unsigned short) u)); }
+// Q8_0 values: q d, q the signed byte (the sign bit flipped like q8_dec, then -128), exact, one rounding of the product
+__device__ __forceinline__ void q8_dec32(const Raw& r, float (&o)[32]) {
+    const float d0 = h2f(r.s & 0xFFFFu), d1 = h2f(r.s >> 16);
+    const float c0 = -128.0f * d0, c1 = -128.0f * d1;
+    const uint32_t wa[4] = {r.a.x, r.a.y, r.a.z, r.a.w}, wb[4] = {r.b.x, r.b.y, r.b.z, r.b.w};
+#pragma unroll
+    for (int k = 0; k < 4; ++k)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            o[4 * k + i] = fmaf(b2f(wa[k] ^ 0x80808080u, i), d0, c0);
+            o[16 + 4 * k + i] = fmaf(b2f(wb[k] ^ 0x80808080u, i), d1, c1);
+        }
+}
+// K-quant values: d sc q - dmin m (Q4_K, Q5_K) or d sc (q - 32) (Q6_K), q exact
+template <int TY>
+__device__ __forceinline__ void kq_dec32(const Raw& r, int k0, int h, float (&o)[32]) {
+    const uint32_t wa[4] = {r.a.x, r.a.y, r.a.z, r.a.w};
+    if constexpr (TY == T_IQ3_S || TY == T_IQ4_XS) {   // UD-Q3_K_XL's experts: the f16 units as floats (exact)
+        uint4 u[4];
+        iq_dec<TY>(r, (k0 >> 6) & 3, h, u);
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const uint32_t uw[4] = {u[q].x, u[q].y, u[q].z, u[q].w};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float2 f = __half22float2(u2h(uw[k]));
+                o[8 * q + 2 * k] = f.x, o[8 * q + 2 * k + 1] = f.y;
+            }
+        }
+    } else if constexpr (TY == T_Q4_K || TY == T_Q5_K) {
+        const int j = (k0 >> 6) & 3;
+        int sc0, m0, sc1, m1;
+        kq_scale_min(r.c, 2 * j, sc0, m0);
+        kq_scale_min(r.c, 2 * j + 1, sc1, m1);
+        const float d = h2f(r.c.x & 0xFFFFu), dm = h2f(r.c.x >> 16);
+        const float a0 = d * (float) sc0, b0 = -dm * (float) m0, a1 = d * (float) sc1, b1 = -dm * (float) m1;
+        uint32_t lo[4], hi[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            lo[k] = wa[k] & 0x0F0F0F0Fu;
+            hi[k] = (wa[k] >> 4) & 0x0F0F0F0Fu;
+            if constexpr (TY == T_Q5_K) {
+                const uint32_t qh = k == 0 ? r.b.x : (k == 1 ? r.b.y : (k == 2 ? r.b.z : r.b.w));
+                lo[k] |= ((qh >> (2 * j)) & 0x01010101u) << 4;
+                hi[k] |= ((qh >> (2 * j + 1)) & 0x01010101u) << 4;
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                o[4 * k + i] = fmaf(b2f(lo[k], i), a0, b0);
+                o[16 + 4 * k + i] = fmaf(b2f(hi[k], i), a1, b1);
+            }
+    } else {
+        const int o4 = 4 * ((k0 >> 6) & 1);
+        const float d = h2f(r.s & 0xFFFFu);
+        const float a0 = d * (float) (int8_t) ((r.s >> 16) & 0xFFu), a1 = d * (float) (int8_t) (r.s >> 24);
+        const float b0 = -32.0f * a0, b1 = -32.0f * a1;
+        const uint32_t wb[4] = {r.b.x, r.b.y, r.b.z, r.b.w}, wc[4] = {r.c.x, r.c.y, r.c.z, r.c.w};
+        uint32_t va[4], vb[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            va[k] = ((wa[k] >> o4) & 0x0F0F0F0Fu) | (((wc[k] >> o4) & 0x03030303u) << 4);
+            vb[k] = ((wb[k] >> o4) & 0x0F0F0F0Fu) | (((wc[k] >> (o4 + 2)) & 0x03030303u) << 4);
+        }
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                o[4 * k + i] = fmaf(b2f(va[k], i), a0, b0);
+                o[16 + 4 * k + i] = fmaf(b2f(vb[k], i), a1, b1);
+            }
+    }
+}
+#endif  // Q4E_F32
 
 // ---------------------------------------------------------------- the product
 // FOLD: 0 the f16 sums go to f32 every 64 columns, 1 every 32, 2 every 64 with a lane's two rows' halves added in f16 first
@@ -522,6 +625,92 @@ __global__ void __launch_bounds__(NT) k_gemm32(const P p) {
 }
 
 #endif  // Q4E_TITAN
+
+#if Q4E_F32
+// The same product in f32 (sm_61): NT threads, RG row groups of RL rows (BM = RG RL weight rows) x NT / RG token groups of TL
+// tokens. A k-step decodes BM x 64 weights and stages BT x 64 f32 activations; a lane owns TL tokens x RL rows of sums and walks
+// the k-step's sixteen 4-value runs, one run a weight and x float4 a row and token. The shared rows are padded to 68 floats: a
+// lane's float4 then meets a bank no other lane of its quarter-warp uses (the runs a lane starts on are its tid & 15 and wrap).
+// 128 rows x 32 tokens is 43.5 KB: two blocks an SM.
+template <class P, int NT, int RG, int RL, int TL>
+__global__ void __launch_bounds__(NT, 2) k_gemm32(const P p) {
+    constexpr int BM = RG * RL, BT = (NT / RG) * TL, UPT = 2 * BM / NT, XPT = BT * 8 / NT;
+    static_assert(NT % RG == 0 && (2 * BM) % NT == 0 && (BT * 8) % NT == 0 && RG >= 8, "q4e_pf: f32 tile shape");
+    static_assert((BM + BT) * (KS + 4) * 4 <= 48 * 1024, "q4e_pf: f32 tiles over the 48 KB of static shared memory");
+    __shared__ __align__(16) float sw[BM][KS + 4];
+    __shared__ __align__(16) float sx[BT][KS + 4];
+    typename P::Tile c;
+    if (!p.template setup<BM, BT>(c)) return;
+    const int tid = threadIdx.x, ni = tid % RG, ti = tid / RG;
+    const uint4* xp[XPT];
+#pragma unroll
+    for (int j = 0; j < XPT; ++j) xp[j] = p.xrow(c, (tid + j * NT) >> 3);
+    Raw raw[UPT];
+    uint4 xv[XPT];
+    auto fetch = [&](int k0) {
+#pragma unroll
+        for (int j = 0; j < UPT; ++j) {
+            const int u = tid + j * NT;
+            p.wload(c, u >> 1, u & 1, k0, raw[j]);
+        }
+#pragma unroll
+        for (int j = 0; j < XPT; ++j) xv[j] = xp[j] ? __ldg(xp[j] + (k0 >> 3) + ((tid + j * NT) & 7)) : make_uint4(0u, 0u, 0u, 0u);
+    };
+    float s[TL][RL];
+#pragma unroll
+    for (int i = 0; i < TL; ++i)
+#pragma unroll
+        for (int r = 0; r < RL; ++r) s[i][r] = 0.f;
+    fetch(0);
+    for (int k0 = 0; k0 < p.K; k0 += KS) {
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < UPT; ++j) {
+            const int u = tid + j * NT, lr = u >> 1, h = u & 1;
+            float o[32];
+            p.wdec32(c, raw[j], k0, h, o);
+            // the unit's first 16 values are columns 16 h .. 16 h + 15, its second 16 are 32 + 16 h ..
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                *(float4*) &sw[lr][16 * h + 4 * k] = make_float4(o[4 * k], o[4 * k + 1], o[4 * k + 2], o[4 * k + 3]);
+                *(float4*) &sw[lr][32 + 16 * h + 4 * k] = make_float4(o[16 + 4 * k], o[16 + 4 * k + 1], o[16 + 4 * k + 2], o[16 + 4 * k + 3]);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < XPT; ++j) {
+            const int v = tid + j * NT, row = v >> 3, ch = v & 7;
+            const uint32_t u[4] = {xv[j].x, xv[j].y, xv[j].z, xv[j].w};
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&u[h]));
+                *reinterpret_cast<float2*>(&sx[row][8 * ch + 2 * h]) = f;
+            }
+        }
+        if (k0 + KS < p.K) fetch(k0 + KS);
+        __syncthreads();
+        int cc = tid & 15;
+#pragma unroll
+        for (int st = 0; st < 16; ++st) {
+            float4 wr[RL], xr[TL];
+#pragma unroll
+            for (int r = 0; r < RL; ++r) wr[r] = *reinterpret_cast<const float4*>(&sw[ni * RL + r][4 * cc]);
+#pragma unroll
+            for (int i = 0; i < TL; ++i) xr[i] = *reinterpret_cast<const float4*>(&sx[ti * TL + i][4 * cc]);
+#pragma unroll
+            for (int i = 0; i < TL; ++i)
+#pragma unroll
+                for (int r = 0; r < RL; ++r) {
+                    s[i][r] = fmaf(wr[r].x, xr[i].x, s[i][r]);
+                    s[i][r] = fmaf(wr[r].y, xr[i].y, s[i][r]);
+                    s[i][r] = fmaf(wr[r].z, xr[i].z, s[i][r]);
+                    s[i][r] = fmaf(wr[r].w, xr[i].w, s[i][r]);
+                }
+            cc = (cc + 1) & 15;
+        }
+    }
+    p.epi(c, ti * TL, ni * RL, s);
+}
+#endif  // Q4E_F32
 // Y[t][r] (+)= g_t scale W[r] . X[t] for Q8_0 rows, g_t = sigmoid(gs[t gstride]) or 1; blocks (row tiles, token tiles, splits):
 // split z takes columns z K .. z K + K - 1 of the rows (ldw long) and of X, and writes Y + z ysplit
 struct Dense8 {
@@ -553,6 +742,9 @@ struct Dense8 {
     __device__ void wdec(const Tile&, const Raw& r, int, int, uint4* o) const { q8_dec(r, o); }
 #ifdef Q4E_TITAN
     __device__ void wdec32(const Tile&, const Raw& r, int, int, float* o) const { q8_dec32(r, o); }
+#endif
+#if Q4E_F32
+    __device__ void wdec32(const Tile&, const Raw& r, int, int, float (&o)[32]) const { q8_dec32(r, o); }
 #endif
     __device__ const uint4* xrow(const Tile& c, int tl) const {
         return tl < c.nt ? (const uint4*) (X + (size_t) (c.t0 + tl) * ldx + (size_t) c.z * K) : nullptr;
@@ -603,6 +795,9 @@ struct HcUp {
     __device__ void wdec(const Tile&, const Raw& r, int, int, uint4* o) const { q8_dec(r, o); }
 #ifdef Q4E_TITAN
     __device__ void wdec32(const Tile&, const Raw& r, int, int, float* o) const { q8_dec32(r, o); }
+#endif
+#if Q4E_F32
+    __device__ void wdec32(const Tile&, const Raw& r, int, int, float (&o)[32]) const { q8_dec32(r, o); }
 #endif
     __device__ const uint4* xrow(const Tile& c, int tl) const { return tl < c.nt ? (const uint4*) (lo + (size_t) (c.t0 + tl) * LR) : nullptr; }
     template <int TL, int RL>
@@ -672,6 +867,9 @@ struct MoeGU {
 #ifdef Q4E_TITAN
     __device__ void wdec32(const Tile&, const Raw& r, int k0, int h_, float* o) const { kq_dec32<TY>(r, k0, h_, o); }
 #endif
+#if Q4E_F32
+    __device__ void wdec32(const Tile&, const Raw& r, int k0, int h_, float (&o)[32]) const { kq_dec32<TY>(r, k0, h_, o); }
+#endif
     __device__ const uint4* xrow(const Tile& c, int tl) const {
         return tl < c.nt ? (const uint4*) (x + (size_t) (mt.list[c.t0 + tl] >> 3) * N) : nullptr;
     }
@@ -719,6 +917,9 @@ struct MoeDown {
     __device__ void wdec(const Tile&, const Raw& r, int k0, int h_, uint4* o) const { kq_dec<TY>(r, k0, h_, o); }
 #ifdef Q4E_TITAN
     __device__ void wdec32(const Tile&, const Raw& r, int k0, int h_, float* o) const { kq_dec32<TY>(r, k0, h_, o); }
+#endif
+#if Q4E_F32
+    __device__ void wdec32(const Tile&, const Raw& r, int k0, int h_, float (&o)[32]) const { kq_dec32<TY>(r, k0, h_, o); }
 #endif
     __device__ const uint4* xrow(const Tile& c, int tl) const { return tl < c.nt ? (const uint4*) (h + (size_t) mt.list[c.t0 + tl] * FFH) : nullptr; }
     template <int TL, int RL>

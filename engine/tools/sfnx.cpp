@@ -1,7 +1,8 @@
 // sFNX engine process for its front end (front/, Strata's line protocol): the engine half on stdin/stdout (token ids
 // only; the server tokenizes, applies the chat template, matches stop strings and parses tools).
 //
-//   sfnx --serve --native MODEL.gguf --mtp RT_DIR --draft-vocab VOCAB.bin [--max-context N] [--spec K] [--lookup K]
+//   sfnx --serve --native MODEL.gguf --mtp RT_DIR --draft-vocab VOCAB.bin [--max-context N] [--rope-scaling none | --rope-scale S]
+//        [--spec K] [--lookup K]
 //        [--conversation-cache-mib M] [--batch SLOTS]
 //
 // One request alone: GEN <max_new> [key=value ...] <ids>, answered with PP <done> <total> per prompt chunk, RESUME
@@ -71,6 +72,7 @@ struct Args {
     int max_ctx = 262144, K = 6, lookup = 15, batch = 1;
     long cache_mib = 0;   // checkpoints and parked conversations in host memory (0: none)
     bool vision = false;  // GENI / BGENI: prompts with images (embeddings from sfnx-vision)
+    bool rope_none = false;  // explicitly keep the model's native RoPE, even beyond its trained context
 };
 
 Args parse_args(int argc, char** argv) {
@@ -92,6 +94,12 @@ Args parse_args(int argc, char** argv) {
         else if (k == "--conversation-cache-mib") a.cache_mib = std::stol(val());
         else if (k == "--batch") a.batch = std::stoi(val());
         else if (k == "--layer-split") val();   // Strata's layer split; sFNX splits every layer across the cards
+        else if (k == "--rope-scaling") {
+            const std::string type = val();
+            if (type != "none")
+                throw std::runtime_error("--rope-scaling supports only 'none'; use --rope-scale N for this engine's YaRN extension");
+            a.rope_none = true;
+        }
         else if (k == "--rope-scale") {   // YaRN for a longer context: the engine reads it as FNX_ROPE_SCALE
             const std::string s = val();
             if (const char* e = std::getenv("FNX_ROPE_SCALE"); e && s != e)
@@ -116,6 +124,11 @@ Args parse_args(int argc, char** argv) {
     if (a.gguf.empty() || a.mtp_dir.empty()) throw std::runtime_error("--native and --mtp are required");
     if (a.batch < 1 || a.batch > MAX_SLOTS) throw std::runtime_error("--batch must be 1.." + std::to_string(MAX_SLOTS));
     fnx::rope_scale();   // a bad scale stops here, not after the minute of loading (the context's limit needs the model)
+    // --rope-scale sets FNX_ROPE_SCALE above, in either argument order.
+    if (a.rope_none && std::getenv("FNX_ROPE_SCALE"))
+        throw std::runtime_error("--rope-scaling none conflicts with --rope-scale or FNX_ROPE_SCALE");
+    if (a.rope_none && std::getenv("FNX_YARN_ORIG_CTX"))
+        throw std::runtime_error("--rope-scaling none conflicts with FNX_YARN_ORIG_CTX");
     return a;
 }
 
@@ -1146,7 +1159,7 @@ int main(int argc, char** argv) {
     std::optional<fnx::Engine> e;
     try {
         fnx::vram_step("zacetek");
-        m.emplace(a.gguf.c_str());
+        m.emplace(a.gguf, fnx::Load::PLAIN, nullptr, nullptr, a.rope_none);
         fnx::vram_step("model");
         mtp.emplace(*m, a.mtp_dir, a.draft_vocab);
         fnx::vram_step("plast ugibanja");

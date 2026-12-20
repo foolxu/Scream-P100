@@ -68,6 +68,8 @@ length, other switches) is edited in the written JSON; docs/SWITCHES.md lists th
 """
 import argparse
 import json
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -100,6 +102,27 @@ QWEN4_QUANTS = {
 # one conversation of 262,144 positions in two tiers, chunks of 1024 for the read and ~37,700 positions cached on the cards; 524,288
 # positions do not fit beside the window graphs and the reader. Cards with more memory can raise --max-context in the written config
 Q5_MAX_CONTEXT = "262144"
+
+
+def display_cards(cards):
+    """The listed cards that drive a display (nvidia-smi's display_active), or none if it cannot be asked.
+    A card with a display has ~0.9 GB less for the engine's K/V; the q4e 768k profile then needs a smaller keep tier."""
+    if not shutil.which("nvidia-smi"):
+        return set()
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=index,display_active", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=10, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    on = set()
+    for line in out.splitlines():
+        try:
+            i, v = (x.strip() for x in line.split(","))
+            if v.lower() == "enabled":
+                on.add(int(i))
+        except ValueError:
+            continue
+    return {int(c) for c in cards if c.strip().isdigit()} & on
 
 
 def main():
@@ -138,6 +161,9 @@ def main():
                     help="--model qwen4_35b on q4e: q4_k_xl (default), q5_k_xl (one chat, 262,144 positions on 16 GB cards), "
                          "q3_k_xl (Unsloth's UD-Q3_K_XL) or abliterated (SC117's abliterated UD-Q4_K_XL; docs/Q4E.md, \"Other weights\")")
     ap.add_argument("--template", help="another template than the model's")
+    ap.add_argument("--p5000", action="store_true",
+                    help="two Quadro P5000 (sm_61): FNX_PF_F16ACC=0 (GP104's FP16 runs at 1/64 of its FP32 rate), --lookup 3 and "
+                         "FNX_READ_WINDOWS=32 (windows over four rows cost more than they pay)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
 
@@ -178,7 +204,7 @@ def main():
         if a.quant == "q5_k_xl":   # one conversation anyway: the four-chat template without its extra slots (below)
             template = "qwen4-35b-q4e-768k.template.json"
         if not a.exe:
-            a.exe = str(RELEASE / "engine-q4e" / "build" / "q4e")
+            a.exe = str(RELEASE / "engine-q4e" / ("build-p5000" if a.p5000 else "build") / "q4e")
     if a.quant != "q4_k_xl" and a.engine != "q4e":
         sys.exit("--quant: with --model qwen4_35b on --engine q4e only")
     if a.model == "qwen4_35b":
@@ -229,6 +255,24 @@ def main():
         cfg["env"]["Q4E_PF_CHUNK"] = "4096"
         cfg["env"]["Q4E_KV_KEEP_TIER_MIB"] = "2250"
     cfg["gpu"] = ",".join(c.strip() for c in cards)
+    if a.p5000 and a.engine == "q4e":
+        # q4e's sm_61 prompt path is selected at compile time (engine-q4e/build.sh --p5000), and its windows are f32 already:
+        # the main engine's FNX_P5000_* switches do not exist here, and its --lookup 3 (16-row verify windows) does not apply.
+        # A card that drives a display has ~0.9 GB less free: the 768k profile's 20,480-position cache plus the template's 1500 MiB
+        # keep tier then do not fit (the engine refuses to start). 900 MiB leaves the chunked reader's buffers and one slot; a
+        # headless machine keeps 1500 and the extra slots (docs/Q4E.md, "Two Quadro P5000 16 GB").
+        if display_cards([c.strip() for c in cards]):
+            cfg["env"]["Q4E_KV_KEEP_TIER_MIB"] = "900"
+    elif a.p5000:
+        # GP104 (Quadro P5000): f16 products run at 1/64 of f32, so the P100 profile's f16-accumulating dense path is poison
+        # there; the engine's sm_61 dense path dequantizes to f32 and uses SGEMM whichever way this is set (docs/GUIDE.md)
+        cfg["env"]["FNX_PF_F16ACC"] = "0"
+        # the M40 port's lesson on the same cards (docs/GUIDE.md, "Two Quadro P5000 16 GB"): a 16-row verify window costs about
+        # three times an 8-row one, and the f32 row kernels' 5-lanes-a-row form (T <= 4) is the fast one; --lookup 3 keeps
+        # lookup windows at four rows. Prompts over 32 rows take the prompt path (SGEMM) instead of the row kernels.
+        # Edits with 15 rows: 39.5 / 38.8 tok/s; with 3: 58.9 / 60.9 (docs/GUIDE.md, "Two Quadro P5000 16 GB")
+        cfg["args"][cfg["args"].index("--lookup") + 1] = "3"
+        cfg["env"]["FNX_READ_WINDOWS"] = "32"
     if a.draft_vocab:
         cfg["args"][cfg["args"].index("--draft-vocab") + 1] = str(Path(a.draft_vocab).resolve())
     if not a.vision_exe:

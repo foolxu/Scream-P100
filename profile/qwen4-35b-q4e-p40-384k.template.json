@@ -1,0 +1,52 @@
+{
+ "tokenizer": "{{TOKENIZER}}",
+ "model_name": "qwen4-35b-a3b-ud-q4_k_xl",
+ "family": "qwen4",
+ "port": 8080,
+ "gpu": "0,1",
+ "drafting": "mtp",
+ "lib_dirs": [],
+ "exe": "{{EXE}}",
+ "cwd": "{{RELEASE}}/engine-q4e",
+ "log": "{{LOGS}}/q4e.log",
+ "vision": {
+  "exe": "{{VISION_EXE}}",
+  "mmproj": "{{MODELS}}/mmproj-F16.gguf",
+  "model": "{{MODELS}}/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "gpu": false,
+  "max_tokens": 1024,
+  "cuda_device": 0
+ },
+ "args": [
+  "--native",
+  "{{MODELS}}/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+  "--mtp",
+  "nextn",
+  "--draft-vocab",
+  "{{RELEASE}}/engine/data/draft_vocab_sl.bin",
+  "--max-context",
+  "393216",
+  "--spec",
+  "2",
+  "--lookup",
+  "15",
+  "--conversation-cache-mib",
+  "16384",
+  "--batch",
+  "4",
+  "--vision"
+ ],
+ "env": {
+  "Q4E_KEEP_Q6K": "1",
+  "Q4E_PF": "1",
+  "Q4E_PF_CHUNK": "4096",
+  "Q4E_PF_TSKIP": "1",
+  "Q4E_PF32_MOE": "1",
+  "Q4E_PF_HCSPLIT": "1",
+  "Q4E_PF_GDNSIDE": "2",
+  "Q4E_SELR": "2",
+  "Q4E_PF_QSA2": "1",
+  "Q4E_SLOT_CTX": "32768,8192,8192",
+  "Q4E_PARK_PROMPT_MAX": "131072"
+ }
+}

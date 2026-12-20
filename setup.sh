@@ -32,12 +32,13 @@
 #   bash setup.sh /data/flash-next-q4-32 --models /data/flash-next-q4/models --model q4_k_xl --fast --ram 32   # the same with 32 GB of RAM
 #   bash setup.sh /data/flash-next-q4-coder-32 --models /data/flash-next-q4/models --model q4_k_xl --coder --ram 32   # the Coder, 32 GB
 #   bash setup.sh /data/flash-next-q4-64 --models /data/flash-next-q4/models --model q4_k_xl --ram 64   # the exact UD-Q4_K_XL, 64 GB
+#   bash setup.sh /data/flash-next-p5000 --p5000 --gpu 0,1     # two Quadro P5000: build-p5000/ (bash build.sh --p5000; docs/GUIDE.md#two-quadro-p5000-16-gb)
 #
 # Options:
 #   --model M        iq3_s (default): ISTA-DASLab's GSQ-RCO IQ3_S; q4_k_xl: Unsloth's UD-Q4_K_XL (512k, needs 96 GB of RAM, or
 #                    64 GB with --ram 64); edge0: Edge0's Edge0-145B-NVFP4 (512k, needs 96 GB of RAM); qwen4_35b: Qwen4-35B-A3B,
-#                    Unsloth's UD-Q4_K_XL (768k, 64 GB of RAM; on q4e: run 'bash engine-q4e/build.sh' first; of the options below
-#                    that change the profile only --no-pictures; docs/Q4E.md)
+#                    Unsloth's UD-Q4_K_XL (768k, 64 GB of RAM; on q4e: run 'bash engine-q4e/build.sh' first, or its --p5000; of
+#                    the options below that change the profile only --no-pictures; docs/Q4E.md)
 #   --engine E       for --model qwen4_35b: q4e (default), our own engine (two configs: profile.json four chats at once,
 #                    profile-one.json one chat that reads faster; docs/Q4E.md); split: strata-split-2 (run 'MODEL=q35 bash
 #                    build.sh' first; docs/QWEN4-35B.md). The other models: split only
@@ -75,8 +76,12 @@
 #   --fast           the fast UD-Q4_K_XL (--model q4_k_xl only; docs/GUIDE.md, "Fast UD-Q4_K_XL"): the Coder mask, FNX_ROUTE_PRIOR=1.0
 #                    and FNX_ONEHOP=2, about 1.4x fresh writing and 2x code edits. LOSSY: answers are worded differently from
 #                    the exact profile, instructions in other languages than English may be ignored; for code and English
-#   --gpu A,B        the two P100 as nvidia-smi numbers them; default: the two there are, or with more the pair that hangs
-#                    from two CPUs with the least VRAM in use (only when the profile is written; it is kept afterwards)
+#   --gpu A,B        the two cards as nvidia-smi numbers them (the two P100); default: the two there are, or with more the pair
+#                    that hangs from two CPUs with the least VRAM in use (only when the profile is written; it is kept afterwards)
+#   --p5000          two Quadro P5000 (sm_61): with --model iq3_s, the profile names build-p5000/split/strata-split-2 (run
+#                    'bash build.sh --p5000'); with --model qwen4_35b --engine q4e it names engine-q4e/build-p5000/q4e (run
+#                    'bash engine-q4e/build.sh --p5000'). Default RAM mode, no pictures on a card
+#                    (docs/GUIDE.md#two-quadro-p5000-16-gb, docs/Q4E.md#two-quadro-p5000-16-gb)
 #   --check          only check and report
 # Environment: HF_TOKEN (sent to Hugging Face if set), CUDA, HOSTCXX (as for build.sh), JOBS (encoder build, default 6).
 set -euo pipefail
@@ -138,10 +143,10 @@ declare -A SHA=([${IQ3_S[0]}]=4c1eb2ceb4915e1192f4f386021897bde56a97f40a0bb78bb8
                 [$MMPROJ]=b1a82259702816a5330d7bd7607cd9676b11780e79ff7348c21103ff3ce49bd0
                 [$QWEN4_MMPROJ]=3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6)
 
-[ $# -ge 1 ] && [ "${1#-}" = "$1" ] || die "usage: bash setup.sh DATA [--model iq3_s|q4_k_xl|edge0|qwen4_35b] [--engine split|q4e] [--quant q4_k_xl|q5_k_xl|q3_k_xl|abliterated] [--models DIR] [--strata DIR] [--no-pictures] [--pictures-gpu] [--cpu-experts] [--route-prior X] [--ram 96|64|32] [--coder] [--fast] [--gpu A,B] [--check]"
+[ $# -ge 1 ] && [ "${1#-}" = "$1" ] || die "usage: bash setup.sh DATA [--model iq3_s|q4_k_xl|edge0|qwen4_35b] [--engine split|q4e] [--quant q4_k_xl|q5_k_xl|q3_k_xl|abliterated] [--models DIR] [--strata DIR] [--no-pictures] [--pictures-gpu] [--cpu-experts] [--route-prior X] [--ram 96|64|32] [--coder] [--fast] [--gpu A,B] [--p5000] [--check]"
 DATA=$1
 shift
-MODEL=iq3_s ENGINE= QUANT=q4_k_xl MODELS='' STRATA='' PICTURES=1 PICTURES_GPU=0 CPU_EXPERTS=0 PRIOR=0 RAM=96 RAM_SET=0 CODER=0 FAST=0 CHECK=0 GPU=''
+MODEL=iq3_s ENGINE= QUANT=q4_k_xl MODELS='' STRATA='' PICTURES=1 PICTURES_GPU=0 CPU_EXPERTS=0 PRIOR=0 RAM=96 RAM_SET=0 CODER=0 FAST=0 CHECK=0 GPU='' P5000=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --model) MODEL=${2:?--model iq3_s, q4_k_xl, edge0 or qwen4_35b}
@@ -160,6 +165,7 @@ while [ $# -gt 0 ]; do
     --fast) FAST=1; shift ;;
     --gpu) GPU=${2:?--gpu A,B}; echo "$GPU" | grep -Eq '^[0-9]+,[0-9]+$' && [ "${GPU%,*}" != "${GPU#*,}" ] ||
              die "--gpu: two different card numbers as nvidia-smi shows them, e.g. 1,2"; shift 2 ;;
+    --p5000) P5000=1; shift ;;
     --check) CHECK=1; shift ;;
     *) die "unknown option $1" ;;
   esac
@@ -180,6 +186,9 @@ if [ -z "$ENGINE" ]; then   # Qwen4-35B-A3B runs on q4e unless --engine split; t
 fi
 [ "$ENGINE" = split ] || [ "$MODEL" = qwen4_35b ] || die "--engine q4e: only with --model qwen4_35b"
 [ "$QUANT" = q4_k_xl ] || { [ "$MODEL" = qwen4_35b ] && [ "$ENGINE" = q4e ]; } || die "--quant: with --model qwen4_35b on q4e only"
+[ "$P5000" = 0 ] || { [ "$RAM" = 96 ] && [ "$PICTURES_GPU" = 0 ] && [ "$CODER$FAST$CPU_EXPERTS" = 000 ] &&
+  { { [ "$MODEL" = iq3_s ] && [ "$ENGINE" = split ]; } || { [ "$MODEL" = qwen4_35b ] && [ "$ENGINE" = q4e ]; }; }; } ||
+  die "--p5000: two Quadro P5000 run the IQ3_S model with strata-split-2 or Qwen4-35B-A3B with q4e, in the default 96 GB mode (no --ram, --coder, --fast, --cpu-experts or --pictures-gpu; docs/GUIDE.md#two-quadro-p5000-16-gb, docs/Q4E.md#two-quadro-p5000-16-gb)"
 if [ "$MODEL" = qwen4_35b ]; then   # one profile, measured as it is (docs/QWEN4-35B.md)
   [ "$RAM_SET$PICTURES_GPU$CPU_EXPERTS$CODER$FAST" = 00000 ] && [ "$PRIOR" = 0 ] ||
     die "--model qwen4_35b: one profile only (no --ram, --pictures-gpu, --cpu-experts, --coder, --fast, --route-prior)"
@@ -191,7 +200,11 @@ STRATA=$(abspath "${STRATA:-$DATA/strata-v0.2.9}")
 PREP=$DATA/prep
 EXE=$HERE/build/split/strata-split-2
 BUILD_CMD="bash build.sh"
-if [ "$RAM" = 32 ] || { [ "$RAM" = 64 ] && [ "$MODEL" = q4_k_xl ]; }; then   # the low-RAM engine
+if [ "$P5000" = 1 ] && [ "$ENGINE" = q4e ]; then   # q4e on two Quadro P5000 (sm_61)
+  EXE=$HERE/engine-q4e/build-p5000/q4e; BUILD_CMD="bash engine-q4e/build.sh --p5000"
+elif [ "$P5000" = 1 ]; then   # two Quadro P5000 (sm_61)
+  EXE=$HERE/build-p5000/split/strata-split-2; BUILD_CMD="bash build.sh --p5000"
+elif [ "$RAM" = 32 ] || { [ "$RAM" = 64 ] && [ "$MODEL" = q4_k_xl ]; }; then   # the low-RAM engine
   EXE=$HERE/build-32g/split/strata-split-2; BUILD_CMD="bash build.sh --32g"
 elif [ "$MODEL" = qwen4_35b ] && [ "$ENGINE" = q4e ]; then   # q4e, our own engine (docs/Q4E.md)
   EXE=$HERE/engine-q4e/build/q4e; BUILD_CMD="bash engine-q4e/build.sh"
@@ -249,7 +262,8 @@ if [ ! -d "$GG/gguf-py/gguf" ]; then
   fi
 fi
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' || die "Python 3.10 or newer is needed"
-if grep -qs '^STRATA_SPLIT_PF_JOB:[A-Z]*=64$' "$HERE/build/CMakeCache.txt"; then
+_bd=$(cd "$(dirname "$EXE")/.." 2>/dev/null && pwd || true)
+if [ -n "$_bd" ] && grep -qs '^STRATA_SPLIT_PF_JOB:[A-Z]*=64$' "$_bd/CMakeCache.txt"; then
   say "note: this engine was built with prompt-path jobs of 64 rows; one built with the current 'bash build.sh' (96 rows) reads long prompts faster (README, \"Build\")"
 fi
 
@@ -266,11 +280,14 @@ pick_pair() {   # lines "index used numa" -> "i,j"
             print pair}'
 }
 GPU_LIST=0,1
+CARDNAME="Tesla P100"
+CARDRE="P100"
+[ "$P5000" = 0 ] || { CARDNAME="Quadro P5000"; CARDRE="P5000"; }
 if [ -n "$GPU" ]; then
   GPU_LIST=$GPU
-  ok "two Tesla P100: cards $GPU_LIST (--gpu)"
+  ok "two $CARDNAME: cards $GPU_LIST (--gpu)"
 elif command -v nvidia-smi >/dev/null; then
-  p100=$( (nvidia-smi --query-gpu=index,name,pci.bus_id,memory.used --format=csv,noheader,nounits || true) | awk -F', ' '/P100/ {print $1, $3, $4}' |
+  p100=$( (nvidia-smi --query-gpu=index,name,pci.bus_id,memory.used --format=csv,noheader,nounits || true) | awk -F', ' -v re="$CARDRE" '$0 ~ re {print $1, $3, $4}' |
     while read -r i bus used; do
       bdf=$(echo "$bus" | tr 'A-F' 'a-f'); bdf=${bdf: -12}
       echo "$i $used $(cat "${SYSFS:-/sys}/bus/pci/devices/$bdf/numa_node" 2>/dev/null || echo -1)"
@@ -278,14 +295,14 @@ elif command -v nvidia-smi >/dev/null; then
   n=$(echo "$p100" | grep -c . || true)
   if [ "$n" = 2 ]; then
     GPU_LIST=$(echo "$p100" | awk '{print $1}' | paste -sd, -)
-    ok "two Tesla P100: cards $GPU_LIST"
+    ok "two $CARDNAME: cards $GPU_LIST"
   elif [ "$n" -gt 2 ]; then
     GPU_LIST=$(echo "$p100" | pick_pair)
-    ok "two Tesla P100: cards $GPU_LIST of $n ($(echo "$p100" | awk '{printf "%s%s: NUMA node %s, %s MiB in use", (NR > 1 ? "; " : ""), $1, $3, $2}'))"
+    ok "two $CARDNAME: cards $GPU_LIST of $n ($(echo "$p100" | awk '{printf "%s%s: NUMA node %s, %s MiB in use", (NR > 1 ? "; " : ""), $1, $3, $2}'))"
     say "note: the engine runs on two cards; from two CPUs (or at least two PCIe switches) they copy faster; --gpu A,B picks them (docs/GUIDE.md, \"Other machines\")"
   else
     found=$(echo "$p100" | awk '{print $1}' | paste -sd, -)
-    say "WARNING: nvidia-smi does not show two Tesla P100 (found: ${found:-none}); the profile names cards 0,1"
+    say "WARNING: nvidia-smi does not show two $CARDNAME (found: ${found:-none}); the profile names cards 0,1"
   fi
 else
   say "WARNING: no nvidia-smi; the profile names cards 0,1"
@@ -535,6 +552,8 @@ else
   mkdir -p "$DATA/logs"
   vis=()
   [ "$PICTURES" = 1 ] && vis=(--vision-exe "$VISION")
+  p5=()
+  [ "$P5000" = 1 ] && p5=(--p5000)
   [ "$PICTURES_GPU" = 1 ] && vis+=(--pictures-gpu)
   [ "$CPU_EXPERTS" = 1 ] && vis+=(--cpu-experts)
   coder=()
@@ -544,12 +563,12 @@ else
   [ "$NEXTN" = 1 ] && mtp=nextn
   python3 "$HERE/profile/fill_profile.py" --models "$MODELS" --mtp "$mtp" --tokenizer "$PREP/tokenizer" \
     ${vis[@]+"${vis[@]}"} ${coder[@]+"${coder[@]}"} --logs "$DATA/logs" --model "$MODEL" --route-prior "$PRIOR" --ram "$RAM" \
-    --gpu "$GPU_LIST" --exe "$EXE" --engine "$ENGINE" --quant "$QUANT" --out "$CFG"
+    --gpu "$GPU_LIST" --exe "$EXE" --engine "$ENGINE" --quant "$QUANT" --out "$CFG" ${p5[@]+"${p5[@]}"}
   # q4e: also the one-chat config (one conversation at a time, the read in chunks of 4096; docs/Q4E.md, "One chat or four");
   # UD-Q5_K_XL's profile.json is one chat already
   if [ "$ENGINE" = q4e ] && [ "$QUANT" != q5_k_xl ] && [ ! -f "$DATA/profile-one.json" ]; then
     python3 "$HERE/profile/fill_profile.py" --models "$MODELS" --mtp "$mtp" --tokenizer "$PREP/tokenizer" ${vis[@]+"${vis[@]}"} \
-      --logs "$DATA/logs" --model "$MODEL" --gpu "$GPU_LIST" --exe "$EXE" --engine q4e --quant "$QUANT" --one-chat --out "$DATA/profile-one.json"
+      --logs "$DATA/logs" --model "$MODEL" --gpu "$GPU_LIST" --exe "$EXE" --engine q4e --quant "$QUANT" --one-chat --out "$DATA/profile-one.json" ${p5[@]+"${p5[@]}"}
   fi
 fi
 CFG1=$DATA/profile-one.json

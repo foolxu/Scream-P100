@@ -101,6 +101,14 @@ static __global__ void k_q8s_f16(const int8_t* __restrict__ q, const uint16_t* _
 static __global__ void k_f32_f16(const float* __restrict__ x, size_t n, __half* __restrict__ y) {
     for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x) y[e] = __float2half(x[e]);
 }
+// the same to f32, for the Quadro P5000's dense path (its FP16 runs at 1/64 of FP32): d * q is exact in f32
+static __global__ void k_q8s_f32(const int8_t* __restrict__ q, const uint16_t* __restrict__ d, size_t n, float* __restrict__ out) {
+    for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x)
+        out[e] = __half2float(__ushort_as_half(d[e / 32])) * (float) q[e];
+}
+static __global__ void k_f16_f32_flat(const __half* __restrict__ x, size_t n, float* __restrict__ y) {
+    for (size_t e = blockIdx.x * (size_t) blockDim.x + threadIdx.x; e < n; e += (size_t) gridDim.x * blockDim.x) y[e] = __half2float(x[e]);
+}
 
 constexpr int PF_RING_STEPS = pf_ring_steps(NCARD);   // flags a set holds
 

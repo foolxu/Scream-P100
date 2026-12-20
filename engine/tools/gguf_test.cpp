@@ -132,6 +132,7 @@ int main(int argc, char** argv) {
             double factor;
             int orig;
             const char* refused;
+            bool ignore_scaling = false;
         };
         const Case cases[] = {
             {"rope_none_at_all", [](Kv&) {}, 0, 0, nullptr},
@@ -151,6 +152,19 @@ int main(int argc, char** argv) {
             {"rope_log_mul", [](Kv& k) { k.f32("a.rope.scaling.yarn_log_multiplier", 0.1f); }, 0, 0, "yarn_log_multiplier"},
             {"rope_attn_factor", [](Kv& k) { k.f32("a.rope.scaling.attn_factor", 0.5f); }, 0, 0, "attn_factor"},
             {"rope_section_order", [](Kv& k) { k.str("a.rope.section_order", "tzyx"); }, 0, 0, "section_order"},
+            // --rope-scaling none skips the factor, keeps the warning threshold and still checks rotary compatibility.
+            {"native_plain", [](Kv&) {}, 0, 0, nullptr, true},
+            {"native_yarn", [](Kv& k) {
+                k.str("a.rope.scaling.type", "yarn");
+                k.f32("a.rope.scaling.factor", 4);
+                k.u32("a.rope.scaling.original_context_length", 32768);
+            }, 0, 32768, nullptr, true},
+            {"native_yarn_no_orig", [](Kv& k) { k.str("a.rope.scaling.type", "yarn"); k.f32("a.rope.scaling.factor", 2); }, 0, 0, nullptr, true},
+            {"native_longrope", [](Kv& k) { k.str("a.rope.scaling.type", "longrope"); }, 0, 0, "rope scaling is longrope", true},
+            {"native_attn_factor", [](Kv& k) { k.f32("a.rope.scaling.attn_factor", 0.5f); }, 0, 0, "attn_factor", true},
+            {"native_alpha", [](Kv& k) { k.f32("a.rope.scaling.alpha", 2); }, 0, 0, "alpha", true},
+            {"native_log_mul", [](Kv& k) { k.f32("a.rope.scaling.yarn_log_multiplier", 0.1f); }, 0, 0, "yarn_log_multiplier", true},
+            {"native_section_order", [](Kv& k) { k.str("a.rope.section_order", "tzyx"); }, 0, 0, "section_order", true},
         };
         for (const Case& c : cases) {
             Kv kv;
@@ -160,7 +174,7 @@ int main(int argc, char** argv) {
             bool ok;
             try {
                 fnx::Gguf g(path);
-                const fnx::ModelRope r = fnx::model_rope(g, "a.");
+                const fnx::ModelRope r = fnx::model_rope(g, "a.", c.ignore_scaling);
                 got = "x" + std::to_string(r.yarn_factor) + " from " + std::to_string(r.yarn_orig);
                 ok = !c.refused && r.yarn_factor == c.factor && r.yarn_orig == c.orig;
             } catch (const std::runtime_error& e) {

@@ -596,6 +596,11 @@ int q5k_v64_mode() {
 
 }  // namespace
 
+#if FNX_ARCH == 61
+// the P5000's f32 prompt expert kernel (p5000_pf_gemm.cuh): the f16 tiles below run FP16 at 1/64 of f32 on GP104
+bool p5000_pf_moe(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* x, float* out, void* st);
+#endif
+
 // mode 0: k_gemm4_job; 1, 2, 3, 4: FNX_PF_JOBV's kernel (the same bits)
 void p100_moe_mode(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* x, float* out, int mode, void* st) {
     cudaStream_t s = (cudaStream_t) st;
@@ -647,6 +652,9 @@ void p100_moe_mode(const DW& A, size_t sa, const BigJob* jobs, const int* njobs,
 }
 
 void p100_moe(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int njobs_cap, const uint16_t* x, float* out, void* st) {
+#if FNX_ARCH == 61
+    if (p5000_pf_moe(A, sa, jobs, njobs, njobs_cap, x, out, st)) return;   // FNX_P5000_PF=1
+#endif
     static const int mode = [] {
         const char* e = std::getenv("FNX_PF_JOBV");
         const int m = e ? std::atoi(e) : 0;
@@ -660,6 +668,10 @@ void p100_moe(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, int 
 }  // namespace fnx
 
 #include "p100_moe_rows.cuh"
+#if FNX_ARCH == 61
+#include "p5000_pf_gemm.cuh"
+#include "p5000_rows.cuh"
+#endif
 #include "p100_attn.cuh"
 #include "p100_dma.cuh"
 #include "p100_cpu.cuh"

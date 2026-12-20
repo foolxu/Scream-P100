@@ -432,11 +432,15 @@ int bench(const std::string& model, int il, int T, int reps, const std::string& 
             std::snprintf(s, sizeof s, "hc: up + mix %s%s", nm, std::memcmp(m0.data(), m1.data(), m0.size() * 4) ? " DIFFERS" : "");
             row(s, tm.ms(reps, f));
         };
+#if Q4E_F32
+        chk("128x32 f32", [&] { run_gemm<HcUp, 128, 16, 8, 4>(p, dim3(D / 128, cdiv(T, 32)), k.st); });
+#else
         chk("128x64", [&] { run_gemm<HcUp, 256, 16, 8, 4>(p, dim3(D / 128, cdiv(T, 64)), k.st); });
         chk("64x64", [&] { run_gemm<HcUp, 128, 8, 8, 4>(p, dim3(D / 64, cdiv(T, 64)), k.st); });
         chk("128x64 r4", [&] { run_gemm<HcUp, 256, 32, 4, 8>(p, dim3(D / 128, cdiv(T, 64)), k.st); });
         chk("128x128", [&] { run_gemm<HcUp, 256, 16, 8, 8>(p, dim3(D / 128, cdiv(T, 128)), k.st); });
         chk("64x128", [&] { run_gemm<HcUp, 128, 8, 8, 8>(p, dim3(D / 64, cdiv(T, 128)), k.st); });
+#endif
     }
     const double thc = tm.ms(reps, [&] { Chunk::hc(b, Lg.hca_norm, Lg.hca_di, Lg.hca_up, T); });
     row("hc mixer (whole)", thc);
