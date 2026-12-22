@@ -89,6 +89,6 @@ load the CPU projector on first use), `resident` (preload and retain either devi
 preparation and reuse recent embeddings). GPU mode requires projector weights and a CUDA helper that reports GPU
 readiness. Rebuild older CUDA helpers with `build-vision-cuda.sh`. A resident GPU projector must encode a synthetic 1600×900 image before the server starts listening. An undecodable image is a
 request error. If the helper cannot encode an image or write its embeddings, the server reports a server error and
-restarts the helper on the next image that needs encoding. Requests can contain up to four images, each up to 16 MiB encoded. The experimental multi-conversation builds continue to serve text only.
+restarts the helper on the next image that needs encoding. A request can bring up to four new images (`INK2_MAX_IMAGES`), each up to 16 MiB encoded; images the embedding cache already holds (`INK2_IMAGE_CACHE_MB`, default 64) do not count, so an agent that resends its earlier pictures every turn keeps working. `INK2_MAX_IMAGES_TOTAL` (default 64) bounds the whole request. The experimental multi-conversation builds continue to serve text only.
 
 Run `python3 engine-inkling2/tools/vision_device_check.py` to check device selection and lifecycle with a simulated helper.

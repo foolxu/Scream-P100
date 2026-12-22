@@ -355,6 +355,11 @@ costs more still. With `FNX_CPU_EXPERTS=1` and without `FNX_CPU_EXACT` the answe
 
 Flash-Next's build does not change. Every Qwen4 path is behind `FNX_Q35` or a tensor type Flash-Next's files do not have.
 
+On the sm_61 build (`--p5000`) the model's expert types Q4_K, Q5_K, Q6_KH half blocks and IQ4_XS run on the P5000 f32
+kernels (`p5000_pf_gemm.cuh` for the prompt path, `p5000_rows.cuh` for decode); any other type stays on the P100's f16
+kernels (`FNX_P5000_LOG=1` names each fallback once). Their f32 sums round differently from the f16 path and are not
+bit-exact to it. See [GUIDE.md](GUIDE.md#two-quadro-p5000-16-gb).
+
 ### Profile settings that matter
 
 | Switch | Value | Why |

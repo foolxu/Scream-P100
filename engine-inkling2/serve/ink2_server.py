@@ -412,12 +412,16 @@ VIS = {"batches": 0, "proc": None, "lock": threading.Lock(), "ids": collections.
        "embeddings": collections.OrderedDict(), "embedding_bytes": 0, "engine_initialized": False}
 VISION_SLOTS = threading.BoundedSemaphore(2)
 VISION_SECONDS = 180
-MAX_IMAGES = 4
+# New pictures a request may bring (ones the embedding cache misses). A picture seen before costs no projector
+# work, and agent harnesses resend every earlier picture each turn, so only new ones count; MAX_IMAGES_TOTAL
+# bounds the whole request (the context limit still applies).
+MAX_IMAGES = int(os.environ.get("INK2_MAX_IMAGES", "4"))
+MAX_IMAGES_TOTAL = int(os.environ.get("INK2_MAX_IMAGES_TOTAL", "64"))
 MAX_IMAGE_BYTES = 16 << 20
 MAX_IMAGE_ROWS = 4096
 IMAGE_WIDTH = 2304
 IMAGE_ID_CACHE = 1024
-IMAGE_CACHE_BYTES = 64 << 20
+IMAGE_CACHE_BYTES = int(os.environ.get("INK2_IMAGE_CACHE_MB", "64")) << 20
 IMAGE_DOWNLOAD_LOCK = threading.Lock()
 IMAGE_DOWNLOADS = set()
 SHUTTING_DOWN = False
@@ -645,7 +649,7 @@ def vision_batch():
                 stop_vision()
 
 
-def encode_image(src, work, check):
+def encode_image(src, work, check, new_ok=lambda: True):
     check()
     data = _image_bytes(src, check)
     digest = hashlib.sha256(data).digest()
@@ -661,6 +665,8 @@ def encode_image(src, work, check):
             cache.move_to_end(digest)
             values, count = hit
             return image_id(digest, count), values, count
+        if not new_ok():
+            raise VisionInputError(f"a request may contain at most {MAX_IMAGES} new images")
         proc = start_vision(check)
         img.write_bytes(data)
         input_path = f"{work.name}/{img.name}"
@@ -714,9 +720,15 @@ def place_images(ids, images, starts, work, check):
         raise VisionInputError(f"{len(images)} pictures, {len(ph)} placeholders")
     out, table, growth, offset, last = [], [], [], 0, 0
     combined = work / "request.f32"
+    new = [0]
+
+    def new_ok():   # an image the cache misses: allowed up to MAX_IMAGES a request
+        new[0] += 1
+        return new[0] <= MAX_IMAGES
+
     with vision_batch(), combined.open("wb") as target:
         for src, at in zip(images, ph):
-            base, rows, count = encode_image(src, work, check)
+            base, rows, count = encode_image(src, work, check, new_ok)
             if len(ids) + offset + count - len(growth) - 1 >= A.ctx - 1:
                 raise VisionContextError(f"image embeddings exceed the context of {A.ctx} tokens")
             out.extend(ids[last:at])
@@ -2265,8 +2277,8 @@ class H(BaseHTTPRequestHandler):
             return self._complete_chat(body, ids, starts, {}, stream_names, t0, t_tok, settings, msgs, jmode, collapsed=collapsed)
         if not A.vis:
             return self._send(400, {"error": {"message": "this server does not accept images"}})
-        if len(images) > MAX_IMAGES:
-            return self._send(400, {"error": {"message": f"a request may contain at most {MAX_IMAGES} images"}})
+        if len(images) > MAX_IMAGES_TOTAL:
+            return self._send(400, {"error": {"message": f"a request may contain at most {MAX_IMAGES_TOTAL} images"}})
         if not VISION_SLOTS.acquire(blocking=False):
             return self._send(503, {"error": {"message": "vision requests are busy"}})
         deadline = time.monotonic() + VISION_SECONDS

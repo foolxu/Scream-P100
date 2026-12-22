@@ -40,10 +40,10 @@ INPUT_PATHS = ("docs", "src", "tools/collect_profile_traces.py")
 # benchmark, each on a freshly loaded engine, one run each (README, "Our numbers"), on this folder's sources built with jobs of
 # 96 rows (build.sh's default; e56c3f60): UD-Q4_K_XL on 16 Nov 2026, IQ3_S and Edge0-145B on 17 Nov, all before 18 Nov's switch
 # (FNX_MTP_NORM_STREAMS) and UD-Q4_K_XL settings, with which this benchmark has not been run (README, "Unsloth's UD-Q4_K_XL").
-# Keys: --ours, or the model the server reports (auto: qwen4_35b for any Qwen4 model; q4_k_xl is Flash-Next's 512k profile; edge0
+# Keys: --ours, or the model the server reports (auto: qwen4_35b_q4e for any Qwen4 model; q4_k_xl is Flash-Next's 512k profile; edge0
 # Edge0-145B's). Qwen4-35B-A3B (UD-Q4_K_XL, 768k): 7 Dec 2026 at 125 W a card, with Qwen's MTP update of 7 Dec, through our port of
-# these tests (the same prompts; the long read is 36,406 Qwen4 tokens), one run, no medium test; qwen4_35b is strata-split-2 (the
-# profile setup.sh writes), qwen4_35b_q4e our q4e engine's release profile (--ours qwen4_35b_q4e: the server reports the same model)
+# these tests (the same prompts; the long read is 36,406 Qwen4 tokens), one run, no medium test; qwen4_35b_q4e is our q4e engine
+# (setup.sh's default), qwen4_35b strata-split-2 (setup.sh --engine split; --ours qwen4_35b: the server reports the same model)
 REFERENCE = {
     "qwen4_35b": {
         "fresh": 151.45, "edit_py": 271.95, "edit_md": 281.2, "long_read": 1718.4, "long_write": 133.0,
@@ -280,14 +280,14 @@ def summary(results, ours):
 
 
 def which_reference(b):
-    """auto: qwen4_35b, q4_k_xl or edge0 when the server's model name says so, else iq3_s (the 64 GB mode is chosen with --ours).
+    """auto: qwen4_35b_q4e, q4_k_xl or edge0 when the server's model name says so, else iq3_s (the 64 GB mode is chosen with --ours).
     Qwen4 first: its UD-Q4_K_XL's name has q4_k_xl in it too (until 7 Dec Qwen4 servers got Flash-Next's numbers beside theirs)."""
     try:
         ids = [m.get("id", "") for m in b.http("GET", "/v1/models", timeout=10).get("data", [])]
     except Exception:
         ids = []
     if any("qwen4" in i.lower() for i in ids):
-        return "qwen4_35b"
+        return "qwen4_35b_q4e"
     if any("edge0" in i.lower() for i in ids):
         return "edge0"
     return "q4_k_xl" if any("q4_k_xl" in i.lower() for i in ids) else "iq3_s"

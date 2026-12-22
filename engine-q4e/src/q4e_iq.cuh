@@ -140,9 +140,16 @@ __device__ __forceinline__ void iq_qload(const uint8_t* __restrict__ b, int q, I
     }
 }
 __device__ __forceinline__ uint32_t iq_byte(uint32_t w, int i) { return (w >> (8 * i)) & 0xFFu; }
+// four values of x at p: one 16-byte read, or (XU) four reads where p need not be 16-byte aligned: the T-agnostic window kernels
+// keep x 65 floats a 64-value chunk (stage_padded), and a 16-byte read there faults with a misaligned address (#75)
+template <bool XU>
+__device__ __forceinline__ float4 iq_x4(const float* p) {
+    if constexpr (XU) return make_float4(p[0], p[1], p[2], p[3]);
+    else return *(const float4*) p;
+}
 // the quarter's dot with x[0..63] (its values in order); the same sums in every kernel that uses it. SG: IQ3_S's grid from gs
-// (a block's copy in shared memory) instead of global memory (the same values)
-template <int TY, bool SG = false>
+// (a block's copy in shared memory) instead of global memory (the same values); XU: x not 16-byte aligned (iq_x4)
+template <int TY, bool SG = false, bool XU = false>
 __device__ __forceinline__ float iq_qdot(const IQQ<TY>& r, int q, const float* xq, const uint32_t* gs = nullptr) {
     if constexpr (TY == T_IQ4_XS) {
         __half_raw dr;
@@ -160,7 +167,7 @@ __device__ __forceinline__ float iq_qdot(const IQQ<TY>& r, int q, const float* x
                 uint32_t lo, hi;
                 iq4_lut8(r.w[4 * i + k], lo, hi);
                 const float4 fl = iq_s8x4(lo), fh = iq_s8x4(hi);
-                const float4 xa = *(const float4*) (xq + 32 * i + 4 * k), xb = *(const float4*) (xq + 32 * i + 16 + 4 * k);
+                const float4 xa = iq_x4<XU>(xq + 32 * i + 4 * k), xb = iq_x4<XU>(xq + 32 * i + 16 + 4 * k);
                 a += fl.x * xa.x, a += fh.x * xb.x;
                 a += fl.y * xa.y, a += fh.y * xb.y;
                 a += fl.z * xa.z, a += fh.z * xb.z;
@@ -190,7 +197,7 @@ __device__ __forceinline__ float iq_qdot(const IQQ<TY>& r, int q, const float* x
                 const uint32_t g1 = SG ? gs[i1] : iq3_grid(i1), g2 = SG ? gs[i2] : iq3_grid(i2);
                 const uint32_t s = iq_byte(sw, l);
                 const float4 f1 = iq_s8x4(iq3_signed(g1, s)), f2 = iq_s8x4(iq3_signed(g2, s >> 4));
-                const float4 xa = *(const float4*) (xq + 32 * i + 8 * l), xb = *(const float4*) (xq + 32 * i + 8 * l + 4);
+                const float4 xa = iq_x4<XU>(xq + 32 * i + 8 * l), xb = iq_x4<XU>(xq + 32 * i + 8 * l + 4);
                 a += f1.x * xa.x, a += f2.x * xb.x;
                 a += f1.y * xa.y, a += f2.y * xb.y;
                 a += f1.z * xa.z, a += f2.z * xb.z;
@@ -201,11 +208,11 @@ __device__ __forceinline__ float iq_qdot(const IQQ<TY>& r, int q, const float* x
         return acc;
     }
 }
-template <int TY>
+template <int TY, bool XU = false>
 __device__ __forceinline__ float iq_dot64(const uint8_t* __restrict__ b, int q, const float* __restrict__ x) {
     IQQ<TY> r;
     iq_qload<TY>(b, q, r);
-    return iq_qdot<TY>(r, q, x);
+    return iq_qdot<TY, false, XU>(r, q, x);
 }
 // block ib (32 values) with x[0..31]: the first-version kernels' groups of 32 (dot32)
 template <int TY>

@@ -643,6 +643,225 @@ __global__ void __launch_bounds__(256) k_attn_v(const __half* __restrict__ V, in
     out[h * HD + t] = acc / sum;
 }
 
+// ------------------------------------------------------------------ 21 Dec: writing deep in the context. k_attn_v went over every
+// position three times in QHC blocks (n / 256 steps with block syncs: ~2.7 ms a layer at 460k); only the indexer's ITOP are used.
+// k_flag_cnt + k_flag_list: the flags of k_topk_flag2 / k_topk_ties as the list of their positions in ascending order (nb blocks
+// over contiguous segments, a segment's positions after the earlier segments'). The same ITOP positions.
+__global__ void __launch_bounds__(256) k_flag_cnt(const uint8_t* __restrict__ flag, int n, int seg, int* __restrict__ cnt) {
+    __shared__ int wc[8];
+    const int b0 = blockIdx.x * seg, b1 = min(n, b0 + seg), t = threadIdx.x;
+    int c = 0;
+    for (int p = b0 + t; p < b1; p += 256) c += flag[p] ? 1 : 0;
+    for (int o = 16; o; o >>= 1) c += __shfl_xor_sync(0xffffffffu, c, o);
+    if ((t & 31) == 0) wc[t >> 5] = c;
+    __syncthreads();
+    if (t == 0) {
+        int s = 0;
+        for (int i = 0; i < 8; ++i) s += wc[i];
+        cnt[blockIdx.x] = s;
+    }
+}
+__global__ void __launch_bounds__(256) k_flag_list(const uint8_t* __restrict__ flag, int n, int seg, const int* __restrict__ cnt,
+                                                   int* __restrict__ list) {
+    __shared__ int wc[8];
+    const int b0 = blockIdx.x * seg, b1 = min(n, b0 + seg), t = threadIdx.x, lane = t & 31, w = t >> 5;
+    int off = 0;
+    for (int i = 0; i < (int) blockIdx.x; ++i) off += cnt[i];
+    for (int q0 = b0; q0 < b1; q0 += 256) {
+        const int p = q0 + t;
+        const bool f = p < b1 && flag[p];
+        const unsigned bal = __ballot_sync(0xffffffffu, f);
+        if (lane == 0) wc[w] = __popc(bal);
+        __syncthreads();
+        int before = off, tot = 0;
+        for (int i = 0; i < 8; ++i) {
+            if (i < w) before += wc[i];
+            tot += wc[i];
+        }
+        if (f) list[before + __popc(bal & ((1u << lane) - 1u))] = p;
+        off += tot;
+        __syncthreads();
+    }
+}
+// k_attn_sc's scores of the listed keys only (a warp a key for all QHC heads, its arithmetic): scl[h][i] for list entry i, each
+// block's largest a head into pmax[h][block]. grid ITOP / AKL
+constexpr int AKL = 16;
+__global__ void __launch_bounds__(256) k_attn_scl(const float* __restrict__ q, const __half* __restrict__ K, const int* __restrict__ list,
+                                                  float* __restrict__ scl, float scale, float* __restrict__ pmax) {
+    __shared__ float qs[QHC][HD];
+    __shared__ float wm[8][QHC];
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5;
+    for (int i = t; i < QHC * HD; i += 256) qs[i / HD][i % HD] = q[i];
+    __syncthreads();
+    float mx[QHC];
+#pragma unroll
+    for (int h = 0; h < QHC; ++h) mx[h] = -INFINITY;
+    for (int kk = w; kk < AKL; kk += 8) {
+        const int i = blockIdx.x * AKL + kk, p = list[i];
+        const __half* k = K + (size_t) p * HD;
+        float kv[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) kv[j] = __half2float(k[lane + 32 * j]);
+#pragma unroll
+        for (int h = 0; h < QHC; ++h) {
+            float d = 0.f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) d = fmaf(qs[h][lane + 32 * j], kv[j], d);
+            d = warp_sum(d) * scale;
+            if (lane == 0) scl[(size_t) h * ITOP + i] = d;
+            mx[h] = fmaxf(mx[h], d);
+        }
+    }
+    if (lane == 0)
+#pragma unroll
+        for (int h = 0; h < QHC; ++h) wm[w][h] = mx[h];
+    __syncthreads();
+    if (t < QHC) {
+        float m = wm[0][t];
+        for (int i = 1; i < 8; ++i) m = fmaxf(m, wm[i][t]);
+        pmax[(size_t) t * gridDim.x + blockIdx.x] = m;
+    }
+}
+// k_attn_v's output over the list: a block a head; the max over pmax (exact in any order); e = expf(s - max); thread t's sum over
+// the listed positions p with p % 256 == t in ascending order, as k_attn_v's loop over all p (the unlisted ones add +0.f: no change),
+// then block_sum; then the nonzero weights in ascending positions and k_attn_v's V sum. grid QHC
+__global__ void __launch_bounds__(256) k_attn_vl(const __half* __restrict__ V, const int* __restrict__ list, const float* __restrict__ scl,
+                                                 const float* __restrict__ pmax, int nb, float* __restrict__ out) {
+    __shared__ float red[32];
+    __shared__ int ls[ITOP], lp[ITOP];
+    __shared__ float es[ITOP], le[ITOP];
+    __shared__ int wcnt[8];
+    const int h = blockIdx.x, t = threadIdx.x, lane = t & 31, w = t >> 5;
+    float mx = -INFINITY;
+    for (int i = t; i < nb; i += 256) mx = fmaxf(mx, pmax[(size_t) h * nb + i]);
+    for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if (lane == 0) red[w] = mx;
+    __syncthreads();
+    mx = red[0];
+    for (int i = 1; i < 8; ++i) mx = fmaxf(mx, red[i]);
+    __syncthreads();
+    const float* s = scl + (size_t) h * ITOP;
+    for (int i = t; i < ITOP; i += 256) {
+        const float si = s[i];
+        ls[i] = list[i], es[i] = si == -INFINITY ? 0.f : expf(si - mx);
+    }
+    __syncthreads();
+    float sum = 0.f;
+    for (int i = 0; i < ITOP; i += 4) {   // this thread's positions (p % 256 == t) in list order = ascending
+        const int4 p4 = *reinterpret_cast<const int4*>(&ls[i]);
+        if ((p4.x & 255) == t) sum += es[i];
+        if ((p4.y & 255) == t) sum += es[i + 1];
+        if ((p4.z & 255) == t) sum += es[i + 2];
+        if ((p4.w & 255) == t) sum += es[i + 3];
+    }
+    sum = block_sum(sum, red);
+    int base = 0;
+    for (int i0 = 0; i0 < ITOP; i0 += 256) {   // the nonzero weights in list order
+        const int i = i0 + t;
+        const float e = es[i];
+        const unsigned bal = __ballot_sync(0xffffffffu, e != 0.f);
+        if (lane == 0) wcnt[w] = __popc(bal);
+        __syncthreads();
+        int off = base, tot = 0;
+        for (int k = 0; k < 8; ++k) {
+            if (k < w) off += wcnt[k];
+            tot += wcnt[k];
+        }
+        off += __popc(bal & ((1u << lane) - 1u));
+        if (e != 0.f) lp[off] = ls[i], le[off] = e;
+        base += tot;
+        __syncthreads();
+    }
+    const int L = base;
+    float acc = 0.f;
+    constexpr int U = 16;
+    const __half* vt = V + t;
+    float cur[U], nxt[U];
+    int i = 0;
+    if (L >= U)
+#pragma unroll
+        for (int u = 0; u < U; ++u) cur[u] = __half2float(vt[(size_t) lp[u] * HD]);
+    for (; i + U <= L; i += U) {
+        const bool more = i + 2 * U <= L;
+        if (more)
+#pragma unroll
+            for (int u = 0; u < U; ++u) nxt[u] = __half2float(vt[(size_t) lp[i + U + u] * HD]);
+#pragma unroll
+        for (int u = 0; u < U; ++u) acc = fmaf(le[i + u], cur[u], acc);
+        if (more)
+#pragma unroll
+            for (int u = 0; u < U; ++u) cur[u] = nxt[u];
+    }
+    for (; i < L; ++i) acc = fmaf(le[i], __half2float(vt[(size_t) lp[i] * HD]), acc);
+    out[h * HD + t] = acc / sum;
+}
+// k_attn_vl in two kernels (M5N_ATTNL=2): its V sum read the 2,048 listed V rows in each of the QHC blocks, 16 rows in flight a
+// thread (~130 us a layer). k_attn_el: a block a head, k_attn_vl's max, weights (written back over scl) and sum (into sums[h]).
+// k_attn_vx: a block 32 of the HD dims for all QHC heads (a warp a head, a lane a dim); the listed V rows in tiles of VXT rows
+// through shared memory (all threads' loads in flight at once), then each head's sum in list order over its nonzero weights:
+// k_attn_vl's fmaf chain for each (head, dim). The same bits. grid QHC; grid HD / 32
+__global__ void __launch_bounds__(256) k_attn_el(const int* __restrict__ list, float* __restrict__ scl, const float* __restrict__ pmax, int nb,
+                                                 float* __restrict__ sums) {
+    __shared__ float red[32];
+    __shared__ int ls[ITOP];
+    __shared__ float es[ITOP];
+    const int h = blockIdx.x, t = threadIdx.x, lane = t & 31, w = t >> 5;
+    float mx = -INFINITY;
+    for (int i = t; i < nb; i += 256) mx = fmaxf(mx, pmax[(size_t) h * nb + i]);
+    for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if (lane == 0) red[w] = mx;
+    __syncthreads();
+    mx = red[0];
+    for (int i = 1; i < 8; ++i) mx = fmaxf(mx, red[i]);
+    __syncthreads();
+    float* s = scl + (size_t) h * ITOP;
+    for (int i = t; i < ITOP; i += 256) {
+        const float si = s[i];
+        const float e = si == -INFINITY ? 0.f : expf(si - mx);
+        ls[i] = list[i], es[i] = e, s[i] = e;
+    }
+    __syncthreads();
+    float sum = 0.f;
+    for (int i = 0; i < ITOP; i += 4) {
+        const int4 p4 = *reinterpret_cast<const int4*>(&ls[i]);
+        if ((p4.x & 255) == t) sum += es[i];
+        if ((p4.y & 255) == t) sum += es[i + 1];
+        if ((p4.z & 255) == t) sum += es[i + 2];
+        if ((p4.w & 255) == t) sum += es[i + 3];
+    }
+    sum = block_sum(sum, red);
+    if (t == 0) sums[h] = sum;
+}
+constexpr int VXT = 256;
+__global__ void __launch_bounds__(256) k_attn_vx(const __half* __restrict__ V, const int* __restrict__ list, const float* __restrict__ es,
+                                                 const float* __restrict__ sums, float* __restrict__ out) {
+    __shared__ __align__(16) __half vt[VXT][32];
+    __shared__ float et[QHC][VXT];
+    const int t = threadIdx.x, lane = t & 31, h = t >> 5, d0 = blockIdx.x * 32;
+    float acc = 0.f;
+    for (int i0 = 0; i0 < ITOP; i0 += VXT) {
+        uint4 u[VXT * 4 / 256];
+#pragma unroll
+        for (int k = 0; k < VXT * 4 / 256; ++k) {   // row r's 32 dims = 4 x 16 bytes
+            const int x = k * 256 + t, r = x >> 2, q = x & 3;
+            u[k] = *reinterpret_cast<const uint4*>(V + (size_t) list[i0 + r] * HD + d0 + 8 * q);
+        }
+        for (int x = t; x < QHC * VXT; x += 256) et[x / VXT][x % VXT] = es[(size_t) (x / VXT) * ITOP + i0 + x % VXT];
+#pragma unroll
+        for (int k = 0; k < VXT * 4 / 256; ++k) {
+            const int x = k * 256 + t, r = x >> 2, q = x & 3;
+            *reinterpret_cast<uint4*>(&vt[r][8 * q]) = u[k];
+        }
+        __syncthreads();
+        for (int r = 0; r < VXT; ++r) {
+            const float e = et[h][r];
+            if (e != 0.f) acc = fmaf(e, __half2float(vt[r][lane]), acc);
+        }
+        __syncthreads();
+    }
+    out[h * HD + d0 + lane] = acc / sums[h];
+}
+
 // ------------------------------------------------------------------ the router: sigmoid, the pick by sigmoid + bias, the weights
 // normalized and scaled; one block of 512. sel/wsel on the card, hsel: the picks in mapped host memory for the host's cache
 __global__ void k_router(const float* __restrict__ logit, const float* __restrict__ bias, float scale, int* __restrict__ sel,
@@ -695,6 +914,12 @@ __global__ void k_router(const float* __restrict__ logit, const float* __restric
 struct ExpSet {
     const uint8_t* p[TK];                  // each pick's half (slot)
     unsigned long long km = 0x9876543210ull;   // grid row y -> pick (km >> 4y) & 15 (k_exp_up2 / k_exp_down2; all picks in order by default)
+    // M5N_DEVCACHE (20 Dec): the slots from the card's own cache (dslot[k]), a pass for the picks whose half was there (pass 0) or
+    // copied this layer (pass 1, after k_cache_copy); dslot null: p[] as before
+    const uint8_t* pool = nullptr;
+    const int* dslot = nullptr;
+    const int* dmiss = nullptr;
+    int pass = 0;
 };
 // pick k's pointer without indexing the kernel parameter by a register (that copies all 10 to each thread's stack: 80 B a thread,
 // 18 Dec: the expert kernels ran at ~68 GB/s)
@@ -894,6 +1119,77 @@ __global__ void __launch_bounds__(256) k_mv3(const uint16_t* __restrict__ W, int
         }
     }
 }
+// ================================================================== 21 Dec: Q8_0 dense weights (ggml-org's re-upload of 18-19 Dec, #76)
+// A Q8_0 matrix on the card: q[rows][cols] int8 and s[rows][cols / 32] f16 scales (ggml's 34-byte blocks split in two arrays, so a
+// lane's 16 columns are one 16-byte load). A weight is d * q: exact in f32 (an 11-bit f16 significand times a 7-bit integer), the
+// value llama.cpp dequantizes. The Q8_0 order of a dot product (all Q8_0 kernels; bench/mb_q8.cu checks it against a host
+// emulation bit for bit): a lane takes chunks of 16 columns c = lane, lane + 32, .. in order, 16 fmaf a chunk in column order, then
+// warp_sum's shuffle tree.
+// A weight from its byte in one fmaf: byte u = q + 128 (v xor 0x80) put in bits 8..15 of 2^23 gives b = 2^23 + 256 u; with
+// e = d / 256 and f = -(2^15 + 128) d (both exact: a power of two, 257 x 2^7 x d), fmaf(b, e, f) = 2^15 d + u d - 2^15 d - 128 d
+// = q d before its one rounding, and q d is a float: exact.
+__device__ __forceinline__ float q8w(uint32_t v, int k, float e, float f) {
+    return fmaf(__int_as_float((int) __byte_perm(v, 0x4B000000u, 0x7504u | ((unsigned) k << 4))), e, f);
+}
+__device__ __forceinline__ float h16f(const uint16_t* p) { return __half2float(__ushort_as_half(__ldg((const unsigned short*) p))); }
+// 16 weights (one uint4 of q + 128 bytes) times x[0..16) onto t in column order
+__device__ __forceinline__ float q8dot16(uint4 q, float d, const float4* x4, float t) {
+    const float e = d * 0.00390625f, f = d * -32896.f;
+    const uint32_t a[4] = {q.x ^ 0x80808080u, q.y ^ 0x80808080u, q.z ^ 0x80808080u, q.w ^ 0x80808080u};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float4 xx = __ldg(x4 + i);
+        t = fmaf(q8w(a[i], 0, e, f), xx.x, t);
+        t = fmaf(q8w(a[i], 1, e, f), xx.y, t);
+        t = fmaf(q8w(a[i], 2, e, f), xx.z, t);
+        t = fmaf(q8w(a[i], 3, e, f), xx.w, t);
+    }
+    return t;
+}
+// y[r] = W[r] . x (+ y[r] if acc) with Q8_0 rows: RPW rows a warp; a lane's next G chunks of every row loaded before any is used
+// (the weight loads in flight together), then summed in chunk order. act 1: relu2c
+template <int RPW, int G>
+__global__ void __launch_bounds__(256) k_mv3q(const int8_t* __restrict__ Q, const uint16_t* __restrict__ S, int ncols, int nrows,
+                                              const float* __restrict__ x, float* __restrict__ y, int act, int acc) {
+    const int lane = threadIdx.x & 31, r0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * RPW;
+    if (r0 >= nrows) return;
+    const int nc16 = ncols >> 4, nb = ncols >> 5;
+    const uint4* w = (const uint4*) (Q + (size_t) r0 * ncols);
+    const uint16_t* sc = S + (size_t) r0 * nb;
+    const float4* x4 = (const float4*) x;
+    float s[RPW];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) s[r] = 0.f;
+    for (int c0 = lane; c0 < nc16; c0 += 32 * G) {
+        uint4 q[G][RPW];
+        float d[G][RPW];
+#pragma unroll
+        for (int g = 0; g < G; ++g)
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                const int c = c0 + 32 * g;
+                const bool in = r0 + r < nrows && c < nc16;
+                q[g][r] = in ? __ldg(w + (size_t) r * nc16 + c) : make_uint4(0x80808080u, 0x80808080u, 0x80808080u, 0x80808080u);
+                d[g][r] = in ? h16f(sc + (size_t) r * nb + (c >> 1)) : 0.f;
+            }
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            const int c = c0 + 32 * g;
+            if (c < nc16) {
+#pragma unroll
+                for (int r = 0; r < RPW; ++r) s[r] = q8dot16(q[g][r], d[g][r], x4 + 4 * c, s[r]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        float v = warp_sum(s[r]);
+        if (lane == 0 && r0 + r < nrows) {
+            if (act == 1) v = relu2c(v);
+            y[r0 + r] = acc ? y[r0 + r] + v : v;
+        }
+    }
+}
 // the router's F32 rows stored as BF16 when every value is a BF16 (checked at load): k_mv_f32's order (a lane's chunks of 4), the same bits
 __global__ void __launch_bounds__(256) k_mv_bf16x4(const uint16_t* __restrict__ W, int ncols, int nrows, const float* __restrict__ x,
                                                    float* __restrict__ y) {
@@ -920,8 +1216,11 @@ __global__ void __launch_bounds__(256) k_mv_bf16x4(const uint16_t* __restrict__ 
 // 20 Dec (night): k_router's picks, order and weights without its 10 block-wide rounds: each warp its own 10 best in order (the
 // same comparison: the larger value, then the lower index), then warp 0 merges the 16 x 10 candidates in 10 rounds. The global 10
 // best are among the warps' 10 best, so the picks and their order are k_router's; the weights' tail is its code.
-__global__ void __launch_bounds__(NE) k_router2(const float* __restrict__ logit, const float* __restrict__ bias, float scale,
-                                                int* __restrict__ sel, float* __restrict__ wsel, int* hsel) {
+// tab (21 Dec night, k_router3): the layer's row of the host's slot table (mapped memory: each expert's VRAM slot or -1); each
+// pick's slot and whether it is missing go to dslot / dmiss, so the hits' kernels need no answer from the host
+__device__ __forceinline__ void router2_body(const float* __restrict__ logit, const float* __restrict__ bias, float scale,
+                                             int* __restrict__ sel, float* __restrict__ wsel, int* hsel, const volatile int* tab,
+                                             int* dslot, int* dmiss) {
     constexpr int NW = NE / 32, NC = NW * TK, PL = (NC + 31) / 32;
     __shared__ float cv[NC];
     __shared__ int ci[NC];
@@ -969,6 +1268,10 @@ __global__ void __launch_bounds__(NE) k_router2(const float* __restrict__ logit,
     }
     __syncthreads();
     if (t < TK) pw[t] = sigm(logit[pick[t]]);
+    if (tab && t < TK) {
+        const int sl = tab[pick[t]];
+        dslot[t] = sl < 0 ? 0 : sl, dmiss[t] = sl < 0;
+    }
     __syncthreads();
     if (t == 0) {
         float s = 0.f;
@@ -981,6 +1284,15 @@ __global__ void __launch_bounds__(NE) k_router2(const float* __restrict__ logit,
         }
         __threadfence_system();
     }
+}
+__global__ void __launch_bounds__(NE) k_router2(const float* __restrict__ logit, const float* __restrict__ bias, float scale,
+                                                int* __restrict__ sel, float* __restrict__ wsel, int* hsel) {
+    router2_body(logit, bias, scale, sel, wsel, hsel, nullptr, nullptr, nullptr);
+}
+__global__ void __launch_bounds__(NE) k_router3(const float* __restrict__ logit, const float* __restrict__ bias, float scale,
+                                                int* __restrict__ sel, float* __restrict__ wsel, int* hsel, const volatile int* tab,
+                                                int* dslot, int* dmiss) {
+    router2_body(logit, bias, scale, sel, wsel, hsel, tab, dslot, dmiss);
 }
 // k_mv_bf16x4's sums (the same bits) with x through L1 and the loop unrolled 8 deep
 __global__ void __launch_bounds__(256) k_mv_bf16x4b(const uint16_t* __restrict__ W, int ncols, int nrows, const float* __restrict__ x,
@@ -1016,6 +1328,18 @@ __device__ __forceinline__ float nib_f32(uint32_t w) {
     const uint32_t sgn = P <= 28 ? (w << (28 - P)) & 0x80000000u : (w >> (P - 28)) & 0x80000000u;
     return __uint_as_float(mag | sgn);
 }
+// 21 Dec night: shifts run at half rate on Pascal and nib_f32 needs two a nibble. Moving all signs of a word next to where their
+// magnitudes need them first (one shift, two bit selects) leaves about one shift a nibble (DEC 2: the f32 bits of DEC 1; the bits around
+// them are masked last). bench/mb_up.cu, 10 picks at 125 W: UP 42.8 -> 36.9 us, DOWN 42.6 -> 33.8 (4 rows a warp), the same bits
+__device__ __forceinline__ uint32_t bsel(uint32_t m, uint32_t a, uint32_t b) { return (a & m) | (b & ~m); }
+__device__ __forceinline__ void nib8_f32(uint32_t w, float (&v)[8]) {
+    constexpr uint32_t KM = 0x81C00000u;
+    const uint32_t t = w << 6, a = bsel(0x22002200u, t, w), b = bsel(0x00220000u, t, w);
+    v[0] = __uint_as_float((a << 22) & KM), v[1] = __uint_as_float((a << 18) & KM);
+    v[2] = __uint_as_float((b << 14) & KM), v[3] = __uint_as_float((b << 10) & KM);
+    v[4] = __uint_as_float((a << 6) & KM), v[5] = __uint_as_float((a << 2) & KM);
+    v[6] = __uint_as_float((uint32_t) ((int) (w << 4) >> 6) & KM), v[7] = __uint_as_float((uint32_t) ((int) w >> 6) & KM);
+}
 template <int DEC>
 __device__ __forceinline__ float mx_dot_reg(const uint4 q, uint32_t e, const float (&x)[32]) {
     const uint32_t wv[4] = {q.x, q.y, q.z, q.w};
@@ -1023,7 +1347,12 @@ __device__ __forceinline__ float mx_dot_reg(const uint4 q, uint32_t e, const flo
 #pragma unroll
     for (int b = 0; b < 4; ++b) {
         const uint32_t w = wv[b];
-        if (DEC == 0) {
+        if (DEC == 2) {
+            float v[8];
+            nib8_f32(w, v);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) s = fmaf(v[2 * i], x[4 * b + i], s), s = fmaf(v[2 * i + 1], x[4 * b + i + 16], s);
+        } else if (DEC == 0) {
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const uint32_t byte = (w >> (8 * i)) & 0xff;
@@ -1050,7 +1379,7 @@ __device__ __forceinline__ void load_x32(float (&x)[32], const float* __restrict
         const float4 v = __ldg((const float4*) p + i);
         x[4 * i] = v.x, x[4 * i + 1] = v.y, x[4 * i + 2] = v.z, x[4 * i + 3] = v.w;
     }
-    if (DEC == 1)
+    if (DEC == 1 || DEC == 2)
 #pragma unroll
         for (int i = 0; i < 32; ++i) x[i] *= 0x1p100f;
 }
@@ -1060,7 +1389,8 @@ __global__ void __launch_bounds__(256) k_exp_up2(ExpSet P, const float* __restri
     const int k = (int) ((P.km >> (4 * blockIdx.y)) & 15ull), lane = threadIdx.x & 31, r0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * RPW;
     const bool on = lane < UPB;
     const int b = on ? lane : 0;
-    const uint8_t* base = pick(P, k);
+    if (P.dslot && P.dmiss[k] != P.pass) return;
+    const uint8_t* base = P.dslot ? P.pool + (size_t) P.dslot[k] * HALF_EXP : pick(P, k);
     float x[32];
     load_x32<DEC>(x, lat + 32 * b);
     const uint4* qs = (const uint4*) base + (size_t) r0 * UPB + b;
@@ -1086,7 +1416,8 @@ __global__ void __launch_bounds__(256) k_exp_up2(ExpSet P, const float* __restri
 template <int DEC, int RPW>
 __global__ void __launch_bounds__(256) k_exp_down2(ExpSet P, const float* __restrict__ h, const float* __restrict__ wsel, float* __restrict__ y) {
     const int k = (int) ((P.km >> (4 * blockIdx.y)) & 15ull), lane = threadIdx.x & 31, r0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * RPW;
-    const uint8_t* base = pick(P, k) + UP_QS + UP_SC;
+    if (P.dslot && P.dmiss[k] != P.pass) return;
+    const uint8_t* base = (P.dslot ? P.pool + (size_t) P.dslot[k] * HALF_EXP : pick(P, k)) + UP_QS + UP_SC;
     float xa[32], xb[32];
     load_x32<DEC>(xa, h + (size_t) k * FEC + 32 * lane);
     load_x32<DEC>(xb, h + (size_t) k * FEC + 32 * (lane + 32));
@@ -1111,6 +1442,189 @@ __global__ void __launch_bounds__(256) k_exp_down2(ExpSet P, const float* __rest
             s = warp_sum(s);
             if (lane == 0) y[(size_t) k * LAT + r0 + g + j] = s * wk;
         }
+    }
+}
+
+// ------------------------------------------------------------------ 22 Dec evening (M5N_DNCOL): the experts' DOWN stored by columns, the same bytes: [2048 columns][768 rows]
+// nibbles (row r: byte r / 2, even rows low), then [64 blocks][768 rows] E8M0 bytes. relu^2 leaves ~86 % of the hidden units at 0, and a
+// written token now fetches and multiplies only the columns of the others. The sums are k_exp_down2's: its lane l chains the blocks l
+// and l + 32 and a shuffle tree adds the lanes; here a half warp (16 lanes x 8 rows) takes the blocks of the lanes l = u and u + 16, each
+// block's units in the chain's order (0, 16, 1, 17, ...; a unit at 0 adds nothing), and a thread a row adds the 16 parts in the
+// tree's order: the same bits. bench/mb_dnc.cu, 10 picks at 125 W, 14 % of the units on: 33.6 -> 17 us
+constexpr int DNW = LAT / 8;   // a column's 32-bit words
+// M picks of one expert (hk: their hidden units), the rows [128 g, 128 g + 128); res: row 128 g + tid of each pick (tid < 128)
+template <int M>
+__device__ __forceinline__ void dnc_core(const uint8_t* base, const float* const (&hk)[M], int g, float (*__restrict__ ps)[16][128], float (&res)[M]) {
+    const int tid = threadIdx.x, lane = tid & 31, u = tid >> 4, p = tid & 15, hs = lane & 16;
+    const uint8_t* cs = base + DN_QS + (size_t) g * 128 + p * 8;
+    const uint32_t* cq = (const uint32_t*) (base + (size_t) g * 64) + p;
+    float x0[M][4], x1[M][4];
+    uint2 e[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int b = u + 16 * (i >> 1) + 32 * (i & 1);
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            const float* hb = hk[m] + 32 * b + 16 * (p & 1) + (p >> 1);   // the chain's units p and p + 16
+            x0[m][i] = __ldg(hb) * 0x1p100f, x1[m][i] = __ldg(hb + 8) * 0x1p100f;
+        }
+        e[i] = __ldg((const uint2*) (cs + (size_t) b * LAT));
+    }
+    float t[M][2][8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int b = u + 16 * (i >> 1) + 32 * (i & 1);
+        bool o0 = false, o1 = false;
+#pragma unroll
+        for (int m = 0; m < M; ++m) o0 |= x0[m][i] != 0.f, o1 |= x1[m][i] != 0.f;
+        const uint32_t b0 = __ballot_sync(0xffffffffu, o0), b1 = __ballot_sync(0xffffffffu, o1);
+        const uint32_t mlo = (b0 & 0xffffu) | (b1 << 16), mhi = (b0 >> 16) | (b1 & 0xffff0000u);
+        uint32_t left = hs ? mhi : mlo;
+        const int c0 = __popc(mlo), c1 = __popc(mhi), nm = c0 > c1 ? c0 : c1;   // rounds: the fuller half's units
+        float s[M][8] = {};
+        for (int n = 0; n < nm; ++n) {
+            const int f = __ffs(left), c = f ? f - 1 : 0;
+            left &= left - 1;
+            const uint32_t q = __ldg(cq + (size_t) (32 * b + (c >> 1) + 16 * (c & 1)) * DNW);
+            float x[M], v[8];
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                x[m] = __shfl_sync(0xffffffffu, c & 16 ? x1[m][i] : x0[m][i], hs + (c & 15));
+                if (!f) x[m] = 0.f;
+            }
+            nib8_f32(q, v);
+#pragma unroll
+            for (int m = 0; m < M; ++m)
+#pragma unroll
+                for (int r = 0; r < 8; ++r) s[m][r] = fmaf(v[r], x[m], s[m][r]);
+        }
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const float sc = __uint_as_float(((((r < 4 ? e[i].x : e[i].y) >> (8 * (r & 3))) & 0xff) + 26u) << 23);
+#pragma unroll
+            for (int m = 0; m < M; ++m)
+                if (i & 1) t[m][i >> 1][r] += s[m][r] * sc; else t[m][i >> 1][r] = s[m][r] * sc;
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m)
+#pragma unroll
+        for (int r = 0; r < 8; ++r) ps[m][u][p * 8 + r] = t[m][0][r] + t[m][1][r];
+    __syncthreads();
+    if (tid >= 128) return;
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        float a[2];
+#pragma unroll
+        for (int o = 0; o < 2; ++o)
+            a[o] = ((ps[m][o][tid] + ps[m][8 + o][tid]) + (ps[m][4 + o][tid] + ps[m][12 + o][tid])) + ((ps[m][2 + o][tid] + ps[m][10 + o][tid]) + (ps[m][6 + o][tid] + ps[m][14 + o][tid]));
+        res[m] = a[0] + a[1];
+    }
+}
+// one token's picks: grid (LAT / 128, picks) x 256
+__global__ void __launch_bounds__(256, 3) k_exp_dnc(ExpSet P, const float* __restrict__ h, const float* __restrict__ wsel, float* __restrict__ y) {
+    __shared__ float ps[1][16][128];
+    const int k = (int) ((P.km >> (4 * blockIdx.y)) & 15ull), g = blockIdx.x;
+    if (P.dslot && P.dmiss[k] != P.pass) return;
+    const uint8_t* base = (P.dslot ? P.pool + (size_t) P.dslot[k] * HALF_EXP : pick(P, k)) + UP_QS + UP_SC;
+    const float* hk[1] = {h + (size_t) k * FEC};
+    float r[1];
+    dnc_core<1>(base, hk, g, ps, r);
+    if (threadIdx.x < 128) y[(size_t) k * LAT + 128 * g + threadIdx.x] = r[0] * wsel[k];
+}
+
+// ------------------------------------------------------------------ M5N_DEVCACHE (20 Dec): the experts' VRAM cache decided on the card,
+// without the host between a MoE block's router and its experts. The same policy on both cards (the same picks, one block, a fixed
+// order): a pick whose half is in a slot is a hit; a missing one takes the coldest slot (the oldest last use) that holds none of this
+// layer's picks, coldest first in pick order; every pick's slot becomes the most recent in pick order. k_cache_copy then copies the
+// missing halves from the page-locked RAM (read through the mapping) while the hits compute. The host's Lru is the same cache when
+// a chunk or a window runs: the state goes to the card before the one-token path and back before the host decides again.
+struct DCache {
+    int* slot_of = nullptr;     // [(moe layers + 1) x NE] the key's slot, -1: not in VRAM
+    int* owner = nullptr;       // [slots] the slot's key, -1: empty
+    unsigned* ts = nullptr;     // [slots] the slot's last use (larger: more recent)
+    unsigned* clock = nullptr;  // [1]
+    int* dslot = nullptr;       // [TK] this layer's picks' slots
+    int* dmiss = nullptr;       // [TK] 1: copied in this layer
+    int* cp = nullptr;          // [1 + 2 TK] the copies: their number, then (slot, key) pairs
+    unsigned long long* stat = nullptr;   // [2] hits, misses
+    int slots = 0, nkeys = 0;
+};
+__global__ void __launch_bounds__(256) k_cache_pick(DCache D, const int* __restrict__ sel, int mi) {
+    __shared__ int key[TK], slot[TK], vic[TK];
+    __shared__ unsigned long long red[32];
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5;
+    if (t < TK) {
+        key[t] = mi * NE + sel[t];
+        slot[t] = D.slot_of[key[t]];
+    }
+    __syncthreads();
+    int nm = 0;
+#pragma unroll
+    for (int k = 0; k < TK; ++k) nm += slot[k] < 0;
+    for (int r = 0; r < nm; ++r) {   // the r-th coldest slot no pick of this layer holds
+        unsigned long long best = ~0ull;
+        for (int s = t; s < D.slots; s += blockDim.x) {
+            bool skip = false;
+#pragma unroll
+            for (int k = 0; k < TK; ++k) skip |= slot[k] == s;
+            for (int j = 0; j < r; ++j) skip |= vic[j] == s;
+            if (!skip) best = min(best, ((unsigned long long) D.ts[s] << 32) | (unsigned) s);
+        }
+        for (int o = 16; o; o >>= 1) best = min(best, (unsigned long long) __shfl_xor_sync(0xffffffffu, best, o));
+        if (lane == 0) red[w] = best;
+        __syncthreads();
+        if (t == 0) {
+            unsigned long long b = red[0];
+            for (int i = 1; i < (int) (blockDim.x >> 5); ++i) b = min(b, red[i]);
+            vic[r] = (int) (b & 0xffffffffull);
+        }
+        __syncthreads();
+    }
+    if (t == 0) {
+        unsigned clk = *D.clock;
+        int r = 0, ncp = 0;
+        for (int k = 0; k < TK; ++k) {
+            int s = slot[k], miss = 0;
+            if (s < 0) {
+                s = vic[r++], miss = 1;
+                const int old = D.owner[s];
+                if (old >= 0) D.slot_of[old] = -1;
+                D.owner[s] = key[k];
+                D.slot_of[key[k]] = s;
+                D.cp[1 + 2 * ncp] = s, D.cp[2 + 2 * ncp] = key[k], ++ncp;
+            }
+            D.ts[s] = ++clk;
+            D.dslot[k] = s, D.dmiss[k] = miss;
+        }
+        D.cp[0] = ncp;
+        *D.clock = clk;
+        D.stat[0] += (unsigned long long) (TK - ncp), D.stat[1] += (unsigned long long) ncp;
+    }
+}
+// the missing halves from the page-locked RAM (hexp: the device's view of the mapping) into their slots, 16 bytes a load
+__global__ void __launch_bounds__(256) k_cache_copy(DCache D, const uint8_t* __restrict__ hexp, uint8_t* __restrict__ pool) {
+    const int n = D.cp[0];
+    if (n == 0) return;
+    constexpr size_t W = HALF_EXP / 16;
+    const size_t total = (size_t) n * W, step = (size_t) gridDim.x * blockDim.x;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += 4 * step) {
+        uint4 v[4];
+        size_t at[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            at[u] = i + (size_t) u * step;
+            if (at[u] < total) {
+                const int j = (int) (at[u] / W);
+                v[u] = *((const uint4*) (hexp + (size_t) D.cp[2 + 2 * j] * HALF_EXP) + at[u] % W);
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < 4; ++u)
+            if (at[u] < total) {
+                const int j = (int) (at[u] / W);
+                *((uint4*) (pool + (size_t) D.cp[1 + 2 * j] * HALF_EXP) + at[u] % W) = v[u];
+            }
     }
 }
 
@@ -1319,6 +1833,44 @@ __global__ void k_argmax_f(const float* __restrict__ part, int base, float* __re
         if (v2 > v || (v2 == v && i2 < idx)) v = v2, idx = i2;
     }
     if (lane == 0) out[0] = v, out[1] = __int_as_float(base + idx);
+}
+
+
+// ================================================================== 21 Dec: a sampled pick's candidates on the card (q4e_serve's
+// Picker::pick(e, ..)): a logits row's k highest in the picker's order (value descending, the lower id first on equal values) as
+// 64-bit keys (the value's bits made ordered) << 32 | ~id. A block sorts 2048 keys descending (bitonic) and keeps its first k;
+// levels of blocks until one is left. Every key is exact (the value comes back bit for bit), so the host's merge of both cards'
+// lists is the row's own top k
+__device__ __forceinline__ uint32_t ord_key(float v) {
+    const uint32_t u = __float_as_uint(v);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+// x (n floats, ids base + i) or kin (n keys); out: k keys a block (descending)
+__global__ void __launch_bounds__(1024) k_top_keys(const float* __restrict__ x, const unsigned long long* __restrict__ kin, int n,
+                                                   int base, int k, unsigned long long* __restrict__ kout) {
+    __shared__ unsigned long long s[2048];
+    const int b0 = blockIdx.x * 2048;
+    for (int j = threadIdx.x; j < 2048; j += 1024) {
+        const int i = b0 + j;
+        unsigned long long key = 0ull;
+        if (i < n) key = x ? ((unsigned long long) ord_key(x[i]) << 32) | (unsigned long long) (~(uint32_t) (base + i)) : kin[i];
+        s[j] = key;
+    }
+    __syncthreads();
+    for (int size = 2; size <= 2048; size <<= 1)
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const int t = threadIdx.x, i = 2 * t - (t & (stride - 1)), j = i + stride;
+            const bool desc = (i & size) == 0;
+            const unsigned long long a = s[i], b = s[j];
+            if (desc ? a < b : a > b) s[i] = b, s[j] = a;
+            __syncthreads();
+        }
+    for (int j = threadIdx.x; j < k; j += 1024) kout[(size_t) blockIdx.x * k + j] = s[j];
+}
+// out[i] = x[ids[i] - base] for the ids in [base, base + n), others untouched
+__global__ void k_gather_row(const float* __restrict__ x, int base, int n, const int* __restrict__ ids, int m, float* __restrict__ out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < m && ids[i] >= base && ids[i] < base + n) out[i] = x[ids[i] - base];
 }
 
 }  // namespace m5n

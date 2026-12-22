@@ -17,6 +17,7 @@ client (our node and bridge) asks: /health (loaded: false while the engine loads
   tool call. EOS (</s>) ends it.
 - Effort: reasoning_effort or chat_template_kwargs.reasoning_effort; none / minimal / low -> low, medium / high -> high,
   xhigh / max -> max; none given: M5N_EFFORT (high, the template's own default).
+- Drafts: M5N_LOOKUP=3 has the engine verify prompt-lookup drafts (the conversation's own earlier tokens) in windows of up to 4.
 - Sampling: the request's temperature, top_p, top_k, min_p, penalties and seed; none given: M5N_TEMP (0.7) and M5N_TOP_P (0.95).
 - One generation at a time; the others wait (SSE comments while they do). A client that leaves stops its generation.
 - Pictures (--mmproj, 20 Dec): data: URLs; m5n_vis encodes them on the CPU (cached by hash), the engine reads them by GENI
@@ -42,12 +43,22 @@ import hashlib
 import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+def ctx_arg(s):
+    """-c: a count of positions, or 128k / 256k / 512k (k = 1024). Tested: 128k (the default), 256k, 512k; each position takes
+    ~13 KB on each card from the expert slots (with the Q8_0 upload 128k leaves 45 % of the experts in VRAM, 256k 39 %, 512k 28 %)"""
+    t = s.strip().lower()
+    n = int(t[:-1]) * 1024 if t.endswith("k") else int(t[:-1]) * 1048576 if t.endswith("m") else int(t)
+    if not 8192 <= n <= 524288:
+        raise argparse.ArgumentTypeError(f"-c {s}: from 8192 to 524288 (512k) positions; 1M (the model's own) does not fit on two 16 GB cards")
+    return n
+
+
 ap = argparse.ArgumentParser()
 ap.add_argument("--port", type=int, required=True)
 ap.add_argument("--host", default="127.0.0.1")
 ap.add_argument("--alias", default="mistral5-nano")
 ap.add_argument("--model", required=True)
-ap.add_argument("-c", "--ctx", type=int, default=131072)
+ap.add_argument("-c", "--ctx", type=ctx_arg, default=131072, help="128k (default), 256k or 512k, or a count of positions")
 ap.add_argument("--engine", required=True, help="engine-m5n's m5n")
 ap.add_argument("--tok", required=True, help="m5n_tok (the tokenizer that stays up)")
 ap.add_argument("--mmproj", default="", help="the model's vision projector (mmproj GGUF): pictures, encoded on the CPU by m5n_vis")
@@ -67,9 +78,13 @@ EFFORT = {"none": "low", "off": "low", "minimal": "low", "low": "low", "medium":
           "max": "max", "maximum": "max"}
 EFFORT_DEFAULT = os.environ.get("M5N_EFFORT", "high")
 TEMP_DEFAULT = float(os.environ.get("M5N_TEMP", "0.7"))
+LOOKUP = int(os.environ.get("M5N_LOOKUP", "0"))   # drafts a window from the conversation itself (0: none; 3: a window of 4)
 TOP_P_DEFAULT = float(os.environ.get("M5N_TOP_P", "0.95"))
 KEEPALIVE_SECONDS = 15
 QUEUE_SECONDS = 3600
+# The engine (src/q4e_serve.cpp) refuses a GEN unless prompt + max_new + 8 fit the context: the server keeps the same
+# 8 positions free, so a shortened answer is never refused, and a prompt with no room left gets a 400 (#74).
+ENGINE_SPARE = 8
 
 r = gguf.GGUFReader(A.model)
 f = r.fields["tokenizer.ggml.tokens"]
@@ -326,6 +341,8 @@ LOCK = threading.Lock()
 class Engine:
     def __init__(self):
         cmd = [A.engine, "--serve", "--native", A.model, "--max-context", str(A.ctx)] + (["--vision"] if A.mmproj else [])
+        if LOOKUP > 0:   # 21 Dec: prompt-lookup drafts verified in windows of up to 4 tokens (the same tokens, faster on repeats)
+            cmd += ["--lookup", str(LOOKUP)]
         print("m5n_server: starting " + " ".join(cmd), file=sys.stderr, flush=True)
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, preexec_fn=_pdeath)
         self.q = queue.Queue()
@@ -617,14 +634,15 @@ class H(BaseHTTPRequestHandler):
         except Exception as ex:
             return self._send(500, {"error": {"message": str(ex)}})
         t_tok = time.time() - t0
-        if len(ids) >= A.ctx - 1:
+        room = A.ctx - len(ids) - 1 - ENGINE_SPARE
+        if room < 1:
             return self._send(400, {"error": {"message": f"prompt of {len(ids)} tokens exceeds the context of {A.ctx}",
                                               "type": "exceed_context_size_error"}})
         try:
             mx = int(body.get("max_tokens") or body.get("max_completion_tokens") or 0)
         except (TypeError, ValueError):
             return self._send(400, {"error": {"message": "invalid max_tokens"}})
-        mx = max(1, min(mx or A.ctx, A.ctx - len(ids) - 1))
+        mx = max(1, min(mx or A.ctx, room))
         cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(t0)
         stream = ChatStream(self, cid, created) if body.get("stream") else None
 

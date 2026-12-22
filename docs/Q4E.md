@@ -463,8 +463,13 @@ the P100's kernels and bits.
 | `Q4E_KV_KEEP_TIER_MIB` | 2000 (1400) | card memory left beside K/V with two tiers (the chunked read's) |
 | `Q4E_KV_MIN_CACHE` | 65536 (20480) | the least positions of slot 0's cache on the cards; fewer extra slots if they would make it smaller |
 | `Q4E_PARK_MIB` | 4000 | page-locked host memory a card for parked conversations (0: none; ~15 KB a token a card). Full: compacted when the room is there in pieces, else a parked conversation's older forms go first, then the oldest |
+| `Q4E_TABLES_RAM` | 1 | PLE's table (~11 GB) copied into the engine's own RAM at load; 0: read from the model file's mapping |
+| `Q4E_TABLES_PIN` | 0 (M40: 1) | 1: that copy is page-locked, so the kernel cannot swap it out when RAM runs short ([below](#parked-conversations)); the same bits |
 | `Q4E_PARK_MIN` | 256 | shorter conversations are not parked |
 | `Q4E_PARK_PROMPT_MAX` | 32768 | prompts of up to this many positions are parked as read |
+| `Q4E_PICK_TOP` | 1 | (22 Dec) 0: a sampled or biased pick reads its whole row of logits on the host, as before, instead of the cards' candidates ([below](#sampled-replies-and-a-smaller-reader-22-dec-2026)); the same tokens |
+| `Q4E_FIX_DRAFTS` | 1 | (22 Dec) 0: after a sampled token other than the row's greedy one the MTP layer's pair is not read again with it, as before; the same tokens |
+| `Q4E_DFLASH2` | none | a DFlash 2 drafter's Q8_0 GGUF beside the MTP layer (P100 build; [below](#sampled-replies-and-a-smaller-reader-22-dec-2026)): not recommended for this engine as it is |
 | `Q4E_BATCH_DRAFTS` | 1 | 0: one token a conversation a window, no drafts |
 | `Q4E_EXTRA_GGUF` | none | one more GGUF, for the tensors the model lacks (ggml-org's MTP layer, above) |
 | `Q4E_BATCH_CHAIN_MS` | 1.5 | the plan's price of an MTP chain step |
@@ -495,7 +500,7 @@ profile written by hand has to name them itself (`Q4E_PF_HCSPLIT` alone is 9 % o
 | `Q4E_PF_GDNSIDE=2` | 0 (off) | 2 | the read's GDN recurrence on a stream of its own, beside the next half's work (+0.6 %) |
 | `Q4E_SELR=2` | 0 (off) | 2 | QSA's one-block selection reads a token's scores once (`1`); `2` also selects in three radix passes of 12, 12 and 8 bits into one histogram (`k_idx_selq`: 40 → 23 µs a layer at 36k) |
 | `Q4E_PF_QSA2=1` | 0 (`k_pf_qsap`) | 1 | (16 Dec) the read's QSA attention as `k_pf_qsa2`: 64 threads a block, q in registers, whole K / V rows through shared memory as f32, the parts of `k_pf_qsa` bit for bit (P100 at ~36k: 4.78 µs a token against `k_pf_qsap`'s 7.10; the 36k read −2.0 %, 137k −1.7 %) |
-| `Q4E_PF_CHUNK=4096` | 4096 / 3072 / 2048 by the free memory, 2048 with extra slots | one-chat config only | the read's chunk |
+| `Q4E_PF_CHUNK=4096` | 4096 / 3072 / 2048 by the free memory, 2048 with extra slots | one-chat config only | the read's chunk. Since 22 Dec a reader of 4096 takes less memory than one of 2048 did ([below](#sampled-replies-and-a-smaller-reader-22-dec-2026)): worth trying with extra slots too |
 
 On by default in the engine since 8 Dec (`Q4E_OFF=name` turns one off; `Q4E_ON=name` turns on the ones not listed here):
 
@@ -574,6 +579,44 @@ one NUMA node and `numactl` is installed (`SCREAM_NUMA=0`: as before). Install i
 Tests that run on the cards: `Q4E_MULTI=n` with `--prompts` decodes n prompts together and writes their tokens, to compare
 with the same prompts alone; `Q4E_MBENCH=5;3,2;2,2,2,2` times windows of those layouts (rows a conversation).
 
+### Sampled replies and a smaller reader (22 Dec 2026)
+
+Three changes that keep every token, and a drafter that did not pay.
+
+**Sampled picks from the cards.** A sampled token (temperature above 0, what chat apps and agents send) or one with a
+`logit_bias` used to bring its whole row of 248,320 logits to the host, add the bias there and search it for the 64 best: about
+0.8 ms a token. Now one launch a window sorts every row's blocks on the cards, the request's bias added there, and the host
+merges the short lists (`src/q4e_top.cuh`). Penalties move the ids they can move on the host, over the same candidates.
+
+**The right draft after a sampled token.** The MTP layer runs right behind a window and drafts what follows each row's greedy
+token. When the sampler took another token, a conversation in a batch slot went on without a draft, and a conversation alone
+checked drafts that followed the wrong token: slower, never wrong. The layer now reads that pair again with the real token.
+
+**A reader in less memory.** The prompt reader's scratch buffers were live side by side though its phases run one after the
+other. They now share one pool a card: 4096-token chunks take 0.72 GB a card with the MTP layer's cache, where 2048-token
+chunks took 0.82. Beside extra slots, `Q4E_PF_CHUNK=4096` left room for one slot before; now our three slots stay.
+
+Through Strata's server, 125 W a card, one request at a time, seeded, 500 tokens each (the mean of a coding and a story
+prompt), three slots at 768k. All 15 sampled and greedy texts were the same as the engine's before, letter for letter:
+
+| tok/s | before | chunks of 2048 | chunks of 4096 |
+|---|---:|---:|---:|
+| temperature 0.7, top-p 0.95 | 121.9 | **141.5** | 139.2 |
+| the same with top-k 20 and a presence penalty | 119.0 | **138.6** | 136.6 |
+| temperature 0.3 with a `logit_bias` of 65,929 ids | 129.1 | **149.6** | 142.8 |
+| greedy | 159.9 | 159.3 | 159.3 |
+| reading 36,406 tokens | 1,787 | 1,787 | **1,884** |
+| greedy, `bench.py`'s fresh prompts | 156.1 | 155.4 | 153.4 |
+
+Short prompts, a 36k and a 137k read give the same logits and tokens bit for bit at every chunk size; pictures, parked
+conversations and three facts hidden in a 147,585-token document came back the same.
+
+**DFlash 2, off.** `Q4E_DFLASH2=<gguf>` loads the DFlash 2 drafter beside the MTP layer (`src/q4e_d2.cu`, after Keoian's port
+for the split engine, [QWEN4-35B.md](QWEN4-35B.md#a-dflash-2-drafter-beside-the-mtp-layer-fnx_dflash2-off-by-default); the
+Q8_0 GGUF named there). Its FFN is split between the cards (233 MB a card) and a block of up to 7 drafts takes ~2.5 ms. The replies
+stay the same, but this engine's MTP rounds are already cheap: code at temperature 0 to 0.3 is written 3-4 % faster, everything else
+1-3 % slower. It is here for whoever wants to take it further; `Q4E_D2_STATS=1` prints a reply's blocks.
+
 ## Parked conversations
 
 A conversation the engine is not reading now goes to host memory instead of being read again. Before a prompt read writes
@@ -587,7 +630,7 @@ its size (since 11 Dec: "Two agents' long conversations parked" above; before, t
 conversation costs parked is about 1.8 GB a card per 120k positions, so the default holds roughly two interleaved
 conversations' worth.
 
-Two things we measured that the knobs do not say:
+Three things the knobs do not say:
 
 - **Page-locked, so the budget has a wall below free RAM.** The pool is allocated once and never given back, so raising
   `Q4E_PARK_MIB` trades against every other pinned allocation, not against the page cache. At 24000-30000 a card
@@ -595,6 +638,12 @@ Two things we measured that the knobs do not say:
   then failed outright: `out of memory at cudaMalloc` for the checkpoint a read's last chunk allocates on the cards. Two
   interleaved conversations of ~140k positions each fit in 8000-12000 a card; one conversation's worth fits in the
   default 4000.
+- **The pool can push PLE's table into swap** (ggppdk, [#82](https://github.com/Megla123/Scream-P100/issues/82)). The table
+  is ~11 GB of ordinary memory unless `Q4E_TABLES_PIN=1`, and a prompt reads random rows of it for every token. On two P100
+  with 93 GiB of RAM, `--conversation-cache-mib 8192` (16 GiB page-locked) left 5.8 GB of the table in swap: a 54,051-token
+  prompt read at 1,445 tok/s, against 1,719 with 4096 and nothing swapped. Writing looked normal, and nothing was logged. To
+  check, look at `VmSwap` in `/proc/<pid>/status` of the running `q4e`. If it is more than a few hundred MB, make the pool
+  smaller, or set `Q4E_TABLES_PIN=1` if the RAM holds both.
 - **Oldest-first takes the largest first.** A 288k-token conversation, the oldest and the largest in a full pool (63
   entries, 10.5 GB a card), was the first to go — and the next turn read it from scratch, 183 s, although the host had
   tens of GB free (measured before 11 Dec; older forms of the conversation being parked now go before it, but past them
@@ -650,10 +699,12 @@ the default build compiles the same sources as without it (`unifdef -UQ4E_TITAN`
 `q4e_pf_read.cuh` gives them back byte for byte). Checked on one machine only: an X79 board, Xeon E5-2697 v2 (AVX, no AVX2),
 64 GB DDR3, 2 × Titan Xp on PCIe 3.0 x16 (P2P works), driver 580, CUDA 12.9.
 
-- **12 GB instead of 16.** The Q6_K down experts (20 of ggml-org's layers) become Q5_K at load, with a port of llama.cpp's
+- **12 GB instead of 16.** The Q6_K down experts (20 layers of the file it was made with; none of the 40 main layers in
+  ggml-org's Q4_K_M as of 22 Dec, [#64](https://github.com/Megla123/Scream-P100/issues/64)) become Q5_K at load, with a port of llama.cpp's
   `quantize_row_q5_K_ref` (MIT): 480 MiB less a card, a largest per-layer error of 1.8-3.9 % of max |w| (`Q4E_KEEP_Q6K=1`
   keeps Q6_K). `Q4E_SNAP_T`: GDN snapshots only for draft windows up to that size; `Q4E_GRAPH_T`: exact graphs only up to
-  that size; the reader's K/V staging in segments of 16,384 positions (32 MiB instead of 128; `-DQ4E_QSA_SEG` through
+  that size (larger windows run their parts directly since [#75](https://github.com/Megla123/Scream-P100/pull/75)); the
+  reader's K/V staging in segments of 16,384 positions (32 MiB instead of 128; `-DQ4E_QSA_SEG` through
   `Q4E_NVFLAGS`); the two-tier K/V threshold follows `Q4E_PF_CHUNK`; `Q4E_NO_MTP_LAYER=1` loads no MTP layer.
 - **The prompt read in f32.** GP102 runs FP16 arithmetic at 1/64 of the f32 rate, and the f16 product read prompts at
   40 tokens/s. `k_gemm32` is the same tiled product with the weights decoded to f32 and FFMA, its shared memory in two planes of
@@ -833,6 +884,39 @@ Other results from the same run:
 - Three conversations at once answered correctly, and a picture was described correctly.
 - RAM peaked at 21.9 GB and the cards used 22.1 GB each.
 - While writing, both cards are busy 96-97 % of the time, so the cards limit writing, not the CPU.
+
+### The read's dense products through cuBLAS (opt-in, not the same bits)
+
+On sm_52 `k_gemm32` runs at ~45 % of the f32 peak, and cuBLAS SGEMM at ~77 % (plutext's microbenchmarks, #64). An f32 build
+made with `CUBLAS=1` can send the read's dense products to cuBLAS instead:
+
+```bash
+ARCH=sm_52 CUBLAS=1 bash engine-q4e/build.sh   # -DQ4E_PF_CUBLAS, links cuBLAS; refused for builds without Q4E_TITAN
+Q4E_PF_CUBLAS=1 ...                            # at run time: on (unset or 0: k_gemm32, the same bits as a build without it)
+```
+
+- **What changes:** the `dense8()` products in one split with 64 or more tokens. The Q8_0 rows are made f32 in a scratch
+  buffer (kept while the next product uses the same matrix), x is made f32, `cublasSgemm` gives `Y = scale W X (+ Y)`, and a
+  small kernel applies the token gate. The experts, the hyper-connection mixers, attention and shorter products stay on
+  `k_gemm32`. It costs ~190 MiB a card, and the first read after loading ~0.7 s while cuBLAS starts.
+- **Not the same bits.** The sums are added in another order: each product matches `k_gemm32` to f32 rounding (rms relative
+  difference 2-5e-7), but greedy text parted after 31 of 32 tokens on a 15k prompt and after 22 on a 62k prompt. The first
+  token's KL was 0.003-0.01 with the same top token (q4e's own f16 and f32 paths differ by ~0.005). Run to run it is the same.
+- **Untested:** a checkpoint re-read with an odd tail length against a straight read. cuBLAS may pick another kernel for
+  another shape; chunks of 4096 and 8192 gave the same output.
+- `Q4E_PF_CUBLAS=2` runs both ways for the first 60 products and prints the differences, keeping `k_gemm32`'s result.
+
+plutext's two M40s (2 x Xeon E5-2697 v3, one card a socket, no P2P; ggml-org Q4_K_M at 128k, `--spec 2`, the read switches
+above and `Q4E_CKP_EVERY=4096`), through Strata's server, one binary:
+
+| 126k-token docx4j prompt | `k_gemm32` | cuBLAS | cuBLAS + `Q4E_PF_QSA2=1` |
+|---|---:|---:|---:|
+| first read | 167.5 s (752 tok/s) | 148.7 s (847) | **142.5 s (884)** |
+| each follow-up (~3.1k read again) | 4.85 s | 4.44 s | **4.28 s** |
+| six planted facts, asked twice | 12/12 | 12/12 | 12/12 |
+
+Standalone, a 15.4k read took 19.48 -> 18.0 s and a 62k read 80.7 -> 71.9 s. Writing is unchanged. On the P100 an f16 cuBLAS
+GEMM read only 3.5 % faster at a KL of 0.063, so the P100 build has no such switch.
 
 ## Limits
 

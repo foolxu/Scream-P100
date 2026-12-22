@@ -6,6 +6,7 @@ NUMA, the IOMMU and the disk with the model, measures host-to-card copies, names
     python3 tune/check.py --models /mnt/models --out report.md      # also writes the report for a GitHub issue
     python3 tune/check.py --data /data/flash-next --write-profile /data/flash-next/profile.check.json
     python3 tune/check.py --data /data/flash-next --gpu 1,2                # with more than two P100: the pair to look at
+    python3 tune/check.py --cards 4 --models /mnt/models   # four P100: the UNVERIFIED 4-card proof of concept (docs/POC-4X.md)
 
 It takes about a minute and never loads the model. It needs Python 3.10, nvidia-smi and the driver's libcuda.so.1 (no
 CUDA toolkit). The copy test takes about 1 GiB of each card for a few seconds, so it is skipped on a card that is in use
@@ -138,6 +139,46 @@ def pci_path(bdf):
         path.append(link(d))
         d = os.path.dirname(d)
     return path
+
+
+def topo_matrix(kind):
+    """nvidia-smi topo -m (kind "m": PIX, PXB, PHB, NODE, SYS ...) or topo -p2p w (kind "w": OK, CNS, TNS, NS ...) as
+    {(i, j): value} for the cards nvidia-smi numbers i != j; {} when it cannot be read"""
+    try:   # its output even when it exits non-zero
+        r = subprocess.run(["nvidia-smi", "topo", "-m"] if kind == "m" else ["nvidia-smi", "topo", "-p2p", kind],
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    return parse_topo(r.stdout)
+
+
+def parse_topo(txt):
+    """nvidia-smi topo's matrix as {(i, j): value}: the header is the first line of GPU<n> names (the columns after them, CPU
+    Affinity or NIC0, are left out), a row is a line that starts with one GPU<n> and goes on with values; any other line (a
+    warning, the legend) is skipped. nvidia-smi underlines the header with terminal escapes even into a pipe ("\\x1b[4mGPU0");
+    the parser before took the first card's row for the header then, so every pair without card 0 read '?' (KaneQuah's
+    report, issue #1 on Megla123/Scream-P100)"""
+    gpu = re.compile(r"GPU\d+$")
+    head, out = None, {}
+    txt = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", txt)
+    for ln in txt.splitlines():
+        t = ln.split()
+        if len(t) < 2 or not gpu.match(t[0]):
+            continue
+        if gpu.match(t[1]):   # the header: GPU0 GPU1 ... (then other columns)
+            if head is None:
+                head = []
+                for x in t:
+                    if not gpu.match(x):
+                        break
+                    head.append(x[3:])
+            continue
+        if head is None:
+            continue
+        for j, name in enumerate(head):
+            if j + 1 < len(t) and name != t[0][3:]:
+                out[(t[0][3:], name)] = t[j + 1]
+    return out
 
 
 def shared_bridge(a, b):
@@ -334,7 +375,7 @@ def copy_tests(cs, seconds, log):
                 + (f", from node {r['other_node']}'s memory {r['h2d_other_node']}" if "h2d_other_node" in r else "")
                 + f"; link while copying: Gen{live.get('gen')} x{live.get('width')}")
             res[c["index"]] = r
-        if len(copiers) == 2:
+        if len(copiers) >= 2:
             out = []
             ts = [threading.Thread(target=cp.run, args=(seconds, 64 * MIB, True, out)) for cp in copiers]
             for t in ts:
@@ -342,7 +383,7 @@ def copy_tests(cs, seconds, log):
             for t in ts:
                 t.join()
             res["both"] = [round(x, 2) for x in out]
-            log(f"  both cards at once: {' + '.join(f'{x:.2f}' for x in out)} GB/s")
+            log(f"  {'both' if len(out) == 2 else f'all {len(out)}'} cards at once: {' + '.join(f'{x:.2f}' for x in out)} GB/s")
     finally:
         for cp in copiers:
             cp.close()
@@ -690,7 +731,7 @@ def cpu_exact_hint(p100, copies, exact, prof, add):
             "answers do not change) and keeps nothing that does not gain", CPU_EXACT_BASIS)
 
 
-def judge(h, cs, copies, disk, model, data_free, pair=None, exact=None):
+def judge(h, cs, copies, disk, model, data_free, pair=None, exact=None, ncards=2):
     """the profile to use and the findings: a list of (level, what, advice, basis); level is stop (does not run), slow
     (costs speed), warn (something breaks or needs a change) or note"""
     found = []
@@ -698,11 +739,12 @@ def judge(h, cs, copies, disk, model, data_free, pair=None, exact=None):
     def add(level, what, advice, basis):
         found.append({"level": level, "what": what, "advice": advice, "basis": basis})
     p100_all = [c for c in cs if "P100" in c["name"] and c["compute_cap"] == "6.0" and (c["memory.total"] or 0) >= 16000]
-    p100 = [c for c in (pair if pair is not None else p100_all[:2]) if c in p100_all]
-    if len(p100) != 2:
+    p100 = [c for c in (pair if pair is not None else p100_all[:ncards]) if c in p100_all]
+    if len(p100) != ncards:
         add("stop", f"{len(p100_all)} Tesla P100 16 GB found (cards: {', '.join(c['name'] for c in cs) or 'none'})",
-            "the engine is built for exactly two P100 16 GB (cc 6.0); on other cards use Strata", "the engine refuses others")
-    elif len(p100_all) > 2:
+            f"the engine is built for exactly {ncards} P100 16 GB (cc 6.0)" + ("; on other cards use Strata" if ncards == 2 else
+            " (--cards 4: the UNVERIFIED 4-card proof of concept, docs/POC-4X.md)"), "the engine refuses others")
+    elif ncards == 2 and len(p100_all) > 2:
         ab = f"cards {p100[0]['index']} and {p100[1]['index']}"
         add("note", f"{len(p100_all)} Tesla P100; this report is about {ab}",
             "the engine runs on two: setup.sh --gpu A,B (or \"gpu\" in profile.json); check.py --gpu A,B looks at another pair", "")
@@ -768,6 +810,11 @@ def judge(h, cs, copies, disk, model, data_free, pair=None, exact=None):
         prof = {"ram": 0, "model": None, "setup": None, "why": f"{mem} GiB of RAM: too little; the 64 GB modes need about 60 GiB"}
         add("stop", f"{mem} GiB of RAM", "64 GB at least (the load's 55.6 GiB must fit beside the system); with 32 GB only the fast "
             "UD-Q4_K_XL's 32 GB mode runs (lossy; docs/GUIDE.md, \"32 GB of RAM\")", "[measured] in a 58 GiB cgroup")
+    if ncards > 2:   # the 4-card proof of concept has its own templates (IQ3_S only)
+        prof = {"ram": 96 if mem >= 88 else 0, "model": "iq3_s",
+                "setup": "bash build.sh --4x; python3 engine-4x/fill_profile_4x.py ... (docs/POC-4X.md)" if mem >= 88 else None,
+                "why": f"{mem} GiB of RAM: the UNVERIFIED 4-card IQ3_S profile" + ("" if mem >= 88 else
+                       " needs about 88 GiB as written; docs/POC-4X.md, 'Less RAM', has a starting point below that")}
     key = "iq3_s_64gb" if prof["ram"] == 64 else (model or prof["model"] or "iq3_s")
     holds = HOLDS.get(key, HOLDS["iq3_s"])
     if prof["ram"] and h["avail_gib"] < holds - 5 and not h["engines"]:   # run.sh's rule; the load's extra comes partly from the page cache
@@ -825,12 +872,32 @@ def judge(h, cs, copies, disk, model, data_free, pair=None, exact=None):
                 "[measured]")
     both = (copies or {}).get("both")
     singles = [(copies or {}).get(c["index"], {}).get("h2d") for c in p100]
-    if both and all(singles) and sum(both) < 0.8 * sum(singles):
+    if ncards > 2 and both and all(singles) and sum(both) < 0.8 * sum(singles):
+        add("slow", f"all {len(both)} cards at once: {sum(both):.1f} GB/s together ({' + '.join(map(str, both))}) against "
+            f"{' and '.join(map(str, singles))} alone",
+            "the cards share one link to the host: every expert the cards do not hold, every prompt chunk's sums (without peer access) "
+            "and the lookup table's rows cross it. The 4-card templates keep as many experts in VRAM as fit (docs/POC-4X.md, "
+            "'Expectations'); FNX_PREFETCH_WANT 2-3 leaves more of the link to a window's own misses", "[unmeasured] on four cards")
+        pf = min(pf or 9, 3)
+    elif both and all(singles) and sum(both) < 0.8 * sum(singles):
         pf = min(pf or 9, 3)
         add("slow", f"both cards at once: {' + '.join(map(str, both))} GB/s against {' and '.join(map(str, singles))} alone",
             "the two cards share a link (a PCIe switch or one root port); the engine copies to both at once. Put them on slots "
             "of different root ports (or CPUs); else treat it like a narrow link",
             "[unmeasured] threshold; on a user's machine two cards behind one PCIe switch wrote 45 tok/s, one card per CPU 58")
+    if ncards > 2 and len(p100) == ncards:   # the 4-card proof of concept pushes the decode sums card to card if it can (FNX_PEER)
+        idx = [c["index"] for c in p100]
+        m, w = topo_matrix("m"), topo_matrix("w")
+        pairs = [(i, j) for i in idx for j in idx if i != j]
+        kinds = sorted({m.get(pq, "?") for pq in pairs})
+        bad_w = sorted({f"{i}->{j} {w.get((i, j), '?')}" for i, j in pairs if w.get((i, j)) != "OK"})
+        if bad_w:
+            add("note", f"nvidia-smi topo -p2p w: not OK for {', '.join(bad_w[:6])}{' ...' if len(bad_w) > 6 else ''} (topo -m: {', '.join(kinds)})",
+                "the engine will exchange through host memory (FNX_PEER falls back by itself); peer access needs PIX between the "
+                "cards, ACS off on the switch's ports and the IOMMU off or iommu=pt (docs/POC-4X.md)", "what the driver reports")
+        else:
+            add("note", f"nvidia-smi topo -p2p w: OK between all {len(pairs)} directed pairs (topo -m: {', '.join(kinds)})",
+                "the engine's start probe still decides (its log says 'Peer push between the cards is on' or why not)", "what the driver reports")
     if len(p100) == 2:
         sb = shared_bridge(*p100)
         if sb:
@@ -896,7 +963,7 @@ def report(h, cs, copies, disk, dinfo, folder, model, prof, found, exact=None):
                          + (f", from node {r['other_node']}: {r['h2d_other_node']}" if "h2d_other_node" in r else "")
                          + f"; link while copying Gen{live.get('gen')} x{live.get('width')} |")
         if copies.get("both"):
-            L.append(f"| Copies, both at once | {' + '.join(map(str, copies['both']))} GB/s |")
+            L.append(f"| Copies, {'both' if len(copies['both']) == 2 else 'all'} at once | {' + '.join(map(str, copies['both']))} GB/s |")
     else:
         L.append("| Copies | not measured |")
     if disk:
@@ -937,8 +1004,9 @@ def inspect(a, log=print):
     h = host()
     log(f"  {h['cpu']}, {h['mem_gib']} GiB RAM ({h['avail_gib']} available), IOMMU units {h['iommu_units']}, kernel {' '.join(h['cmdline_iommu'])}")
     copies = None
-    p100 = pick_pair([c for c in cs if "P100" in c["name"]], a.gpu or profile_gpu(a.data))
-    if len([c for c in cs if "P100" in c["name"]]) > 2:
+    p100 = pick_pair([c for c in cs if "P100" in c["name"]], a.gpu or profile_gpu(a.data)) if a.cards == 2 else \
+        [c for c in cs if "P100" in c["name"]][:a.cards]
+    if a.cards == 2 and len([c for c in cs if "P100" in c["name"]]) > 2:
         log(f"the pair: cards {', '.join(c['index'] for c in p100)} ({'--gpu' if a.gpu else 'the profile' if profile_gpu(a.data) else 'chosen'})")
     busy = [c for c in p100 if (c["memory.used"] or 0) > 1024]
     if a.no_copy:
@@ -973,7 +1041,7 @@ def inspect(a, log=print):
         if exact.get("skipped"):
             log(f"  not timed: {exact['skipped']}")
     data_free = shutil.disk_usage(a.data).free / 1e9 if a.data and os.path.isdir(a.data) else None
-    prof, found = judge(h, cs, copies, disk, model, data_free, p100, exact)
+    prof, found = judge(h, cs, copies, disk, model, data_free, p100, exact, a.cards)
     text = report(h, cs, copies, disk, dinfo, folder, model, prof, found, exact)
     return {"host": h, "cards": cs, "copies": copies, "disk": disk, "disk_device": dinfo, "model": model,
             "profile": prof, "findings": found, "report": text, "exact": exact}
@@ -993,6 +1061,8 @@ def main():
     ap.add_argument("--gpu", metavar="A,B", help="the two P100 to look at, as nvidia-smi numbers them (default: DATA/profile.json's, "
                     "else the two there are, else the pair from two CPUs with the least VRAM in use)")
     ap.add_argument("--seconds", type=float, default=3, help="per copy and disk test (default 3)")
+    ap.add_argument("--cards", type=int, choices=[2, 4], default=2,
+                    help="4: four P100 for the UNVERIFIED 4-card proof of concept (docs/POC-4X.md); copies to all four at once")
     ap.add_argument("--no-copy", action="store_true", help="skip the copy test")
     ap.add_argument("--force-copy", action="store_true", help="run the copy test on cards that are in use")
     ap.add_argument("--no-disk", action="store_true", help="skip the disk test")

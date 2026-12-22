@@ -49,6 +49,8 @@ public:
     virtual int max_context() const = 0;
     virtual bool is_eos(int tok) const = 0;
     // the most tokens verify() takes (1: no drafts are checked)
+    // 21 Dec night (engine-m5n): the engine's own draft policy (context ids, room -> drafts); empty: default_drafts
+    virtual std::function<std::vector<int>(const std::vector<int>&, int)> own_drafts(int /*lookup*/) { return nullptr; }
     virtual int max_window() const = 0;
 
     // the tokens the engine holds: positions 0 .. size() - 1 are read (their K/V rows and recurrent states)
@@ -69,6 +71,18 @@ public:
     // row r of the last verify, or after prefill() the prompt's last position (r = 0): vocab() logits on the host. Only
     // a request that samples, has a logit_bias or penalties asks for them; a greedy one takes next[] / prefill()'s token
     virtual const float* logits(int r) = 0;
+    // ---- a sampled pick without the whole row on the host (optional; 21 Dec 2026, engine-m5n): row r's k highest logits (the
+    // values logits(r) would give) in the order value descending, the lower index first on equal values, into vals / ids;
+    // returns how many (min(k, vocab)), or -1: not supported (the picker reads logits(r) then)
+    virtual int top_logits(int r, int k, float* vals, int* ids) {
+        (void) r, (void) k, (void) vals, (void) ids;
+        return -1;
+    }
+    // row r's logits at ids[0 .. n) (the values logits(r) would give); false: not supported
+    virtual bool logits_at(int r, const int* ids, int n, float* out) {
+        (void) r, (void) ids, (void) n, (void) out;
+        return false;
+    }
     // the draft layer (MTP), optional: up to k tokens after `last` (the token the next verify starts with); 0: none
     virtual int draft(int last, int k, int* out) {
         (void) last, (void) k, (void) out;

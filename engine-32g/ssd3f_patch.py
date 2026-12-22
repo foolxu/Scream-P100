@@ -47,27 +47,26 @@ rep("p100_over.hpp",
 
 # ---------------------------------------------------------------- arena_set: the lent slots' experts down into the RAM tier
 rep("engine.cu",
-    "        arena_slots(ec, from, to, b.st);\n"
-    "        ck(cudaStreamSynchronize(b.st), \"arena: slots\");\n",
-    "        if (to > from && ssd_on() && ssd_ram_gib() > 0 && b.dma) {   // ssd3f_patch.py: the lent slots' experts down into the RAM tier first\n"
-    "            const int p = ec.arena_pool;\n"
-    "            std::vector<int> own((size_t) (to - from));\n"
-    "            ck(cudaMemcpy(own.data(), ec.owner + ec.s0[p] + from, own.size() * sizeof(int), cudaMemcpyDeviceToHost), \"ssd: the lent slots' owners\");\n"
-    "            std::vector<SsdFill> keep;\n"
-    "            for (int i = from; i < to; ++i)\n"
-    "                if (const int g = own[(size_t) (i - from)]; g >= 0) {\n"
-    "                    char* at = ec.pool[p] + (size_t) i * ec.slot_bytes[p];\n"
-    "                    keep.push_back({g, at, at + ec.dn_off[p], ec.dn_off[p], ec.slot_bytes[p] - ec.dn_off[p]});\n"
-    "                }\n"
-    "            p100_dma_ssd_save(b.dma, keep, b.st);\n"
-    "        }\n"
-    "        arena_slots(ec, from, to, b.st);\n"
-    "        ck(cudaStreamSynchronize(b.st), \"arena: slots\");\n")
+    "            arena_slots(ec, p, from, to, b.st);\n"
+    "            ck(cudaStreamSynchronize(b.st), \"arena: slots\");\n",
+    "            if (to > from && ssd_on() && ssd_ram_gib() > 0 && b.dma) {   // ssd3f_patch.py: the lent slots' experts down into the RAM tier first\n"
+    "                std::vector<int> own((size_t) (to - from));\n"
+    "                ck(cudaMemcpy(own.data(), ec.owner + ec.s0[p] + from, own.size() * sizeof(int), cudaMemcpyDeviceToHost), \"ssd: the lent slots' owners\");\n"
+    "                std::vector<SsdFill> keep;\n"
+    "                for (int i = from; i < to; ++i)\n"
+    "                    if (const int g = own[(size_t) (i - from)]; g >= 0) {\n"
+    "                        char* at = ec.pool[p] + (size_t) i * ec.slot_bytes[p];\n"
+    "                        keep.push_back({g, at, at + ec.dn_off[p], ec.dn_off[p], ec.slot_bytes[p] - ec.dn_off[p]});\n"
+    "                    }\n"
+    "                p100_dma_ssd_save(b.dma, keep, b.st);\n"
+    "            }\n"
+    "            arena_slots(ec, p, from, to, b.st);\n"
+    "            ck(cudaStreamSynchronize(b.st), \"arena: slots\");\n")
 
 # ---------------------------------------------------------------- arena_refill: from the RAM tier first
 rep("engine.cu",
-    "    std::vector<SsdFill> refill;   // ssd_patch.py: the experts with no host copy, read from the file after the loop\n",
-    "    std::vector<SsdFill> refill;   // ssd_patch.py: the experts with no host copy, read from the file after the loop\n"
+    "    std::vector<SsdFill> refill;   // ssd_patch.py: experts with no host copy, read from their source after the loop\n",
+    "    std::vector<SsdFill> refill;   // ssd_patch.py: experts with no host copy, read from their source after the loop\n"
     "    std::vector<int> from_tier;    // ssd3f_patch.py: those copied up from the RAM tier, let go there after the loop\n")
 rep("engine.cu",
     "        if (ssd_tagged(w.ec_host_gu[(size_t) i])) {\n"

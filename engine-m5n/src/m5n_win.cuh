@@ -81,6 +81,66 @@ __global__ void __launch_bounds__(256) k_mvT(const uint16_t* __restrict__ W, int
             }
         }
 }
+// 21 Dec: k_mvT with Q8_0 rows (k_mv3q's weights d * q, exact, and its Q8_0 order for each vector, so the token path's bits for
+// every t; the vectors through the read-only cache). A chunk's 16 weights are built once and used for all T vectors.
+template <int T, int RPW>
+__global__ void __launch_bounds__(256) k_mvTq(const int8_t* __restrict__ Q, const uint16_t* __restrict__ S, int ncols, int nrows,
+                                              const float* __restrict__ x, int ldx, float* __restrict__ y, int ldy, int act, int acc) {
+    const int lane = threadIdx.x & 31, r0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * RPW;
+    if (r0 >= nrows) return;
+    const int nc16 = ncols >> 4, nb = ncols >> 5;
+    const uint4* w = (const uint4*) (Q + (size_t) r0 * ncols);
+    const uint16_t* sc = S + (size_t) r0 * nb;
+    float s[RPW][T];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r)
+#pragma unroll
+        for (int t = 0; t < T; ++t) s[r][t] = 0.f;
+    // 21 Dec (evening): each 4-column piece of x loaded once for all RPW rows (it was loaded again for every row: 8 bytes of L1
+    // a weight at T = 4); every (row, t) sum still gets its fmaf in column order
+    for (int c = lane; c < nc16; c += 32) {
+        uint4 q[RPW];
+        float e[RPW], f[RPW];
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            const bool in = r0 + r < nrows;
+            q[r] = in ? __ldg(w + (size_t) r * nc16 + c) : make_uint4(0x80808080u, 0x80808080u, 0x80808080u, 0x80808080u);
+            const float d = in ? h16f(sc + (size_t) r * nb + (c >> 1)) : 0.f;
+            e[r] = d * 0.00390625f, f[r] = d * -32896.f;
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float4 xx[T];
+#pragma unroll
+            for (int t = 0; t < T; ++t) xx[t] = __ldg((const float4*) (x + (size_t) t * ldx) + 4 * c + i);
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                const uint32_t a = (i == 0 ? q[r].x : i == 1 ? q[r].y : i == 2 ? q[r].z : q[r].w) ^ 0x80808080u;
+                const float w0 = q8w(a, 0, e[r], f[r]), w1 = q8w(a, 1, e[r], f[r]), w2 = q8w(a, 2, e[r], f[r]), w3 = q8w(a, 3, e[r], f[r]);
+#pragma unroll
+                for (int t = 0; t < T; ++t) {
+                    float v = s[r][t];
+                    v = fmaf(w0, xx[t].x, v);
+                    v = fmaf(w1, xx[t].y, v);
+                    v = fmaf(w2, xx[t].z, v);
+                    v = fmaf(w3, xx[t].w, v);
+                    s[r][t] = v;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RPW; ++r)
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            float v = warp_sum(s[r][t]);
+            if (lane == 0 && r0 + r < nrows) {
+                if (act == 1) v = relu2c(v);
+                float* yy = y + (size_t) t * ldy + r0 + r;
+                *yy = acc ? *yy + v : v;
+            }
+        }
+}
 // the router's BF16 rows (k_mv_f32's order: a lane's chunks of 4) for T vectors
 template <int T>
 __global__ void __launch_bounds__(256) k_mv_bf16x4T(const uint16_t* __restrict__ W, int ncols, int nrows, const float* __restrict__ x,
@@ -238,5 +298,215 @@ __global__ void __launch_bounds__(1024) k_mtp_join(const float* __restrict__ par
     rms3(v, nw, y + (size_t) t * N, eps, red);
 }
 __global__ void k_cnt_inc(unsigned* cnt) { cnt[0] += 1; }
+
+// 21 Dec (night): k_mv3q / k_mvTq with the block's x staged in shared memory once (T vectors, a lane's 16 columns as four float4 a
+// row of nc16: consecutive lanes read consecutive float4, no bank conflicts), so the L1 / texture path carries only weights. The
+// same order (a lane's chunks of 16 columns, fmaf in column order, warp_sum's tree): the same bits. Shared: 4 T ncols bytes
+template <int T, int RPW>
+__global__ void k_mvTs(const int8_t* __restrict__ Q, const uint16_t* __restrict__ S, int ncols, int nrows, const float* __restrict__ x,
+                       int ldx, float* __restrict__ y, int ldy, int act, int acc) {
+    extern __shared__ float xs[];
+    float4* xs4 = (float4*) xs;
+    const int lane = threadIdx.x & 31, r0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * RPW;
+    const int nc16 = ncols >> 4, nb = ncols >> 5;
+    for (int j = threadIdx.x; j < 4 * nc16; j += blockDim.x)   // j = 4 c + i -> [i][c]
+#pragma unroll
+        for (int t = 0; t < T; ++t) xs4[(t * 4 + (j & 3)) * nc16 + (j >> 2)] = __ldg((const float4*) (x + (size_t) t * ldx) + j);
+    __syncthreads();
+    if (r0 >= nrows) return;
+    const uint4* w = (const uint4*) (Q + (size_t) r0 * ncols);
+    const uint16_t* sc = S + (size_t) r0 * nb;
+    float s[RPW][T];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r)
+#pragma unroll
+        for (int t = 0; t < T; ++t) s[r][t] = 0.f;
+    for (int c = lane; c < nc16; c += 32) {
+        uint4 q[RPW];
+        float e[RPW], f[RPW];
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            const bool in = r0 + r < nrows;
+            q[r] = in ? __ldg(w + (size_t) r * nc16 + c) : make_uint4(0u, 0u, 0u, 0u);
+            const float d = in ? h16f(sc + (size_t) r * nb + (c >> 1)) : 0.f;
+            e[r] = d * 0.00390625f, f[r] = d * -32896.f;
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float4 xx[T];
+#pragma unroll
+            for (int t = 0; t < T; ++t) xx[t] = xs4[(t * 4 + i) * nc16 + c];
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                const uint32_t a = (i == 0 ? q[r].x : i == 1 ? q[r].y : i == 2 ? q[r].z : q[r].w) ^ 0x80808080u;
+                const float w0 = q8w(a, 0, e[r], f[r]), w1 = q8w(a, 1, e[r], f[r]), w2 = q8w(a, 2, e[r], f[r]), w3 = q8w(a, 3, e[r], f[r]);
+#pragma unroll
+                for (int t = 0; t < T; ++t) {
+                    s[r][t] = fmaf(w0, xx[t].x, s[r][t]);
+                    s[r][t] = fmaf(w1, xx[t].y, s[r][t]);
+                    s[r][t] = fmaf(w2, xx[t].z, s[r][t]);
+                    s[r][t] = fmaf(w3, xx[t].w, s[r][t]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RPW; ++r)
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            float v = warp_sum(s[r][t]);
+            if (lane == 0 && r0 + r < nrows) {
+                if (act == 1) v = relu2c(v);
+                float* o = y + (size_t) t * ldy + r0 + r;
+                *o = acc ? *o + v : v;
+            }
+        }
+}
+
+// 21 Dec (night): k_mv_bf16x4's sums (the same bits: a lane's chunks of 4 columns in order) with the block's x staged in shared memory
+// and RPW rows a warp
+template <int RPW>
+__global__ void k_mv_bf16x4s(const uint16_t* __restrict__ W, int ncols, int nrows, const float* __restrict__ x, float* __restrict__ y) {
+    extern __shared__ float xs[];
+    float4* xs4 = (float4*) xs;
+    const int lane = threadIdx.x & 31, r0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * RPW, nc4 = ncols >> 2;
+    for (int j = threadIdx.x; j < nc4; j += blockDim.x) xs4[j] = __ldg((const float4*) x + j);
+    __syncthreads();
+    if (r0 >= nrows) return;
+    const uint2* w = (const uint2*) (W + (size_t) r0 * ncols);
+    float s[RPW];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) s[r] = 0.f;
+#pragma unroll 2
+    for (int c = lane; c < nc4; c += 32) {
+        uint2 q[RPW];
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) q[r] = r0 + r < nrows ? __ldg(w + (size_t) r * nc4 + c) : make_uint2(0u, 0u);
+        const float4 xx = xs4[c];
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            s[r] = fmaf(__uint_as_float(q[r].x << 16), xx.x, s[r]);
+            s[r] = fmaf(__uint_as_float(q[r].x & 0xffff0000u), xx.y, s[r]);
+            s[r] = fmaf(__uint_as_float(q[r].y << 16), xx.z, s[r]);
+            s[r] = fmaf(__uint_as_float(q[r].y & 0xffff0000u), xx.w, s[r]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        const float v = warp_sum(s[r]);
+        if (lane == 0 && r0 + r < nrows) y[r0 + r] = v;
+    }
+}
+
+// 21 Dec night: a window's routed experts, a tile = one expert's M picks (1 or 2 of the window's tokens), their x in registers as the
+// token path's k_exp_up2 / k_exp_down2 (whose chains, scales and shuffle trees these are: the same bits), the nibbles decoded once a tile
+// (nib8_f32). The older k_exp_up_T / k_exp_down_T read x from shared memory and always ran 4 / 2 picks' chains
+template <int M>
+__device__ __forceinline__ void mx_dot_m(const uint4 q, uint32_t e, const float (&x)[M][32], float (&s)[M]) {
+    const uint32_t wv[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+    for (int m = 0; m < M; ++m) s[m] = 0.f;
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        float v[8];
+        nib8_f32(wv[b], v);
+#pragma unroll
+        for (int m = 0; m < M; ++m)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) s[m] = fmaf(v[2 * i], x[m][4 * b + i], s[m]), s[m] = fmaf(v[2 * i + 1], x[m][4 * b + i + 16], s[m]);
+    }
+    const float sc = __uint_as_float((e + 26u) << 23);
+#pragma unroll
+    for (int m = 0; m < M; ++m) s[m] *= sc;
+}
+template <int M, int RPW>
+__global__ void __launch_bounds__(256) k_exp_up_W(PfExp E, const PfTile* __restrict__ tiles, const float* __restrict__ lat, float* __restrict__ eh) {
+    const PfTile tl = tiles[blockIdx.x];
+    const int lane = threadIdx.x & 31, r0 = (blockIdx.y * (blockDim.x >> 5) + (threadIdx.x >> 5)) * RPW;
+    const bool on = lane < UPB;
+    const int b = on ? lane : 0;
+    const uint8_t* base = E.base[tl.u];
+    int row[M];
+    float x[M][32];
+#pragma unroll
+    for (int m = 0; m < M; ++m) row[m] = E.rows[tl.o0 + m], load_x32<2>(x[m], lat + (size_t) (row[m] / TK) * LAT + 32 * b);
+    const uint4* qs = (const uint4*) base + (size_t) r0 * UPB + b;
+    const uint8_t* sc = base + UP_QS + (size_t) r0 * UPB + b;
+#pragma unroll
+    for (int g = 0; g < RPW; g += 4) {
+        uint4 q[4];
+        uint32_t e[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            q[j] = on ? __ldg(qs + (size_t) (g + j) * UPB) : make_uint4(0, 0, 0, 0);
+            e[j] = on ? __ldg(sc + (size_t) (g + j) * UPB) : 0u;
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float s[M];
+            mx_dot_m<M>(q[j], e[j], x, s);
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                const float t = warp_sum(on ? s[m] : 0.f);
+                if (lane == 0) eh[(size_t) row[m] * FEC + r0 + g + j] = relu2c(t);
+            }
+        }
+    }
+}
+template <int M, int RPW>
+__global__ void __launch_bounds__(256) k_exp_down_W(PfExp E, const PfTile* __restrict__ tiles, const float* __restrict__ eh,
+                                                    const float* __restrict__ wsel, float* __restrict__ ey) {
+    const PfTile tl = tiles[blockIdx.x];
+    const int lane = threadIdx.x & 31, r0 = (blockIdx.y * (blockDim.x >> 5) + (threadIdx.x >> 5)) * RPW;
+    const uint8_t* base = E.base[tl.u] + UP_QS + UP_SC;
+    int row[M];
+    float xa[M][32], xb[M][32], wk[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        row[m] = E.rows[tl.o0 + m], wk[m] = wsel[row[m]];
+        load_x32<2>(xa[m], eh + (size_t) row[m] * FEC + 32 * lane), load_x32<2>(xb[m], eh + (size_t) row[m] * FEC + 32 * (lane + 32));
+    }
+    const uint4* qs = (const uint4*) base + (size_t) r0 * DNB + lane;
+    const uint8_t* sc = base + DN_QS + (size_t) r0 * DNB + lane;
+#pragma unroll
+    for (int g = 0; g < RPW; g += 2) {
+        uint4 q[4];
+        uint32_t e[4];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            q[2 * j] = __ldg(qs + (size_t) (g + j) * DNB), q[2 * j + 1] = __ldg(qs + (size_t) (g + j) * DNB + 32);
+            e[2 * j] = __ldg(sc + (size_t) (g + j) * DNB), e[2 * j + 1] = __ldg(sc + (size_t) (g + j) * DNB + 32);
+        }
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            float s1[M], s2[M];
+            mx_dot_m<M>(q[2 * j], e[2 * j], xa, s1);
+            mx_dot_m<M>(q[2 * j + 1], e[2 * j + 1], xb, s2);
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                const float t = warp_sum(s1[m] + s2[m]);
+                if (lane == 0) ey[(size_t) row[m] * LAT + r0 + g + j] = t * wk[m];
+            }
+        }
+    }
+}
+
+// 22 Dec: a window's DOWN from the column layout (dnc_core): grid (tiles, LAT / 128) x 256, tiles of M picks of an expert; k_exp_down_W's bits
+template <int M>
+__global__ void __launch_bounds__(256, 2) k_exp_dnc_W(PfExp E, const PfTile* __restrict__ tiles, const float* __restrict__ eh,
+                                                      const float* __restrict__ wsel, float* __restrict__ ey) {
+    __shared__ float ps[M][16][128];
+    const PfTile tl = tiles[blockIdx.x];
+    const int g = blockIdx.y;
+    const float* hk[M];
+    int row[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) row[m] = E.rows[tl.o0 + m], hk[m] = eh + (size_t) row[m] * FEC;
+    float r[M];
+    dnc_core<M>(E.base[tl.u] + UP_QS + UP_SC, hk, g, ps, r);
+    if (threadIdx.x < 128)
+#pragma unroll
+        for (int m = 0; m < M; ++m) ey[(size_t) row[m] * LAT + 128 * g + threadIdx.x] = r[m] * wsel[row[m]];
+}
 
 }  // namespace m5n

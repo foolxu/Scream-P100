@@ -410,22 +410,25 @@ inline void repack_q6_k_halves(Tensor& t, std::vector<uint8_t>& out) {
 
 // Strata's Q2_0 (64 values in 18 bytes: f16 d, two bits per value, value j in byte j / 4 at bit 2 (j % 4), meaning (code - 1) * d) as two
 // Q4_0 blocks (32 values in 18 bytes: f16 d, nibble i of the low half = value i, of the high half = value i + 16, meaning (nibble - 8) * d).
-// Lossless: nibble = code + 7 gives (code + 7 - 8) * d, the same product. The engine's Q4_0 kernels then read it (the draft layer's
-// experts.bin goes the same way, model.cpp Mtp::experts). Twice the bytes.
-inline void repack_q2_0_to_q4_0(Tensor& t, std::vector<uint8_t>& out) {
-    if (t.ne[0] % 64) throw std::runtime_error(t.name + ": rows are not a whole number of Q2_0 blocks");
-    const size_t nb = t.nbytes / 18;
-    out.resize(nb * 36);
+// Lossless: nibble = code + 7 gives (nibble - 8) * d = (code - 1) * d. The engine's Q4_0 kernels then read it.
+inline void repack_q2_0_row_to_q4_0(const uint8_t* src, size_t src_bytes, uint8_t* dst) {
+    if (src_bytes % 18) throw std::runtime_error("Q2_0 row is not a whole number of blocks");
+    const size_t nb = src_bytes / 18;
     for (size_t b = 0; b < nb; ++b) {
-        const uint8_t* in = t.data + b * 18;
+        const uint8_t* in = src + b * 18;
         auto code = [&](int j) { return (in[2 + j / 4] >> (2 * (j % 4))) & 3; };
         for (int h = 0; h < 2; ++h) {
-            uint8_t* o = out.data() + (2 * b + (size_t) h) * 18;
+            uint8_t* o = dst + (2 * b + (size_t) h) * 18;
             o[0] = in[0];
             o[1] = in[1];
             for (int i = 0; i < 16; ++i) o[2 + i] = (uint8_t) ((code(32 * h + i) + 7) | ((code(32 * h + 16 + i) + 7) << 4));
         }
     }
+}
+inline void repack_q2_0_to_q4_0(Tensor& t, std::vector<uint8_t>& out) {
+    if (t.ne[0] % 64) throw std::runtime_error(t.name + ": rows are not a whole number of Q2_0 blocks");
+    out.resize(t.nbytes * 2);
+    repack_q2_0_row_to_q4_0(t.data, t.nbytes, out.data());
     t.type = T_Q4_0;
     t.data = out.data();
     t.nbytes = out.size();

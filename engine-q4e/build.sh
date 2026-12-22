@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# engine-q4e/build.sh [--p5000]: q4e, our own engine for Qwen4-35B-A3B on two Tesla P100s. One CUDA file (src/q4e.cu with its
-# headers) and two plain C++ files; no CMake, no third-party code.
+# engine-q4e/build.sh [--p5000]: q4e, our own engine for Qwen4-35B-A3B on two Tesla P100s. Two CUDA files (src/q4e.cu with its
+# headers, src/q4e_d2.cu) and two plain C++ files; no CMake, no third-party code.
 #
 #   bash engine-q4e/build.sh                          # nvcc from PATH, host compiler according to the toolkit
 #   CUDA=/usr/local/cuda-12.4 bash engine-q4e/build.sh
 #   BENCH=1 bash engine-q4e/build.sh                  # also the chunked-read bench (build/pf_bench)
 #   bash engine-q4e/build.sh --p5000                  # two Quadro P5000 (sm_61), build-p5000/q4e
 #   F16=1 bash engine-q4e/build.sh --p5000            # comparison build: the P100's f16 prompt path on sm_61, build-f16/
+#   ARCH=sm_52 CUBLAS=1 bash engine-q4e/build.sh      # f32 builds only: the read's dense products through cuBLAS when
+#                                                     # Q4E_PF_CUBLAS=1 is set (not the same bits; docs/Q4E.md, M40 section)
 #
 # --p5000: the same sources for two Quadro P5000 (sm_61, docs/Q4E.md#two-quadro-p5000-16-gb) into build-p5000/. GP104's FP16
 # arithmetic runs at 1/64 of f32, so the prompt path's tiles and products are f32 there (k_gemm32); the decode windows were f32
@@ -50,22 +52,38 @@ mkdir -p "$B"
 TITAN=()
 if [ "$ARCH" = sm_61 ] && [ "$P5000" = 0 ]; then TITAN=(-DQ4E_TITAN); fi
 if [ "$ARCH" = sm_52 ]; then TITAN=(-DQ4E_TITAN -Wno-deprecated-gpu-targets); fi
+# ARCH=sm_35: Quadro K6000 (Kepler): the same f32 prompt path as sm_52 (Q4E_TITAN);
+# CUDA 11.8 emulates no f16 arithmetic on sm_35, so src/q4e_sm52.cuh supplies all four ops.
+if [ "$ARCH" = sm_35 ]; then TITAN=(-DQ4E_TITAN -Wno-deprecated-gpu-targets); fi
 NV=("$NVCC" -O3 -std=c++17 -arch=$ARCH -DQ4E_ARCH=$QARCH -ccbin "$HOSTCXX" -diag-suppress 177 "${TITAN[@]}" ${Q4E_NVFLAGS:-})
+# CUBLAS=1 (off unless set): src/q4e_pf_read.cuh's Q4E_PF_CUBLAS path, linked with cuBLAS; the Q4E_TITAN f32 builds only
+LIBS=()
+if [ "${CUBLAS:-0}" = 1 ]; then
+  [ ${#TITAN[@]} -gt 0 ] || die "CUBLAS=1 is for the f32 prompt path only (ARCH=sm_52, sm_35, or sm_61 without --p5000)"
+  NV+=(-DQ4E_PF_CUBLAS)
+  LIBS=(-lcublas)
+  say "CUBLAS=1: the read's dense products through cuBLAS when Q4E_PF_CUBLAS=1 is set at run time"
+fi
 if [ "$F16" = 1 ]; then NV+=(-DQ4E_F16=1); say "the P100's f16 prompt path (comparison only)"; fi
 # the host files beside the long CUDA compile
 "${NV[@]}" -c -o "$B/gguf_min.o" "$HERE/src/gguf_min.cpp" &
 P1=$!
 "${NV[@]}" -c -o "$B/q4e_serve.o" "$HERE/src/q4e_serve.cpp" &
 P2=$!
+NOD2=()   # the DFlash 2 drafter (Q4E_DFLASH2) multiplies in f16: the P100 build only
+[ "$ARCH" = sm_60 ] || NOD2=(-DQ4E_NO_D2)
+"${NV[@]}" "${NOD2[@]}" -c -o "$B/q4e_d2.o" "$HERE/src/q4e_d2.cu" &
+P3=$!
 say "compiling src/q4e.cu (6-10 minutes)"
 nice -n 5 "${NV[@]}" -c -o "$B/q4e.o" "$HERE/src/q4e.cu"
 wait "$P1" || die "src/gguf_min.cpp did not compile"
 wait "$P2" || die "src/q4e_serve.cpp did not compile"
-"${NV[@]}" -o "$B/q4e" "$B/q4e.o" "$B/gguf_min.o" "$B/q4e_serve.o"
+wait "$P3" || die "src/q4e_d2.cu did not compile"
+"${NV[@]}" -o "$B/q4e" "$B/q4e.o" "$B/gguf_min.o" "$B/q4e_serve.o" "$B/q4e_d2.o" "${LIBS[@]}"
 say "done: $B/q4e"
 
 if [ "${BENCH:-0}" = 1 ]; then
   say "compiling bench/pf_bench.cu (the chunked read against the windows; MAXPOS 40960 for its 36k read)"
-  nice -n 5 "${NV[@]}" -DQ4E_MAXPOS=40960 -o "$B/pf_bench" "$HERE/bench/pf_bench.cu" "$B/gguf_min.o" "$B/q4e_serve.o"
+  nice -n 5 "${NV[@]}" -DQ4E_MAXPOS=40960 -o "$B/pf_bench" "$HERE/bench/pf_bench.cu" "$B/gguf_min.o" "$B/q4e_serve.o" "$B/q4e_d2.o" "${LIBS[@]}"
   say "done: $B/pf_bench"
 fi

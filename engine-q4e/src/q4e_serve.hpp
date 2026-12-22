@@ -69,6 +69,25 @@ public:
     // row r of the last verify, or after prefill() the prompt's last position (r = 0): vocab() logits on the host. Only
     // a request that samples, has a logit_bias or penalties asks for them; a greedy one takes next[] / prefill()'s token
     virtual const float* logits(int r) = 0;
+    // ---- a sampled pick without whole rows on the host (optional, 21 Dec 2026; false / -1: the picker reads logits(r) or
+    // batch_logits_row then). bias_load: a request's logit_bias on the cards, a handle for top_rows until bias_free. top_rows: rows
+    // r0 .. r0 + nrows - 1 of lane (-1: logits()'s rows; else batch slot lane's of the last batch_verify / batch_read) at once, the
+    // bias added: each row's k highest and its values at ids; then top_row(r, k): row r's k highest, value descending, the lower id
+    // first on equal values, and top_at(r, j): its value at ids[j]
+    virtual int bias_load(const std::vector<std::pair<int, float>>& bias) {
+        (void) bias;
+        return -1;
+    }
+    virtual void bias_free(int h) { (void) h; }
+    virtual bool top_rows(int lane, int r0, int nrows, int k, int bias, const std::vector<int>& ids) {
+        (void) lane, (void) r0, (void) nrows, (void) k, (void) bias, (void) ids;
+        return false;
+    }
+    virtual void top_row(int r, int k, std::vector<std::pair<float, int>>& out) { (void) r, (void) k, (void) out; }
+    virtual float top_at(int r, int j) {
+        (void) r, (void) j;
+        return 0.f;
+    }
     // the draft layer (MTP), optional: up to k tokens after `last` (the token the next verify starts with); 0: none
     virtual int draft(int last, int k, int* out) {
         (void) last, (void) k, (void) out;
@@ -138,6 +157,14 @@ public:
     // kept until batch_commit: slot slots[i] keeps its first keep[i] + 1 rows (the token and its accepted drafts). mtp: the draft
     // layer runs after the window too, so the next window has its first drafts (false: none from it next time)
     virtual bool batch_drafts() const { return false; }
+    // drafts the engine may give one conversation past --spec (a block drafter, 21 Dec); 0: none. draft / batch_mtp then get a larger k
+    // / want and decide themselves
+    virtual int draft_cap() const { return 0; }
+    // batch_mtp's part for the only decoding slot s: a block's drafts (at most room) into out, or false: batch_mtp as usual
+    virtual bool batch_block(int s, int cur, int room, std::vector<int>& out) {
+        (void) s, (void) cur, (void) room, (void) out;
+        return false;
+    }
     virtual void batch_mtp(const int* slots, const int* cur, const int* want, int n, std::vector<std::vector<int>>& out) {
         (void) slots, (void) cur, (void) want;
         out.assign((size_t) n, {});
@@ -153,6 +180,13 @@ public:
     // after batch_commit: slot s goes on with another token than the greedy one of its last kept row (a sampled pick), so the
     // draft the draft layer made from that row's pair is not for it
     virtual void batch_drop_draft(int s) { (void) s; }
+    // after batch_commit, when some of the window's slots go on with another token than their last kept row's greedy one (off[i]):
+    // nxt[i] is slot slots[i]'s next token; the engine may read the draft layer's pairs again with them (21 Dec)
+    virtual void batch_fix_drafts(const int* slots, int n, const int* nxt, const char* off) {
+        (void) nxt;
+        for (int i = 0; i < n; ++i)
+            if (off[i]) batch_drop_draft(slots[i]);
+    }
     // a batched window's ms for T rows over n slots, with or without the draft layer after it (the serving loop's plan: drafts where
     // they are expected to pay); 0: unknown
     virtual double batch_ms(int T, int n, bool mtp) const {

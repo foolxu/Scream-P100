@@ -53,8 +53,8 @@ __device__ __forceinline__ void stage_padded(const float* __restrict__ x, float*
 // quarter q of a K-quant superblock b; xc: the superblock's 4 padded chunks (xc + 65 c)
 template <int TY>
 __device__ __forceinline__ float dotq2(const uint8_t* __restrict__ b, int q, const float* xc, const uint8_t* dq = nullptr) {
-    if constexpr (TY == T_IQ3_S || TY == T_IQ4_XS) {   // quarter q's 64 values in order: its padded chunk xc + 65 q
-        return iq_dot64<TY>(b, q, xc + 65 * q);
+    if constexpr (TY == T_IQ3_S || TY == T_IQ4_XS) {   // quarter q's 64 values in order: its padded chunk xc + 65 q (not 16-byte aligned)
+        return iq_dot64<TY, true>(b, q, xc + 65 * q);
     } else if constexpr (TY == T_Q4_K || TY == T_Q5_K) {
         const uint4 hd = __ldg((const uint4*) b);
         const uint8_t* hb = (const uint8_t*) &hd;

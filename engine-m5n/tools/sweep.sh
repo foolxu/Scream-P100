@@ -11,7 +11,7 @@ mkdir -p "$out"; rm -f "$out"/logits*.bin "$out"/out_tokens*.bin
 nv=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader | wc -l)
 [ "$nv" -eq 0 ] || { echo "the cards are busy ($nv programs), stop"; exit 1; }
 t0=$(date +%s)
-M5N_SWEEP="$SW" "$D/m5n" --model "$MODEL" --tokens "$ref/tokens.bin" --dump "$out" --gen ${GEN:-64} --last ${LAST:-0} \
+M5N_SWEEP="$SW" "${BIN:-$D/m5n}" --model "$MODEL" --tokens "$ref/tokens.bin" --dump "$out" --gen ${GEN:-64} --last ${LAST:-0} \
     --ctx ${CTX:-8192} > "$out/log.txt" 2>&1
 echo "== $n: rc=$? $(( $(date +%s) - t0 )) s"
 grep -E "m5n: (run|prompt|[0-9]+ tokens written|exchange|the router|card)" "$out/log.txt"

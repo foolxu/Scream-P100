@@ -2,6 +2,7 @@
 // iz rama v vram ... vnaprej nalagal vsaj 2 lejerja"): FNX_SSD_EXPERTS=1 keeps no routed expert in page-locked RAM. An expert's
 // host copy is its bytes in the GGUF file, read through the page cache when a card needs it, so the page cache (which the kernel
 // gives back under pressure) is the RAM tier between the disk and the slots:
+//   routed Q2_0 down experts (IQ3_XXS) are repacked losslessly as Q4_0 from their source blocks when read, not kept as a full converted tensor
 //   a decode window's misses: the card's copier thread (p100_dma.cuh) reads them into a page-locked bounce buffer, then copies
 //   them on as before; FNX_PREFETCH's guessed experts likewise, a layer ahead
 //   a prompt pass: worker threads read each layer's experts FNX_SSD_AHEAD layers ahead (default 2) into a ring of page-locked
@@ -13,6 +14,7 @@
 #pragma once
 
 #include "model.hpp"
+#include "tensor_convert.hpp"
 
 #include <cuda_runtime.h>
 #include <fcntl.h>
@@ -42,6 +44,10 @@ inline bool ssd_on() {
         return e && std::atoi(e) != 0;
     }();
     return on;
+}
+// Q2_0 down experts occupy two Q4_0 blocks per source block on the cards.
+inline size_t ssd_down_bytes(const Tensor& t) {
+    return t.type == T_Q2_0 && ssd_on() ? 2 * t.nbytes : t.nbytes;
 }
 // FNX_SSD_THREADS: the readers of a batch (a prompt layer's experts, a fill), default 8
 inline int ssd_threads() {
@@ -77,6 +83,7 @@ struct SsdLayer {
     size_t gu_mat = 0, gu_skip = 0, gu_half = 0;
     size_t dn_mat = 0, dn_row = 0, dn_skip = 0, dn_take = 0;
     int dn_rows = 0;
+    bool dn_q2_0 = false;
 };
 constexpr int SSD_DEVS = 16;
 inline std::vector<SsdLayer> g_ssd_layers[SSD_DEVS];   // by device, [NL]: each card's loader fills its own
@@ -102,7 +109,6 @@ inline int ssd_fd(const Tensor& t) {
         throw std::runtime_error("FNX_SSD_EXPERTS: " + t.name + " is not read from its file as it is there (converted at load)");
     return g_ssd_fd[(size_t) t.shard];
 }
-
 inline void ssd_pread(int fd, char* dst, size_t n, uint64_t off) {
     size_t got = 0;
     while (got < n) {
@@ -115,9 +121,10 @@ inline void ssd_pread(int fd, char* dst, size_t n, uint64_t off) {
 }
 inline const SsdLayer& ssd_layer(int dev, int g) {
     const std::vector<SsdLayer>& v = g_ssd_layers[dev & (SSD_DEVS - 1)];
-    if ((size_t) (g / NEXP) >= v.size() || v[(size_t) (g / NEXP)].fd_gate < 0 || v[(size_t) (g / NEXP)].fd_down < 0)
+    const size_t l = (size_t) (g / NEXP);
+    if (l >= v.size() || v[l].fd_gate < 0 || v[l].fd_up < 0 || v[l].fd_down < 0)
         throw std::runtime_error("FNX_SSD_EXPERTS: device " + std::to_string(dev) + " has no file places for expert " + std::to_string(g));
-    return v[(size_t) (g / NEXP)];
+    return v[l];
 }
 inline void ssd_count(size_t bytes, std::chrono::steady_clock::time_point t0) {
     g_ssd_reads.fetch_add(1, std::memory_order_relaxed);
@@ -135,11 +142,21 @@ inline void ssd_read_gu(int dev, int g, char* dst) {
     ssd_count(2 * s.gu_half, t0);
 }
 // its down part (dn_rows dn_take bytes): the whole matrix read into tmp, the card's columns of each row taken from it
-inline void ssd_read_dn(int dev, int g, char* dst, std::vector<char>& tmp) {
+inline void ssd_read_dn(int dev, int g, char* dst, std::vector<char>& tmp, std::vector<char>& row) {
     const auto t0 = std::chrono::steady_clock::now();
     const SsdLayer& s = ssd_layer(dev, g);
     const uint64_t at = s.down0 + (uint64_t) (g % NEXP) * s.dn_mat;
-    if (s.dn_skip == 0 && s.dn_take == s.dn_row) {
+    if (s.dn_q2_0) {
+        if (s.dn_skip + s.dn_take > 2 * s.dn_row)
+            throw std::runtime_error("FNX_SSD_EXPERTS: invalid Q2_0 down-expert slice");
+        tmp.resize(s.dn_mat);
+        ssd_pread(s.fd_down, tmp.data(), s.dn_mat, at);
+        row.resize(2 * s.dn_row);
+        for (int r = 0; r < s.dn_rows; ++r) {
+            conv::repack_q2_0_row_to_q4_0((const uint8_t*) tmp.data() + (size_t) r * s.dn_row, s.dn_row, (uint8_t*) row.data());
+            std::memcpy(dst + (size_t) r * s.dn_take, row.data() + s.dn_skip, s.dn_take);
+        }
+    } else if (s.dn_skip == 0 && s.dn_take == s.dn_row) {
         ssd_pread(s.fd_down, dst, s.dn_mat, at);
     } else {
         tmp.resize(s.dn_mat);
@@ -148,9 +165,14 @@ inline void ssd_read_dn(int dev, int g, char* dst, std::vector<char>& tmp) {
     }
     ssd_count(s.dn_mat, t0);
 }
+// Existing copier paths give each worker one reusable scratch vector; keep the Q2_0 conversion row buffer thread-local too.
+inline void ssd_read_dn(int dev, int g, char* dst, std::vector<char>& tmp) {
+    thread_local std::vector<char> row;
+    ssd_read_dn(dev, g, dst, tmp, row);
+}
 
 // fn(i, tmp) for i in [0, n) on up to `threads` threads (each its own tmp); the first error is thrown once all are done
-inline void ssd_parallel(size_t n, int threads, const std::function<void(size_t, std::vector<char>&)>& fn) {
+inline void ssd_parallel(size_t n, int threads, const std::function<void(size_t, std::vector<char>&, std::vector<char>&)>& fn) {
     if (n == 0) return;
     const int t = (int) std::min<size_t>(n, (size_t) std::max(1, threads));
     std::atomic<size_t> next{0};
@@ -158,8 +180,9 @@ inline void ssd_parallel(size_t n, int threads, const std::function<void(size_t,
     std::mutex mu;
     auto run = [&] {
         std::vector<char> tmp;
+        std::vector<char> row;
         try {
-            for (size_t i; (i = next.fetch_add(1)) < n;) fn(i, tmp);
+            for (size_t i; (i = next.fetch_add(1)) < n;) fn(i, tmp, row);
         } catch (...) {
             std::lock_guard<std::mutex> g(mu);
             if (!err) err = std::current_exception();
@@ -171,6 +194,9 @@ inline void ssd_parallel(size_t n, int threads, const std::function<void(size_t,
     run();
     for (auto& x : th) x.join();
     if (err) std::rethrow_exception(err);
+}
+inline void ssd_parallel(size_t n, int threads, const std::function<void(size_t, std::vector<char>&)>& fn) {
+    ssd_parallel(n, threads, [&](size_t i, std::vector<char>& tmp, std::vector<char>&) { fn(i, tmp); });
 }
 
 // experts to their slots in VRAM: each one's gate|up and down destinations and bytes (the layer's strides)
@@ -208,10 +234,10 @@ inline void ssd_fill(int dev, const std::vector<SsdFill>& jobs, cudaStream_t st)
             const size_t n = std::min(BATCH, jobs.size() - b0);
             char* base = buf + (size_t) half * BATCH * most;
             if (used[half] && cudaEventSynchronize(ev[half]) != cudaSuccess) throw std::runtime_error("FNX_SSD_EXPERTS: fill copy");
-            ssd_parallel(n, ssd_threads(), [&](size_t k, std::vector<char>& tmp) {
+            ssd_parallel(n, ssd_threads(), [&](size_t k, std::vector<char>& tmp, std::vector<char>& row) {
                 const SsdFill& j = jobs[b0 + k];
                 ssd_read_gu(dev, j.g, base + k * most);
-                ssd_read_dn(dev, j.g, base + k * most + j.gs, tmp);
+                ssd_read_dn(dev, j.g, base + k * most + j.gs, tmp, row);
             });
             for (size_t k = 0; k < n; ++k) {
                 const SsdFill& j = jobs[b0 + k];

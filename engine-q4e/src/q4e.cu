@@ -15,6 +15,14 @@
 #include <cuda_fp16.h>
 #include "q4e_sm52.cuh"   // __hfma2 on Maxwell (sm_52 builds only)
 #include <cuda_runtime.h>
+
+// Kepler port (CUDA 11.8): the 3-argument cudaGraphInstantiate(exec, graph, flags) arrived in
+// CUDA 12; 11.8 exposes the same flags argument through cudaGraphInstantiateWithFlags (11.4+).
+// Map the newer spelling onto it so the graph call sites below compile unchanged on both toolkits.
+#if CUDART_VERSION < 12000
+#define cudaGraphInstantiate(e, g, f) cudaGraphInstantiateWithFlags(e, g, f)
+#endif
+
 #ifdef _WIN32
 #include "win_compat.hpp"   // Windows: mmap/munmap/mbind/open/fstat shims + exe_path (see docs/WINDOWS.md)
 #else
@@ -66,7 +74,9 @@
 #include "q4e_fast.cuh"
 #include "q4e_kern.cuh"
 #include "q4e_win.cuh"
+#include "q4e_top.cuh"
 #include "q4e_serve.hpp"
+#include "q4e_d2.hpp"
 
 namespace q4e {
 
@@ -1152,7 +1162,7 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
                 : L.gu_type == T_IQ3_S ? (size_t) (N / 256) * IQ3S_SB : ge.row_bytes();
         L.gu_eb = L.gu_rb * FFH;
 #ifdef Q4E_TITAN
-        // Q6_K down experts (ggml-org: 20 layers) as Q5_K: memory (Q4E_KEEP_Q6K=1: keep Q6_K)
+        // Q6_K down experts as Q5_K (which layers have them depends on the file): memory (Q4E_KEEP_Q6K=1: keep Q6_K)
         const bool titan_q5 = de.type == G_Q6_K && !std::getenv("Q4E_KEEP_Q6K");
         L.d_type = titan_q5 ? (int) T_Q5_K : (int) de.type;
 #else
@@ -1729,6 +1739,54 @@ struct Engine {
     void fold_emb(Card& kc, int T) {
         if (tok_embd->type == G_Q6_K) k_fold_emb<true><<<T, 256, 0, kc.st>>>(kc.d_tokt, tok_embd->row_bytes(), kc.f_tok, kc.m_e);
         else k_fold_emb<false><<<T, 256, 0, kc.st>>>(kc.d_tokt, tok_embd->row_bytes(), kc.f_tok, kc.m_e);
+    }
+    // Q4E_DFLASH2 (21 Dec, q4e_d2.hpp): the DFlash 2 drafter beside the MTP layer; loaded before the windows' graphs are captured (they
+    // copy its layers' mixed rows)
+    std::unique_ptr<D2Drafter> d2;
+    static inline D2Drafter* s_d2 = nullptr;
+    cudaGraphExec_t d2_ge[2] = {};
+    void load_d2(const std::string& gguf) {
+        static_assert(D2N == N && D2T == TMAX, "q4e_d2.hpp's sizes");
+        const int dev[2] = {k[0].dev, k[1].dev};
+        const cudaStream_t st[2] = {k[0].st, k[1].st};
+        d2 = std::make_unique<D2Drafter>(gguf, dev, st, p2p, VOCAB);
+        for (int il = NL; il < 1000; ++il)
+            if (d2->tap_of(il) >= 0) throw std::runtime_error("q4e: the drafter reads a layer the model does not have");
+        s_d2 = d2.get();
+        emb_row(d2->mask_token(), 0, d2->h_emb() + N);
+        std::fprintf(stderr, "q4e: DFlash 2 drafter: %s, %.0f MB a card\n", gguf.c_str(), d2->bytes / 1e6);
+    }
+    void capture_d2() {   // the block, the draft vocabulary's head over its rows, their best candidates: a graph a card
+        if (!d2) return;
+        for (auto& kc : k) {
+            CK(cudaSetDevice(kc.dev));
+            cudaGraph_t gr;
+            CK(cudaStreamBeginCapture(kc.st, cudaStreamCaptureModeThreadLocal));
+            d2->enqueue_body(kc.c, kc.st);
+            if (kc.dout.q8)
+                k_bq8<4, 16, D2DR><<<(kc.dout.nrows + 31) / 32, 256, 0, kc.st>>>(kc.dout.q8, kc.dout.q8d, kc.dout.ncols, d2->hidden(kc.c), N, kc.m_logits, kc.nd,
+                                                                                 kc.dout.nrows, kc.d_iota + D2DR, 1.f, 0, nullptr, 0);
+            else
+                k_bk<T_Q6_K, 4, D2DR><<<(kc.nd + 127) / 128, 256, 0, kc.st>>>(kc.dout.d, kc.dout.rb, N, d2->hidden(kc.c), N, kc.m_logits, kc.nd, kc.nd, kc.d_iota + D2DR);
+            d2->enqueue_tail(kc.c, kc.st, kc.m_logits, kc.nd);
+            CK(cudaStreamEndCapture(kc.st, &gr));
+            CK(cudaGraphInstantiate(&d2_ge[kc.c], gr, graph_flags()));
+            CK(cudaGraphDestroy(gr));
+        }
+    }
+    // a block for the token `tok` after the conversation h (engine slot s): d2->row() has its candidates then
+    double d2_ms = 0;
+    int d2_n = 0;
+    void d2_block(int tok, const std::vector<int>& h, int s) {
+        Acc acc{d2_ms, d2_n};
+        emb_row(tok, (int) h.size(), d2->h_emb(), s);
+        d2->inputs((int) h.size());
+        for (auto& kc : k) {   // the graphs back to back: they exchange
+            CK(cudaSetDevice(kc.dev));
+            CK(cudaGraphLaunch(d2_ge[kc.c], kc.st));
+        }
+        for (auto& kc : k) d2->results(kc.c);
+        sync();
     }
     pf::Reader* pf = nullptr;   // prompts of more than pf_min tokens: all but the last in chunks (nullptr: Q4E_PF=0)
     int pf_min = 32;
@@ -2871,6 +2929,7 @@ struct Engine {
             }
             mark(kc, "w_ple");
             if (!skip("hc")) w_hc_mix(kc, L.hca_norm, L.hca_di, L.hca_up);
+            if (s_d2 && !Lover && s_d2->tap_of(il) >= 0) s_d2->enqueue_tap(kc.c, s_d2->tap_of(il), kc.w_mixed, s_T ? s_T : TMAX, kc.st);
             mark(kc, "w_hc_mix");
             if (!L.attn) {
                 bq8(kc, L.qkvzba, kc.w_mixed, N, kc.w_qkvz, 6176);
@@ -4070,22 +4129,25 @@ struct Engine {
         }
         const auto wt1 = std::chrono::steady_clock::now();
         const bool lg = pos0 + T - 1 >= QSA_LONG;   // a token of the window attends to QSA's selection
+        bool launched = false;   // sm_35 port: the base graph's generic (s_T=0) kernels fault on Kepler, so a TITAN
         for (auto& kc : k)   // the graphs back to back, after both cards' copies
             if (kc.wexec) {
                 CK(cudaSetDevice(kc.dev));
 #ifdef Q4E_TITAN
-                CK(cudaGraphLaunch(lg ? (T <= titan_graph_t() ? kc.wexecL_t[T] : kc.wexecL) : (T <= titan_graph_t() ? kc.wexec_t[T] : kc.wexec), kc.st));
+                if (T > titan_graph_t()) continue;   // build: run the parts below instead of the base graph
+                CK(cudaGraphLaunch(lg ? kc.wexecL_t[T] : kc.wexec_t[T], kc.st));
 #else
                 CK(cudaGraphLaunch(lg ? (T <= TS ? kc.wexecL_t[T] : kc.wexecL) : (T <= TS ? kc.wexec_t[T] : kc.wexec), kc.st));
 #endif
+                launched = true;
             }
 #ifdef Q4E_TITAN
-        s_T = T <= titan_graph_t() ? T : 0;
+        s_T = T;   // the direct path runs the specialized kernels for every window (with_T covers 1..16)
 #else
         s_T = T <= TS ? T : 0;
 #endif
         s_long = lg;
-        if (!k[0].wexec)   // Q4E_PROF: the parts in turn, timed
+        if (!launched)   // Q4E_PROF / Q4E_GRAPH=0 / a window above Q4E_GRAPH_T: the parts in turn, timed
             for (int p = 0; p < NPART; ++p)
                 for (auto& kc : k) {
                     CK(cudaSetDevice(kc.dev));
@@ -4529,6 +4591,7 @@ class Served : public ServeEngine {
     }
     int prefill(const int* ids, int n, const std::function<bool(int)>& chunk_done) override {
         mout_gone();
+        d2_reply();
         if (n <= 0) throw std::runtime_error("q4e serve: an empty prompt read");
         if (prof.rounds) {   // Q4E_SERVE_PROF=1: the last reply's rounds, ms a round
             std::fprintf(stderr, "q4e serve prof: %d rounds: drafts %.2f, catch-up %.2f, window %.2f (host prep %.2f, wait %.2f), commit %.2f, "
@@ -4569,6 +4632,7 @@ class Served : public ServeEngine {
             if (i == n - 1 && (n > 1 || en.ck_pos != pos0)) en.save_ckpt(), ck_new = true, memlog("the checkpoint saved");
             const int T = i < n - 1 ? std::min(TMAX, n - 1 - i) : 1;
             en.window(ids + i, T, pos0 + i, nx.data(), nullptr);
+            if (en.d2) en.d2->keep(0, T, en.hist);
             nxt = nx[T - 1];
             lrow = T - 1;
             if (mtp) {   // pairs (token at p + 1 + j, h of p + j); the last pair's token is the next one, known later
@@ -4604,7 +4668,8 @@ class Served : public ServeEngine {
         }
         // the fold: the MTP layer right after the window on the cards when the next round drafts with it (not after a round of the
         // prompt's drafts, as above); no catch-up then
-        folded = mtp && en.fold_ok && n <= TS && !(n > 1 && !drafted && !on_cu);
+        nofold = d2r.hot;
+        folded = mtp && en.fold_ok && n <= TS && !(n > 1 && !drafted && !on_cu) && !nofold;
         drafted = false;
         catch_up(win[0]);
         auto t1 = std::chrono::steady_clock::now();
@@ -4612,12 +4677,14 @@ class Served : public ServeEngine {
         vwin.assign(win, win + n);
         en.window(win, n, vpos, next, nullptr, n > 1, folded ? fmd.data() : nullptr);
         lrow = 0;
+        vnext.assign(next, next + n);
         if (prof_on) prof.cu += ms(t0, t1), prof.ver += ms(t1, std::chrono::steady_clock::now()), ++prof.rounds;
     }
     void commit(int a) override {
         auto t0 = std::chrono::steady_clock::now();
         const int n = (int) vwin.size();
         en.commit(a, n, vpos + a + 1);
+        if (en.d2) en.d2->keep(0, a + 1, en.hist), d2_kept(a);
         // Q4E_ON=nosync (7 Dec, P1c): no wait here; k_commit's copies (a rejected draft's snapshots, ~30 MB) run while the host
         // sends the tokens and makes the next round's inputs: everything after them is on the same streams (the same bits)
         if (!Engine::on("nosync")) en.sync();
@@ -4631,6 +4698,10 @@ class Served : public ServeEngine {
             d0 = fmd[a];
             p0 = en.mprob[a];
             mrow = a;
+            ftok = vnext[(size_t) a];
+        } else if (nofold) {
+            pend.on = false;
+            d0 = -1;
         } else if (mtp) {
             en.copy_rows(&Card::m_h, 0, &Card::w_res, 0, a + 1);
             pend.on = true;
@@ -4991,6 +5062,194 @@ class Served : public ServeEngine {
         }
         return lg.data();
     }
+    // ---- a sampled pick's candidates from the cards (q4e_top.cuh, 21 Dec)
+    // ---- the DFlash 2 drafter's part of a round (one conversation). After Keoian's rules for the split engine (docs/QWEN4-35B.md): a
+    // block where the MTP layer's first draft has a share of at least Q4E_D2_P1 (its drafts pay for the block and their rows only
+    // where the next tokens can be told) and the reply's recent blocks kept at least Q4E_D2_KEEP drafts (decayed; the first two are
+    // free, every Q4E_D2_TRIAL-th such round tries again). A draft stands while its share among its candidates is at least
+    // Q4E_D2_QMIN and the product of the shares at least Q4E_D2_PMIN; the first is the surer of the two drafters'
+    int mtp_cap = TMAX;   // --spec: the MTP chain's drafts
+    int draft_cap() const override { return en.d2 ? D2DR : 0; }
+    struct D2Reply {
+        double keep = 0;
+        int blocks = 0, waits = 0;
+        bool on = false;   // this round's drafts are a block's
+        // the blocks lead: they keep so many drafts (Q4E_D2_HOT, 3) that every round starts with one and the windows leave the MTP layer
+        // out (its rows after a window cost about what a block does); its cache has holes there, as after prompt lookup's rounds
+        bool hot = false;
+        long kept = 0, offered = 0;
+    } d2r;
+    bool batch_block(int s, int cur, int room, std::vector<int>& out) override {
+        const int none = 0;
+        std::vector<std::vector<int>> nil;
+        batch_mtp(&s, &cur, &none, 1, nil);   // (a prompt read's last pair, if it waits)
+        const int e = es[s];
+        return (d2r.hot || sd0[e] >= 0) && d2_try(e, cur, sd0[e], sp0[e], room, out);
+    }
+    static float envf(const char* n, float d) {
+        const char* e = std::getenv(n);
+        return e ? (float) std::atof(e) : d;
+    }
+    std::vector<std::pair<float, int>> d2c;
+    bool d2_try(int e, int tok, int m0, float mp, int room, std::vector<int>& out) {
+        static const float P1 = envf("Q4E_D2_P1", 0.95f), KEEP = envf("Q4E_D2_KEEP", 2.f), QMIN = envf("Q4E_D2_QMIN", 0.6f), PMIN = envf("Q4E_D2_PMIN", 0.55f);
+        static const int TRIAL = std::max(1, (int) envf("Q4E_D2_TRIAL", 8)), CTX = (int) envf("Q4E_D2_CTX", 64);
+        d2r.on = false;
+        if (!en.d2 || room < 3 || (!d2r.hot && mp < P1)) return d2r.hot = false;
+        if (!d2r.hot && d2r.blocks >= 2 && d2r.keep < KEEP && ++d2r.waits % TRIAL) return false;
+        const auto& h = en.slot_hist(e);
+        if (en.d2->ctx(h) < CTX || (int) h.size() + D2BLK >= MAXPOS) return d2r.hot = false;
+        en.d2_block(tok, h, e);
+        const std::vector<int>* ids[2] = {&en.k[0].dids, &en.k[1].dids};
+        out.clear();
+        int prev = tok;
+        float cum = 1.f;
+        for (int j = 0; j < D2DR && j < room; ++j) {
+            en.d2->row(j, prev, ids, d2c);
+            if (d2c.empty()) break;
+            double z = 0;
+            for (const auto& c : d2c) z += std::exp((double) c.first - d2c[0].first);
+            float q = (float) (1.0 / z);
+            int t = d2c[0].second;
+            if (j == 0 && m0 >= 0 && q < mp) q = mp, t = m0;
+            if ((j > 0 || m0 < 0) && (q < QMIN || cum * q < PMIN)) break;
+            cum *= q;
+            out.push_back(prev = t);
+        }
+        if (out.empty() && m0 >= 0) out.push_back(m0);
+        d2r.on = true, d2r.offered += (long) out.size();
+        return true;
+    }
+    void d2_kept(int a) {
+        if (!d2r.on) return;
+        d2r.on = false;
+        d2r.keep = d2r.blocks ? 0.8 * d2r.keep + 0.2 * a : a;
+        ++d2r.blocks, d2r.kept += a;
+        static const float HOT = envf("Q4E_D2_HOT", 3.f);
+        d2r.hot = d2r.keep >= HOT;
+    }
+    void d2_reply() {   // a new reply; Q4E_D2_STATS=1: the last one's blocks
+        static const bool st = envf("Q4E_D2_STATS", 0) > 0;
+        if (st && d2r.blocks)
+            std::fprintf(stderr, "q4e: DFlash 2: %d blocks, %.2f drafts offered and %.2f kept a block, %.2f ms a block so far\n", d2r.blocks,
+                         (double) d2r.offered / d2r.blocks, (double) d2r.kept / d2r.blocks, 1e3 * en.d2_ms / std::max(1, en.d2_n));
+        d2r = {};
+    }
+    static constexpr int TOP_NB = (VOCAB / 2 + TOP_BLOCK - 1) / TOP_BLOCK;
+    static constexpr size_t TOP_KEYS = (size_t) TMAX * 160 * TOP_NB;   // a card's keys a launch (16 rows of 160)
+    static constexpr int TOP_IDS = 1024;                               // ids a launch, and values (rows x ids) TMAX x that
+    struct TopCard {
+        unsigned long long *d = nullptr, *h = nullptr;
+        int* ids = nullptr;
+        float *at = nullptr, *hat = nullptr;
+    } tcs[2];
+    int* top_hid = nullptr;
+    int top_k = 0, top_n = 0, top_r0 = 0;
+    std::vector<int> top_ids;
+    struct TopBias {
+        float* d[2] = {nullptr, nullptr};
+        bool used = false;
+    };
+    std::vector<TopBias> tbias;
+    int bias_load(const std::vector<std::pair<int, float>>& bias) override {
+        int h = 0;
+        while (h < (int) tbias.size() && tbias[(size_t) h].used) ++h;
+        if (h == (int) tbias.size()) {
+            TopBias b;
+            for (auto& kc : en.k) {
+                CK(cudaSetDevice(kc.dev));
+                if (cudaMalloc((void**) &b.d[kc.c], (size_t) (VOCAB / 2) * 4) != cudaSuccess) {   // no room on the card: the host's picks
+                    cudaGetLastError();
+                    if (b.d[0]) {
+                        CK(cudaSetDevice(en.k[0].dev));
+                        CK(cudaFree(b.d[0]));
+                    }
+                    return -1;
+                }
+            }
+            tbias.push_back(b);
+        }
+        std::vector<float> v((size_t) VOCAB, 0.f);
+        for (const auto& [id, b] : bias) {
+            if (id < 0 || id >= VOCAB) return -1;
+            v[(size_t) id] = b;
+        }
+        for (auto& kc : en.k) {
+            CK(cudaSetDevice(kc.dev));
+            // on the engine's stream: a plain copy from pageable memory may still be on its way when it returns, and kc.st does not wait
+            CK(cudaMemcpyAsync(tbias[(size_t) h].d[kc.c], v.data() + kc.c * (VOCAB / 2), (size_t) (VOCAB / 2) * 4, cudaMemcpyHostToDevice, kc.st));
+        }
+        tbias[(size_t) h].used = true;
+        return h;
+    }
+    void bias_free(int h) override {
+        if (h >= 0 && h < (int) tbias.size()) tbias[(size_t) h].used = false;
+    }
+    bool top_rows(int p, int r0, int nrows, int k, int bias, const std::vector<int>& ids) override {
+        if (nrows < 1 || k < 1 || k > TOP_BLOCK || (size_t) nrows * k * TOP_NB > TOP_KEYS || (int) ids.size() > TOP_IDS) return false;
+        int row = lrow + r0;   // (as logits / batch_logits / batch_logits_row)
+        if (p >= 0) {
+            const int e = es[p];
+            if (r0 > 0 && (last_n >= 0 || e < 0 || r0 + nrows > (vlay.size() > (size_t) e ? vlay[(size_t) e] : 0))) return false;
+            row = (last_n == 0 ? lrow : last_n < 0 ? lrow0[e] : e) + r0;
+        }
+        if (!top_hid) {
+            for (auto& kc : en.k) {
+                TopCard& t = tcs[kc.c];
+                CK(cudaSetDevice(kc.dev));
+                CK(cudaMalloc((void**) &t.d, TOP_KEYS * 8));
+                CK(cudaMalloc((void**) &t.ids, TOP_IDS * 4));
+                CK(cudaMalloc((void**) &t.at, (size_t) TMAX * TOP_IDS * 4));
+                CK(cudaHostAlloc((void**) &t.h, TOP_KEYS * 8, cudaHostAllocPortable));
+                CK(cudaHostAlloc((void**) &t.hat, (size_t) TMAX * TOP_IDS * 4, cudaHostAllocPortable));
+            }
+            CK(cudaHostAlloc((void**) &top_hid, TOP_IDS * 4, cudaHostAllocPortable));
+        }
+        top_k = k, top_n = (int) ids.size(), top_r0 = r0, top_ids = ids;
+        if (top_n) std::memcpy(top_hid, ids.data(), (size_t) top_n * 4);
+        constexpr int M = VOCAB / 2;
+        for (auto& kc : en.k) {
+            TopCard& t = tcs[kc.c];
+            CK(cudaSetDevice(kc.dev));
+            const float* x = kc.w_logits + (size_t) row * M;
+            const float* bd = bias >= 0 ? tbias[(size_t) bias].d[kc.c] : nullptr;
+            k_top_rows<<<dim3(TOP_NB, nrows), 1024, 0, kc.st>>>(x, M, kc.c * M, bd, k, t.d);
+            CK(cudaMemcpyAsync(t.h, t.d, (size_t) nrows * TOP_NB * k * 8, cudaMemcpyDeviceToHost, kc.st));
+            if (top_n) {
+                CK(cudaMemcpyAsync(t.ids, top_hid, (size_t) top_n * 4, cudaMemcpyHostToDevice, kc.st));
+                k_top_at<<<dim3((top_n + 255) / 256, nrows), 256, 0, kc.st>>>(x, M, kc.c * M, bd, t.ids, top_n, t.at);
+                CK(cudaMemcpyAsync(t.hat, t.at, (size_t) nrows * top_n * 4, cudaMemcpyDeviceToHost, kc.st));
+            }
+        }
+        for (auto& kc : en.k) {
+            CK(cudaSetDevice(kc.dev));
+            CK(cudaStreamSynchronize(kc.st));
+        }
+        return true;
+    }
+    // the cards' lists of row r (each block's best top_k, descending) merged: its k best
+    void top_row(int r, int k, std::vector<std::pair<float, int>>& out) override {
+        out.clear();
+        struct List {   // a block's keys left
+            unsigned long long key;
+            const unsigned long long *p, *end;
+            bool operator<(const List& o) const { return key < o.key; }
+        } hp[2 * TOP_NB];
+        int n = 0;
+        for (int c = 0; c < 2; ++c) {
+            const unsigned long long* p = tcs[c].h + (size_t) (r - top_r0) * TOP_NB * top_k;
+            for (int b = 0; b < TOP_NB; ++b, p += top_k) hp[n++] = {*p, p, p + top_k};
+        }
+        std::make_heap(hp, hp + n);
+        while ((int) out.size() < k && n > 0 && hp[0].key) {
+            std::pop_heap(hp, hp + n);
+            List& q = hp[n - 1];
+            out.emplace_back(top_value(q.key), top_id(q.key));
+            if (++q.p == q.end) --n;
+            else q.key = *q.p, std::push_heap(hp, hp + n);
+        }
+    }
+    float top_at(int r, int j) override { return tcs[top_ids[(size_t) j] / (VOCAB / 2)].hat[(size_t) (r - top_r0) * top_n + j]; }
     // slot p's next draft from the window's fold is not for the token it goes on with (a sampled pick other than the row's greedy
     // token, whose pair the fold read): none from the draft layer next window (its chain would go on from the wrong token too)
     void batch_drop_draft(int p) override {
@@ -5031,8 +5290,9 @@ class Served : public ServeEngine {
             const int e = es[slots[i]];
             if (want[i] <= 0 || sd0[e] < 0 || sp0[e] < min_p) continue;
             out[(size_t) i].push_back(sd0[e]);
-            chain[(size_t) i] = want[i] > 1 && smrow[e] >= 0;
-            most = std::max(most, want[i]);
+            const int wi = std::min(want[i], mtp_cap);
+            chain[(size_t) i] = wi > 1 && smrow[e] >= 0;
+            most = std::max(most, wi);
         }
         std::vector<int> lay, toks, pos((size_t) en.nslot, 0), md(TMAX), order;
         for (int j = 1; j < most; ++j) {   // a draft-layer window of the slots still drafting: one row each, in engine slot order
@@ -5068,7 +5328,7 @@ class Served : public ServeEngine {
         // the draft layer after the window: on the cards right after it (the fold), or, where the fold cannot run (no card-to-card
         // copies: Q4E_XCHG=host; Q4E_FOLD=0), over the kept rows in batch_commit, as the one conversation's catch-up (issue #46: the
         // window threw "no fold here" and the engine ended as soon as two conversations decoded at once)
-        fold = fold && mtp;
+        fold = fold && mtp && !(n == 1 && d2r.hot);
         vcu = fold && !en.fold_ok;
         fold = fold && en.fold_ok;
         vlay.assign((size_t) en.nslot, 0);
@@ -5108,7 +5368,33 @@ class Served : public ServeEngine {
             sd0[e] = vfmd[(size_t) r], sp0[e] = vfp[(size_t) r], smrow[e] = vfold ? r : -1;
         }
         en.commit_lay(vlay, kp.data());
+        if (en.d2 && n == 1) {   // (windows of several conversations: the drafter waits until one decodes alone again)
+            const int e = es[slots[0]];
+            en.d2->keep(lrow0[(size_t) e], keep[0] + 1, en.slot_hist(e)), d2_kept(keep[0]);
+        }
         if (vcu) batch_catch_up(kp);
+        vkp = kp;
+    }
+    // sampled slots of the window go on with another token than their last kept row's greedy one: the draft layer reads each slot's
+    // last pair again with its real next token (over the one the fold or the catch-up wrote there), so those slots have a first
+    // draft next window and their cache holds the reply's own tokens. Until 21 Dec they went without (batch_drop_draft): a window of
+    // one row after every such pick. The other slots' pairs go along (m_out holds one layout's rows). Drafts only: the replies stay
+    std::vector<int> vkp;   // the last batch_commit's kept rows an engine slot (past the first)
+    void batch_fix_drafts(const int* slots, int n, const int* nxt, const char* off) override {
+        static const bool on = [] { const char* v = std::getenv("Q4E_FIX_DRAFTS"); return !(v && std::string(v) == "0"); }();
+        if (!on || !mtp || (!vfold && !vcu)) return ServeEngine::batch_fix_drafts(slots, n, nxt, off);
+        std::vector<int> lay((size_t) en.nslot, 0), toks, pos((size_t) en.nslot, 0), md(TMAX);
+        for (int e = 0, q = 0; e < en.nslot; ++e)
+            for (int i = 0; i < n; ++i)
+                if (es[slots[i]] == e) {
+                    lay[(size_t) e] = 1, toks.push_back(nxt[i]), pos[(size_t) e] = (int) en.slot_hist(e).size();
+                    en.copy_rows(&Card::m_h, q++, &Card::w_res, lrow0[(size_t) e] + vkp[(size_t) e], 1);
+                }
+        while (!lay.empty() && !lay.back()) lay.pop_back();
+        en.mtp_lay(lay, toks.data(), pos.data(), md.data());
+        mout_gone();
+        for (int e = 0, q = 0; e < (int) lay.size(); ++e)
+            if (lay[(size_t) e]) sd0[(size_t) e] = md[(size_t) q], sp0[(size_t) e] = en.mprob[(size_t) q], smrow[(size_t) e] = q, ++q;
     }
     // without the fold: the draft layer reads each slot's kept rows' pairs (row j's greedy token, its h, at the position after it),
     // the rows the fold reads; a slot's last pair gives its next window's first draft. Its ms count with the window's for the plan
@@ -5184,6 +5470,15 @@ class Served : public ServeEngine {
         drafted = true;
         auto t0 = std::chrono::steady_clock::now();
         catch_up(last);
+        // the fold drafted after row a's greedy token; a sampled reply that goes on with another one needs the pair read again with it
+        // (21 Dec: until then such a round checked drafts that followed the wrong token: about every fifth one at temperature 0.7)
+        static const bool fix = [] { const char* e = std::getenv("Q4E_FIX_DRAFTS"); return !(e && std::string(e) == "0"); }();
+        if (fix && ftok >= 0 && d0 >= 0 && last != ftok) {
+            en.copy_rows(&Card::m_h, 0, &Card::w_res, mrow, 1);
+            en.mtp_window(&last, 1, (int) en.hist.size(), md.data());
+            d0 = md[0], p0 = en.mprob[0], mrow = 0;
+        }
+        ftok = -1;
         auto t1 = std::chrono::steady_clock::now();
         struct Add {
             double& a;
@@ -5191,8 +5486,17 @@ class Served : public ServeEngine {
             ~Add() { a += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); }
         } add{prof.dr, t1};
         if (prof_on) prof.cu += ms(t0, t1);
-        if (d0 < 0 || p0 < min_p) return 0;
+        if (!d2r.hot && (d0 < 0 || p0 < min_p)) return 0;
         const int pos = (int) en.hist.size();   // last's position
+        {
+            std::vector<int> bd;
+            if (k > 1 && d2_try(0, last, d0, p0, k, bd)) {
+                std::copy(bd.begin(), bd.end(), out);
+                return (int) bd.size();
+            }
+            if (d0 < 0 || p0 < min_p) return 0;
+        }
+        k = std::min(k, mtp_cap);
         out[0] = d0;
         int row = mrow;
         for (int j = 1; j < k; ++j) {
@@ -5223,10 +5527,13 @@ class Served : public ServeEngine {
         d0 = md[rows - 1];
         p0 = en.mprob[rows - 1];
         mrow = rows - 1;
+        ftok = -1;
     }
     Engine& en;
     const bool mtp;
-    std::vector<int> nx, md, vwin;
+    std::vector<int> nx, md, vwin, vnext;   // vnext: the last verify's greedy token a row
+    bool nofold = false;   // the last verify left the MTP layer out (the blocks lead)
+    int ftok = -1;   // d0 came from the fold: the token it follows (-1: the conversation's own)
     std::vector<float> lg;
     int vpos = 0, lrow = 0, d0 = -1, mrow = 0;
     float p0 = 0.f;
@@ -5298,12 +5605,17 @@ int serve_main(int argc, char** argv) {
     const bool mtp = a.spec > 0;
     if (mtp) en.load_drafter(a.draft_vocab.empty() ? default_draft_vocab() : a.draft_vocab);
     if (mtp) memstep("drafter");
+    if (const char* d = std::getenv("Q4E_DFLASH2"); mtp && d && *d) {
+        en.load_d2(d);
+        memstep("DFlash 2");
+    }
     if (!en.use_graph) throw std::runtime_error("q4e serve: the window graphs are needed (no Q4E_GRAPH=0 / Q4E_PROF=1)");
     en.capture();
     memstep("token graph");
     en.capture_win();
     memstep("window graphs");
     if (mtp) en.capture_mtp();
+    en.capture_d2();
     if (mtp) memstep("MTP graphs");
     en.pf = pf::make_reader(en, mtp, a.batch > 1);
     memstep("reader");
@@ -5361,6 +5673,7 @@ int serve_main(int argc, char** argv) {
     const char* lv = std::getenv("Q4E_SERVE_LOOKUP");
     b.lookup = std::min(a.lookup, lv ? std::min(std::atoi(lv), TMAX - 1) : TMAX - 1);
     Served s(en, mtp);
+    s.mtp_cap = std::max(1, b.spec);
     return serve(s, b);
 }
 }  // namespace q4e

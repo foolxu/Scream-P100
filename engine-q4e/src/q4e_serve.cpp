@@ -171,8 +171,51 @@ void check_sampling(const Sampling& s) {
 // engine's own argmax and never comes here
 class Picker {
 public:
-    Picker(const Sampling& s, int vocab) : s_(s), vocab_(vocab) {
+    Picker(const Sampling& s, int vocab, ServeEngine* e = nullptr) : s_(s), vocab_(vocab), e_(e) {
         rng_.seed(s.seed ? *s.seed : std::random_device{}());
+        static const bool on = [] { const char* v = std::getenv("Q4E_PICK_TOP"); return !(v && std::string(v) == "0"); }();
+        cards_ = on && e != nullptr;
+        for (size_t i = 1; i < s_.bias.size() && cards_; ++i) cards_ = s_.bias[i - 1].first < s_.bias[i].first;   // (an id twice: two sums)
+    }
+    ~Picker() {
+        if (bias_ >= 0) e_->bias_free(bias_);
+    }
+    Picker(const Picker&) = delete;
+    Picker& operator=(const Picker&) = delete;
+    // the pick from row r of the engine's nrows rows (lane: a batch slot, -1: generate()'s), drafts[0 .. nrows - 1) the tokens after
+    // rows 0 ..; seen: the penalties' tokens at this row. The same token as pick() on the whole row (21 Dec, engine-m5n's argument):
+    // A = the ids whose value the penalties may move in these rows (the recent ones and the drafts), G = the row's need + |A| highest
+    // (bias in): an id outside both is unmoved and below each of the >= need unmoved ids of G, so the best need of the moved row lie
+    // in G and A. One launch for all the window's rows, at the first
+    int pick(int lane, int r, int nrows, const int* drafts, const std::vector<int>& seen) {
+        if (cards_ && (r < r0_ || r >= r1_ || r == 0)) ask(lane, r, nrows, drafts, seen);
+        if (!cards_) {
+            const float* lg = lane < 0 ? e_->logits(r) : r == 0 ? e_->batch_logits(lane) : e_->batch_logits_row(lane, r);
+            if (!lg) throw std::runtime_error("q4e serve: no logits for a sampled slot's draft row");
+            return pick(lg, seen);
+        }
+        const bool sampled = s_.temperature > 0.f;
+        e_->top_row(r, k_, pool_);
+        if (!sampled) return pool_[0].second;   // max_element's: the highest, the lowest id of equals
+        if (s_.penalizes()) {
+            have_.clear();
+            for (const auto& c : pool_) have_.push_back(c.second);
+            std::sort(have_.begin(), have_.end());
+            for (size_t j = 0; j < adj_.size(); ++j)
+                if (!std::binary_search(have_.begin(), have_.end(), adj_[j])) pool_.emplace_back(e_->top_at(r, (int) j), adj_[j]);
+            std::sort(pool_.begin(), pool_.end(), [](const std::pair<float, int>& a, const std::pair<float, int>& b) { return a.second < b.second; });
+            count(seen);
+            for (const auto& [id, c] : cnt_) {
+                if (id < 0 || id >= vocab_) continue;
+                const int want = id;
+                auto it = std::lower_bound(pool_.begin(), pool_.end(), want, [](const std::pair<float, int>& a, int b) { return a.second < b; });
+                penalty(it->first, c);
+            }
+        }
+        const size_t keep = std::min((size_t) TOPK_N, pool_.size());
+        std::partial_sort(pool_.begin(), pool_.begin() + (long) keep, pool_.end(), better);
+        cand_.assign(pool_.begin(), pool_.begin() + (long) keep);
+        return draw();
     }
     int pick(const float* logits, const std::vector<int>& recent) {
         row_.assign(logits, logits + vocab_);
@@ -184,6 +227,44 @@ public:
     }
 
 private:
+    static bool better(const std::pair<float, int>& a, const std::pair<float, int>& b) {
+        return a.first > b.first || (a.first == b.first && a.second < b.second);
+    }
+    // rows r .. of the window from the cards, as many as fit; cards_ off for good when the engine does not do it
+    void ask(int lane, int r, int nrows, const int* drafts, const std::vector<int>& seen) {
+        const bool sampled = s_.temperature > 0.f, pen = sampled && s_.penalizes();
+        if (bias_ < 0 && !s_.bias.empty() && (bias_ = e_->bias_load(s_.bias)) < 0) {
+            cards_ = false;
+            return;
+        }
+        adj_.clear();
+        if (pen) {
+            const size_t n = std::min(seen.size(), (size_t) s_.pen_last_n);
+            adj_.assign(seen.end() - (long) n, seen.end());
+            adj_.insert(adj_.end(), drafts + r, drafts + nrows - 1);
+            std::sort(adj_.begin(), adj_.end());
+            adj_.erase(std::unique(adj_.begin(), adj_.end()), adj_.end());
+            adj_.erase(std::remove_if(adj_.begin(), adj_.end(), [&](int id) { return id < 0 || id >= vocab_; }), adj_.end());
+        }
+        k_ = std::min(vocab_, (sampled ? TOPK_N : 1) + (int) adj_.size());
+        int n = nrows - r;
+        while (n > 0 && !e_->top_rows(lane, r, n, k_, bias_, adj_)) n /= 2;
+        cards_ = n > 0;
+        r0_ = r, r1_ = r + n;
+    }
+    void count(const std::vector<int>& recent) {
+        cnt_.clear();
+        const size_t n = std::min(recent.size(), (size_t) s_.pen_last_n);
+        for (size_t i = recent.size() - n; i < recent.size(); ++i) {
+            auto it = std::find_if(cnt_.begin(), cnt_.end(), [&](const std::pair<int, int>& c) { return c.first == recent[i]; });
+            if (it == cnt_.end()) cnt_.emplace_back(recent[i], 1);
+            else ++it->second;
+        }
+    }
+    void penalty(float& l, int c) const {
+        l = l > 0.f ? l / s_.pen_repeat : l * s_.pen_repeat;
+        l -= (float) c * s_.pen_freq + s_.pen_present;
+    }
     void penalize(const std::vector<int>& recent) {
         cnt_.clear();
         const size_t n = std::min(recent.size(), (size_t) s_.pen_last_n);
@@ -261,6 +342,12 @@ private:
     std::vector<std::pair<int, int>> cnt_;
     std::vector<std::pair<float, int>> cand_;
     std::vector<double> p_;
+    // picks from the cards
+    ServeEngine* e_ = nullptr;
+    bool cards_ = false;
+    int bias_ = -1, k_ = 0, r0_ = 0, r1_ = 0;   // the bias's handle, the candidates a row, the rows the engine holds
+    std::vector<int> adj_, have_;
+    std::vector<std::pair<float, int>> pool_;
 };
 
 // stdin: STOP acts the moment it arrives, every other line is queued. STOP is for the latest request line in (the server
@@ -508,7 +595,7 @@ DraftHook default_drafts(ServeEngine& e, const ServeArgs& a) {
         int m = 0;
         std::vector<int> d = K > 0 ? lookup_drafts(ctx, std::min(K, room), 3, 16, &m) : std::vector<int>{};
         if (KM > 0 && (d.empty() || m < nmin_mtp)) {
-            std::vector<int> md((size_t) std::min(KM, room));
+            std::vector<int> md((size_t) std::min(std::max(KM, e.draft_cap()), room));
             const int n = e.draft(ctx.back(), (int) md.size(), md.data());
             if (n > 0) d.assign(md.begin(), md.begin() + std::min(n, (int) md.size()));
         }
@@ -535,7 +622,7 @@ Finish generate(ServeEngine& e, int first, const GenRequest& r, const DraftHook&
     } timer{st, t0};
     if (stopped()) return Finish::cancel;
     const bool full = r.s.needs_logits();
-    std::unique_ptr<Picker> pk(full ? new Picker(r.s, e.vocab()) : nullptr);
+    std::unique_ptr<Picker> pk(full ? new Picker(r.s, e.vocab(), &e) : nullptr);
     std::vector<int> recent;   // the penalties' window: the prompt's tail, then the reply
     if (full && r.s.penalizes()) {
         const size_t n = std::min(r.ids.size(), (size_t) std::max(1, r.s.pen_last_n));
@@ -560,7 +647,7 @@ Finish generate(ServeEngine& e, int first, const GenRequest& r, const DraftHook&
         }
         return true;
     };
-    int cur = full ? pk->pick(e.logits(0), recent) : first;
+    int cur = full ? pk->pick(-1, 0, 1, nullptr, recent) : first;
     if (!put(cur)) return why;
     std::vector<int> ctx;   // the conversation for prompt lookup: what the engine holds and the token it reads next
     if (drafts) {
@@ -614,7 +701,7 @@ Finish generate(ServeEngine& e, int first, const GenRequest& r, const DraftHook&
         } else {
             seen = recent;
             for (;; ++a) {
-                const int t = pk->pick(e.logits(a), seen);
+                const int t = pk->pick(-1, a, n, d.data(), seen);
                 if (a < (int) d.size() && t == d[(size_t) a]) {
                     if (r.s.penalizes()) seen.push_back(t);
                     continue;
@@ -757,11 +844,13 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
         const int n = (int) lanes.size(), W = std::min(e.max_window(), 16);
         std::vector<std::vector<int>> lk((size_t) n), md;
         std::vector<int> src((size_t) n, -1), avail((size_t) n, 0), cur((size_t) n);
+        int room0 = 0;
         for (int i = 0; i < n; ++i) {
             BSlot& x = bs[(size_t) lanes[(size_t) i]];
             cur[(size_t) i] = x.cur;
             const int room = std::min({W - 1, x.r.max_new - x.produced - 1, e.batch_room(lanes[(size_t) i]) - 2});
             if ((x.pk && !sampled_drafts) || room <= 0) continue;
+            if (i == 0) room0 = room;
             int m = 0;
             if (a.lookup > 0) lk[(size_t) i] = lookup_drafts(x.ctx, std::min(room, a.lookup), 3, 16, &m);
             if (!lk[(size_t) i].empty() && (m >= lk_min || a.spec <= 0)) src[(size_t) i] = 1, avail[(size_t) i] = (int) lk[(size_t) i].size();
@@ -829,7 +918,11 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
         const int T = pc.T, steps = pc.steps;
         std::vector<int> want((size_t) n, 0);
         for (int i = 0; i < n; ++i) want[(size_t) i] = src[(size_t) i] == 0 ? plan[(size_t) i] : 0;
-        e.batch_mtp(lanes.data(), cur.data(), want.data(), n, md);
+        // one conversation: a block of drafts from the engine's block drafter where it pays (it decides), else the MTP chain as planned
+        std::vector<int> bd;
+        const bool blk = n == 1 && fold && src[0] == 0 && e.draft_cap() > 0 && e.batch_block(lanes[0], cur[0], std::min(room0, e.draft_cap()), bd);
+        if (blk) md.assign(1, bd);
+        else e.batch_mtp(lanes.data(), cur.data(), want.data(), n, md);
         std::vector<std::vector<int>> d((size_t) n);
         std::vector<int> rows((size_t) n), toks;
         for (int i = 0; i < n; ++i) {
@@ -839,6 +932,7 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
             toks.push_back(cur[(size_t) i]);
             toks.insert(toks.end(), d[(size_t) i].begin(), d[(size_t) i].end());
         }
+        if (blk) src[0] = -1;   // (not in the MTP chain's record)
         std::vector<int> next(toks.size()), keep((size_t) n, 0);
         const auto tv = Clock::now();
         e.batch_verify(lanes.data(), rows.data(), n, toks.data(), next.data(), fold);
@@ -856,9 +950,7 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
                 std::vector<int> seen;
                 if (pen) seen = x.recent;
                 for (;; ++acc) {
-                    const float* lg = acc == 0 ? e.batch_logits(lanes[(size_t) i]) : e.batch_logits_row(lanes[(size_t) i], acc);
-                    if (!lg) throw std::runtime_error("q4e serve: no logits for a sampled slot's draft row");
-                    const int t = x.pk->pick(lg, pen ? seen : x.recent);
+                    const int t = x.pk->pick(lanes[(size_t) i], acc, 1 + (int) di.size(), di.data(), pen ? seen : x.recent);
                     if (acc < (int) di.size() && t == di[(size_t) acc]) {
                         if (pen) seen.push_back(t);
                         continue;
@@ -892,8 +984,8 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
             o += rows[(size_t) i];
         }
         e.batch_commit(lanes.data(), n, keep.data());
-        for (int i = 0; i < n; ++i)
-            if (off_greedy[(size_t) i]) e.batch_drop_draft(lanes[(size_t) i]);
+        if (std::find(off_greedy.begin(), off_greedy.end(), (char) 1) != off_greedy.end())
+            e.batch_fix_drafts(lanes.data(), n, nxt.data(), off_greedy.data());
         if (bprof) {
             std::string per;
             for (int i = 0; i < n; ++i)
@@ -930,7 +1022,7 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
         for (size_t j = 0; j < rows.size(); ++j) {
             BSlot& x = bs[(size_t) rows[j]];
             ++x.rounds;
-            const int t = x.pk ? x.pk->pick(e.batch_logits(rows[j]), x.recent) : next[j];
+            const int t = x.pk ? x.pk->pick(rows[j], 0, 1, nullptr, x.recent) : next[j];
             slot_put(rows[j], t);
         }
     };
@@ -1015,14 +1107,14 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
             return;
         }
         x.r = r;
-        x.pk.reset(r.s.needs_logits() ? new Picker(r.s, e.vocab()) : nullptr);
+        x.pk.reset(r.s.needs_logits() ? new Picker(r.s, e.vocab(), &e) : nullptr);
         x.recent.clear();
         if (r.s.penalizes()) {
             const size_t m = std::min(r.ids.size(), (size_t) std::max(1, r.s.pen_last_n));
             x.recent.assign(r.ids.end() - (long) m, r.ids.end());
         }
         const auto t1 = Clock::now();
-        const int tok = x.pk ? x.pk->pick(e.batch_logits(i), x.recent) : first;
+        const int tok = x.pk ? x.pk->pick(i, 0, 1, nullptr, x.recent) : first;
         o.say("T " + std::to_string(tok));
         if (r.s.penalizes()) x.recent.push_back(tok);
         const bool eos = e.is_eos(tok), more = !eos && r.max_new > 1 && e.batch_room(i) >= 2;

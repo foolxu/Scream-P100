@@ -10,11 +10,15 @@
 // Sums in f32, in the order of k: the same result from run to run; not the bits of k_gemm4_job (its weights are f16, rounded), so a build
 // of this path is compared against the P100 release at rounding level, as the M40 build was.
 // Types: IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, Q4_0, Q2_0 (the IQ3_S set's down experts: Q2_0 is repacked to Q4_0 at load,
-// tensor_convert.hpp; the case stays for engines that read it raw, the M40 model did). Any other stays on k_gemm4_job.
+// tensor_convert.hpp; the case stays for engines that read it raw, the M40 model did), and the q4x_patch types Q4_K, Q5_K, Q6_KH and
+// IQ4_XS (ggml's dequantize_row_* in f32). Any other stays on k_gemm4_job.
 #pragma once
 #define FNX_P5000_PF_GEMM 1
 
 #include "env.hpp"
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
 
 namespace fnx {
 namespace {
@@ -29,6 +33,7 @@ template <> struct P5TabU<22> { static constexpr int n = 1024 * 8 / 16; };
 template <> struct P5TabU<18> { static constexpr int n = 256 * 4 / 16; };
 template <> struct P5TabU<21> { static constexpr int n = 512 * 4 / 16; };
 template <> struct P5TabU<20> { static constexpr int n = 4; };
+template <> struct P5TabU<23> { static constexpr int n = 4; };
 
 template <int TY, int NT = kP5T>
 __device__ __forceinline__ void p5_stage(uint4* tab, const int tid) {
@@ -40,7 +45,7 @@ __device__ __forceinline__ void p5_stage(uint4* tab, const int tid) {
     else if constexpr (TY == 22) cp(iq2s_grid, P5TabU<22>::n);
     else if constexpr (TY == 18) cp(iq3xxs_grid, P5TabU<18>::n);
     else if constexpr (TY == 21) cp(iq3s_grid, P5TabU<21>::n);
-    else if constexpr (TY == 20) {
+    else if constexpr (TY == 20 || TY == 23) {
         if (tid < 16) reinterpret_cast<float*>(tab)[tid] = float(kvalues_iq4nl[tid]);
     }
 }
@@ -59,6 +64,26 @@ __device__ __forceinline__ void p5_g8(const uint2 g, const uint32_t s8, float (&
 }
 // ksigns_iq2xs: 7 sign bits and an eighth that makes their count even
 __device__ __forceinline__ uint32_t p5_s7(const uint32_t s7) { return s7 | ((__popc(s7) & 1u) << 7); }
+
+// q4x_patch.py's K-quants (Q4_K, Q5_K: a 256-value super-block of eight 32-value sub-blocks; Q6_KH: a 128-value half block of four
+// quarters; tensor_convert.hpp): ggml's dequantize_row_* in f32. Value = fmaf(q, d * sc, -dmin * m) (Q4_K, Q5_K), or
+// d * sc * (q - 32) (Q6_KH). Parts of 4 values a word, the scale of the sub-block (or of the 16-value half) applies to the lot.
+template <int TY, int K, int IB, int NW>
+__device__ __forceinline__ void p5_kq4(const uint32_t (&W)[NW], const float a, const float b, float (&w)[32]) {
+    constexpr int QS = TY == 12 ? 16 : 48, C = IB >> 1, SH = 4 * (IB & 1);
+    uint32_t v = ((g16<QS + 32 * C + 4 * K>(W) | (g16<QS + 32 * C + 4 * K + 2>(W) << 16)) >> SH) & 0x0F0F0F0Fu;
+    if constexpr (TY == 13) v |= (((g16<16 + 4 * K>(W) | (g16<18 + 4 * K>(W) << 16)) >> IB) & 0x01010101u) << 4;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) w[4 * K + i] = fmaf(p5_i((v >> (8 * i)) & (TY == 13 ? 0x1Fu : 0x0Fu)), a, b);
+}
+template <int K, int IB, int NW>
+__device__ __forceinline__ void p5_q6h4(const uint32_t (&W)[NW], const float sc, float (&w)[32]) {
+    constexpr int QL = 32 * (IB & 1), NSH = 4 * (IB >> 1), HSH = 2 * IB;
+    const uint32_t v = (((g16<QL + 4 * K>(W) | (g16<QL + 4 * K + 2>(W) << 16)) >> NSH) & 0x0F0F0F0Fu) |
+                       ((((g16<64 + 4 * K>(W) | (g16<66 + 4 * K>(W) << 16)) >> HSH) & 0x03030303u) << 4);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) w[4 * K + i] = (p5_i((v >> (8 * i)) & 0x3Fu) - 32.0f) * sc;
+}
 
 // run IB of the group W as 32 f32 weights (value 8 j + i of the run in w[8 j + i])
 template <int TY, int IB>
@@ -139,6 +164,39 @@ __device__ __forceinline__ void p5_dq(const uint32_t (&W)[kGrW<TY>], const uint4
             }
             put(j, sc);
         }
+    } else if constexpr (TY == 12 || TY == 13) {   // Q4_K, Q5_K
+        uint32_t sc, mn;
+        if constexpr (IB < 4) {
+            sc = g8<4 + IB>(W) & 63u;
+            mn = g8<8 + IB>(W) & 63u;
+        } else {
+            sc = (g8<8 + IB>(W) & 15u) | ((g8<IB>(W) >> 6) << 4);
+            mn = (g8<8 + IB>(W) >> 4) | ((g8<4 + IB>(W) >> 6) << 4);
+        }
+        const float a = h2f(uint16_t(g16<0>(W))) * float(sc), b = -h2f(uint16_t(g16<2>(W))) * float(mn);
+        p5_kq4<TY, 0, IB>(W, a, b, w); p5_kq4<TY, 1, IB>(W, a, b, w); p5_kq4<TY, 2, IB>(W, a, b, w); p5_kq4<TY, 3, IB>(W, a, b, w);
+        p5_kq4<TY, 4, IB>(W, a, b, w); p5_kq4<TY, 5, IB>(W, a, b, w); p5_kq4<TY, 6, IB>(W, a, b, w); p5_kq4<TY, 7, IB>(W, a, b, w);
+    } else if constexpr (TY == 46) {   // Q6_KH
+        const float d = h2f(uint16_t(g16<104>(W)));
+        const uint32_t sc2 = g16<96 + 2 * IB>(W);
+        const float a0 = d * float((int) (int8_t) (sc2 & 0xFFu)), a1 = d * float((int) (int8_t) (sc2 >> 8));
+        p5_q6h4<0, IB>(W, a0, w); p5_q6h4<1, IB>(W, a0, w); p5_q6h4<2, IB>(W, a0, w); p5_q6h4<3, IB>(W, a0, w);
+        p5_q6h4<4, IB>(W, a1, w); p5_q6h4<5, IB>(W, a1, w); p5_q6h4<6, IB>(W, a1, w); p5_q6h4<7, IB>(W, a1, w);
+    } else if constexpr (TY == 23) {   // IQ4_XS: qs[16] a run, low nibbles values 0-15, high nibbles 16-31; ls 6 bits - 32
+        const uint32_t ls = ((g8<4 + IB / 2>(W) >> (4 * (IB & 1))) & 0xFu) | (((g16<2>(W) >> (2 * IB)) & 3u) << 4);
+        const float dl = h2f(uint16_t(g16<0>(W))) * float(int(ls) - 32);
+        const float* const kv = reinterpret_cast<const float*>(tab);
+        const uint32_t qw[4] = {
+            g16<8 + 16 * IB>(W) | (g16<10 + 16 * IB>(W) << 16), g16<12 + 16 * IB>(W) | (g16<14 + 16 * IB>(W) << 16),
+            g16<16 + 16 * IB>(W) | (g16<18 + 16 * IB>(W) << 16), g16<20 + 16 * IB>(W) | (g16<22 + 16 * IB>(W) << 16),
+        };
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                w[4 * j + i] = kv[(qw[j] >> (8 * i)) & 0xFu] * dl;
+                w[16 + 4 * j + i] = kv[(qw[j] >> (8 * i + 4)) & 0xFu] * dl;
+            }
     } else {   // Q2_0: half IB & 1 of block IB >> 1 (64 values)
         constexpr int B = 18 * (IB >> 1), H = 8 * (IB & 1);
         const uint32_t ql = g16<B + 2 + H>(W) | (g16<B + 4 + H>(W) << 16), qh = g16<B + 6 + H>(W) | (g16<B + 8 + H>(W) << 16);
@@ -351,6 +409,19 @@ void p5_launch(const P5Args& a0, int njobs_cap, cudaStream_t s) {
     }
 }
 
+// FNX_P5000_LOG=1: say once a type per path when a routed expert stays on the P100's f16 kernels (the P5000 kernels handle a subset)
+template <int PATH>
+inline void p5000_log_unsupported(const char* what, const int type) {
+    const char* e = std::getenv("FNX_P5000_LOG");
+    if (!e || std::atoi(e) == 0) return;
+    static std::atomic<uint64_t> seen{0};
+    if (type >= 0 && type < 64) {
+        const uint64_t bit = uint64_t(1) << type;
+        if (seen.fetch_or(bit) & bit) return;
+    }
+    std::fprintf(stderr, "fnx: P5000 %s: expert type %d stays on the P100 f16 kernels (FNX_P5000_LOG=1)\n", what, type);
+}
+
 }  // namespace
 
 // the prompt path's routed experts of the P5000 on k_p5_pf; false: not handled (k_gemm4_job runs)
@@ -378,7 +449,13 @@ bool p5000_pf_run(const DW& A, size_t sa, const BigJob* jobs, const int* njobs, 
         case T_IQ4_NL: p5_launch<20>(a, njobs_cap, s); break;
         case T_Q4_0: p5_launch<2>(a, njobs_cap, s); break;
         case T_Q2_0: p5_launch<42>(a, njobs_cap, s); break;
-        default: return false;
+        case T_Q4_K: p5_launch<12>(a, njobs_cap, s); break;   // q4x_patch.py
+        case T_Q5_K: p5_launch<13>(a, njobs_cap, s); break;
+        case T_Q6_KH: p5_launch<46>(a, njobs_cap, s); break;   // Qwen4-35B (Q6_K half blocks)
+        case T_IQ4_XS: p5_launch<23>(a, njobs_cap, s); break;
+        default:
+            p5000_log_unsupported<0>("prompt path", A.type);
+            return false;
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("p5000 pf: ") + cudaGetErrorString(e));

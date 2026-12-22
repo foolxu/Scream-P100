@@ -104,6 +104,289 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **22 Dec 2026 (night):** 🔆 **Muse Glimmer 1.5 reads 5 % faster.** At 125 W, the builds in turn: 3,635 tokens 414-423 -> 433-440 tok/s,
+  32,715 tokens 379 -> 401. Through the server with the opt-in 185 W while reading: 4,043 tokens 460 -> 486, 30,543 tokens 428 -> 455,
+  98,353 tokens 376 -> 405.
+  - **The product.** `k_gemm3` does the work of `k_gemm` with fewer instructions around the multiply-adds: the row length is a template
+    parameter, so a step's loads take ~15 integer instructions instead of ~70; the two f16 halves of a sum meet in one `HADD2.F32`; and
+    a shorter Q4_K decoder uses the masked nibbles as f16 subnormals. That decoder overflows where a block's scale is above 0.0624: two blocks of
+    the model have one, their matrix is found at load and keeps the plain decoder.
+  - **Attention.** `k_fa2` was up to 17 % faster alone, but gave next to nothing in the engine.
+  - **Not the same bits, the same quality.** On 57,344 positions of seven texts (prose and code) the text's own next token is
+    as likely as before (mean change +0.00002 nats) and the top token is the same on 99.8 %. The KL against llama.cpp is 0.00129
+    (0.00128 before), seven conversations that go back read as a new prompt, and two facts hidden in 98k tokens are found.
+  - **A bug the speed tests did not show.** An earlier version staged the last 1-64 tokens of a chunk in the wrong order. Texts whose length is a
+    multiple of 128 never go through those tiles; only the next token of a 3,635-token prompt gave it away. The check is now eight prompts
+    that leave 2 to 107 tokens over, which run all three tile sizes.
+- **22 Dec 2026 (late evening):** 🌀 **Mistral 5 Nano reads at 1,490 tok/s, in FP16 by default.** At 125 W, from empty expert slots: 33,577 tokens 1,440 -> 1,490 tok/s, 4,198 tokens 1,070 -> 1,100, a
+  223,936-token document 173 -> 168 s, a 459,080-token one 6.8 -> 6.6 min, with half the deviation from FP32 of this afternoon's opt-in FP16 read. FP32 is now the switch (`M5N_PF_HALF=0`), with the bits it had
+  (4,198 tokens 780 -> 810 tok/s, 33,577 tokens 980 -> 990).
+    - **Short sums.** cuBLAS's Hgemm adds thousands of products in one FP16 chain: 0.8-1.4 % error on a chunk's big products. Our tile kernel (`k_hgc`) starts a new sum every 128 columns and adds the
+      parts at the end: 0.12 %, for 10 % more time. Per matrix nothing stood out: with all dense products in FP32 and only the half sums the cards exchange rounded, the top token is still the same at 99.5 %.
+    - **Less work.** The experts' DOWN pairs two output rows instead of two hidden units, so it skips every unit relu² left at 0 (54 % of them for four picks, 29 % before): 3.6 -> 3.1 ms. UP takes 64 picks a
+      tile (the same bits). The cards share the router's and the latents' products; a group's first picks are computed once; the indexer's lists 112 queries at a time. What did not help: a second
+      FP16 level in the experts' UP (3.7 -> 5.3 ms), reading GDP's rows two tokens ahead, groups of 9 chunks (the same 1,487 tok/s over all runs), FP16 attention (it waits for the card's memory).
+    - **Quality.** Seven real texts, 57,337 positions: 0.0000 ± 0.0002 nats against FP32, the same top token at 99.2 % (98.3 % before). Four documents with 240 hidden passwords each, all asked for in one read: FP32
+      finds 939 of 960, FP16 939, mostly missing the same ones. Asked one by one, 120 of 120 words are found, "falcon" among them, which the earlier FP16 read misread. Single near ties do flip (once FP32 alone was right, once FP16), ten times more than FP32 moves when only its chunk size changes, so a
+      reply that has to be the same to the bit still wants FP32.
+- **22 Dec 2026 (evening):** 🌀 **Mistral 5 Nano writes 101 tok/s, the same bits.** Code, 1,024 tokens at 125 W: 94.9 -> 100.9 tok/s, the two builds in turn, every token the same.
+  Through the server four whole replies (a file rewritten, a quote, a story, new code) are the same to the last character and 2-7 % faster.
+    - **By columns.** relu² leaves ~14 % of an expert's hidden units above 0. Its DOWN half now lies by columns in RAM and VRAM (the same bytes, turned at load), and a written
+      token reads and multiplies only the columns of those units, each sum in its old order: 33.6 -> 17.1 µs for a token's 10 experts, +3.6 % writing. Prompts read as fast as before, with the
+      same bits. What did not help: several columns at a time, a list of the units in shared memory (31 µs), fewer registers a lane (-1.5 µs, kept).
+    - **Straight from RAM.** ~10 of a token's 280 experts are missing in VRAM. The layer waits for their UP only; DOWN reads its few columns over PCIe from the page-locked RAM and
+      the whole half is copied to its slot behind the next layers: another +2.6 %.
+    - **Why FP32 stays the default read.** 120 words hidden in two 225,000-token documents: FP32 found 120, the opt-in fast reading 119 ("fallon" for "falcon", twice).
+- **22 Dec 2026 (afternoon):** 🌀 **Mistral 5 Nano reads 28 % faster at the same power.** At 125 W, from empty expert slots, FP32 and in brackets the
+  opt-in fast reading: 4,198 tokens 718 -> 780 tok/s (966 -> 1,070), 33,577 tokens 768 -> 980 (1,156 -> 1,440), a 223,936-token document
+  323 -> 250 s (208 -> 173), a 459,080-token one 12.1 -> 9.4 min (7.8 -> 6.8), the same answers to the two hidden facts. Writing code 95 tok/s.
+    - **The power limit decides.** While it reads, a P100 at 125 W runs below its clock, so work moved into idle gaps lengthens
+      everything else: the experts on a stream beside the mixer gave the right bits and not one tok/s, and were dropped. What is left is to do less.
+    - **relu²'s zeros.** Counted on a 33k read: 14 % of an expert's hidden units are on, 30 % where any of four picks counts, 24 % in the dense
+      feed-forward blocks, 52 % in the shared expert. The experts' DOWN product skips a unit that is 0 for the four picks of a warp: the same bits, 13.7 -> 8.7 ms a
+      layer's chunk (FP16 8.1 -> 6.0); 782 -> 812 tok/s at 33k.
+    - **Attention as tiled products**: a token's 8 heads by 256 keys of its list, 16 dimensions a step through shared memory, 32 sums a lane.
+      36.2 -> 9.3 ms a chunk (the FP16 kernel: 18.0), so both modes use it; 812 -> 900 tok/s. The lists of neighbouring tokens overlap too
+      little to share a tile (two tokens touch 1.4-1.7 x 2,048 keys).
+    - **The indexer** the same way, 112 -> 68 ms a chunk at 230k; GDP's rows laid out without bank conflicts (4.1 -> 2.7 ms) and its
+      convolution with the tokens side by side (1.26 -> 0.33 ms), both the same bits; 900 -> 922.
+    - **Chunks of 4,096**: tiles of 32 picks 82 % full instead of 70 %, and a group's experts are copied once for up to 24,576 tokens; 922 -> 980. Chunks of 6,144 and
+      groups of 8 gave no more.
+    - **The read's buffers** (1.4 GiB a card for such chunks) are borrowed from the expert slots for the read and given back (`M5N_PF_POOL`), so writing has
+      510 more halves of experts a card in VRAM than this morning: code 94 -> 96 tok/s over 1,024 tokens (the builds in turn),
+      the same bits.
+    - **Quality**, seven real texts, 57,337 positions, the NLL of the text's own next token: FP32 with the new kernels against the old ones
+      +0.000003 ± 0.00003, the same top token at 99.9 %; fast reading against FP32 +0.0006 ± 0.0003 (English +0.0004 ± 0.0004, the smaller language +0.0007 ± 0.0004,
+      code +0.0011 ± 0.0009).
+- **22 Dec 2026 (night):** 🌀 **Mistral 5 Nano: fast reading as a switch, faster writing, faster FP32 reading.** At 125 W, from
+  empty expert slots, the current upload:
+    - **`M5N_PF_HALF=1`, lossy, off by default.** A P100 runs FP16 at twice its FP32 rate, but only through paired `HFMA2`
+      instructions. A chunk's dense GEMMs go through cuBLAS HGEMM (weights and inputs rounded to FP16 with a scale a matrix), the
+      routed experts through a half2 kernel of our own (`k_moe_half2`, 1.68x the FP32 one), attention and the indexer's scores in
+      half2 too. The router, the indexer's query and GDP's recurrence stay in FP32. 4,198 tokens at 966 tok/s and 33,577 at
+      1,156 (FP32: 718 and 768); a 223,936-token document in 208 s (323), a 459,080-token one in 7.8 min (12.1),
+      the same answers to the two hidden facts.
+    - **Its loss, by text.** Seven real texts of 8,192 tokens (three English, three in a smaller language, one of C++ code),
+      each read both ways, the NLL of the text's own next token at every position: +0.0002 ± 0.0004 (English), +0.0004 ± 0.0004
+      (the smaller language), +0.0005 ± 0.0008 (code), +0.0003 ± 0.0003 over all 57,337. The top token is the same at 98.4 %. A blind
+      judge of 33 pairs of differing answers: 23 equal, FP32 better in 7, fast reading in 3 (within chance, p = 0.34).
+    - **FP32 reading** 713 -> 768 tok/s at 33,577 tokens: groups of 6 chunks instead of 4, the last two groups sharing what
+      is left (a lone last chunk used to wait for its experts more than it computed), one chunk's exchange between the cards
+      hidden behind the next chunk's work (`M5N_LM_PIPE`: 744 -> 774 tok/s, the same bits), and GDP's recurrence in four shorter
+      chains (`k_gdp_core_T3`, 2x: the same sums in another order, so other last bits; `M5N_GDP2=1` gives the earlier ones).
+    - **Writing** 90 -> 94 tok/s with the same logits: dense products with x in shared memory (`k_mvTs`, the fastest of its
+      layouts for each shape), MXFP4 nibbles with one shift instead of two (`nib8_f32`: 10 experts UP 42.8 -> 36.9 us, DOWN
+      42.6 -> 33.8), and the picks already in VRAM launched inside the CUDA graph from a slot table in mapped memory, without
+      waiting for the host (`M5N_MIRROR`).
+    - **Verify windows** with every draft accepted: 4 tokens at once 122 -> 141 tok/s on code, 2 tokens 107 -> 111 (experts for one
+      or two of the window's tokens a tile, the window as CUDA graphs, its experts beside the mixer with the resident ones first).
+      The server now drafts from the conversation by default (`M5N_LOOKUP=3`) and takes a draft only where the measured cost of a
+      window says it pays: adding docstrings to a Python file 88 -> 114 tok/s, quoting 78 -> 94.5, prose and new code unchanged,
+      summaries 1 % slower (corrected the same afternoon: those runs covered only the start of the replies; whole replies 86 -> 107, 85 -> 90,
+      the same text with and without drafts). The MTP head stays off: its first draft stands 60-90 % of the time on code, but the
+      head costs 1.5 ms and more a window.
+    - Tried and dropped: an FP16 route from nibble to float (other bits), groups of 9 chunks (+1 %, but a stopped read ends only at a
+      group's end).
+    - **Faster where the cards cannot reach each other** (the bug and its first fix: propane865, #78). On such a machine the chunk
+      reader's bigger partial sums, copied card to card, never arrived and long prompts came out as garbage. #78 sent them through
+      host buffers. With tonight's pipeline there are more such copies, so peer access itself now goes off when the start-up test
+      fails and the driver stages every one of them through host memory; a second test at start checks such a copy. The same bits as
+      with P2P, and with P2P switched off on our board 33,577 tokens read at 764 tok/s (775 with P2P; #78's buffers 648 of 717).
+- **22 Dec 2026 (afternoon):** 🔆 **Muse Glimmer 1.5 writes 88 tok/s, and drafts no longer slow free prose down.**
+  - **The problem.** In code most drafts stand; in free prose, poetry and languages the drafter knows less well, only one in four or five
+    does. There a round (the drafter's block and a wider window) cost as much as it saved: the slowest texts wrote 48-50 tok/s, one
+    token at a time gives 52.
+  - **Pauses.** When the last ~32 rounds of a reply were 4 % slower than one token at a time, the drafts stop for 48 tokens (then 96, 192,
+    256) and are tried again. The first version stopped after 12 rounds and also hit prose that drafts do help (62.5 -> 61.9 tok/s).
+  - **Blocks of 4 or 8.** The first three guesses of a block of 4 stand as often as those of a block of 8 (1.23 against 1.24, on 5,004
+    positions), and the block takes 4.0 ms instead of 5.9.
+  - **How often drafts stand.** The table from the drafter's confidence to the chance of a draft came from 674 positions and was too
+    optimistic; it now comes from 7,719, corrected by what stood in the running reply. Without that correction two code replies lost 4-6 %.
+  - **Idle drafter.** The model's features go into the drafter's context up to 8 tokens at once instead of after every token, so a paused
+    reply runs at the full 52 tok/s.
+  - **On the cards** at 125 W, the morning's build against this one: 81.4 -> 84.5 tok/s on 16 new prompts nothing was tuned on (15 of them
+    faster, the slowest 48.9 -> 54.3, one reasoning prompt 5 % slower). On the prompts used for tuning 86.0 -> 88.6 (20) and
+    71.0 -> 75.4 (12, mostly prose); at 185 W 92.0 -> 94.1 and 74.9 -> 79.3, one code reply 6 % slower. All 48 replies are the same.
+  - **How it was tuned.** `tools/df2/plan_sim.py` walks a rule through logged replies without the cards (a reply does not depend on its
+    drafts). The table comes from the 20 prompts' replies, the other settings were picked on those and the 12 more, and the 16 new prompts
+    were written after everything was fixed.
+- **22 Dec 2026:** 🔆 **Muse Glimmer 1.5 writes 85 tok/s with drafts and reads 18 % faster.**
+  - **Drafts.** Meta's DFlash 2 drafter (5 layers of the model's width) runs on both cards, 1.0 GiB each. The model checks up to 7
+    drafts in one window, and the number offered follows the drafter's own confidence and the measured time of each window size.
+    On 20 prompts at 125 W: 52 -> 85 tok/s, code up to 137, 2.9 tokens a round. All 20 replies are the same with and without drafts.
+  - **Windows.** The new product `k_lr` gives each lane whole rows, so a warp shares one broadcast of x, and 8 tokens cost twice as much
+    as one. It needs the Q4_K rows interleaved in groups of 32. A window's attention reads each K / V row once for all its tokens.
+    A token's bits depend on neither the window nor the tile.
+  - **Exchange.** A `float2` store to the other card was split into 4-byte stores by the compiler: 8 rows took 465 us, 51 us as one
+    64-bit store.
+  - **Reading, the same bits** (the logits and the hidden states of three texts, `cmp`). Interleaved rows +6 %; a chunk in two halves, one
+    crossing while the other computes, +5 %; the rest from the last layer (only K and V where no logits are needed), smaller tiles
+    for a chunk's rest and register banks. 3,635 tokens at 125 W 349 -> 413 tok/s, 32,715 tokens 325 -> 379; at 185 W 399 -> 489
+    and 372 -> 441.
+  - **Register banks.** The P100 reads register r from bank r % 4, and ptxas lets a third of the f16 multiply-adds collide.
+    `tools/sassfix.py` renumbers running sums after ptxas, proves each plan and compares the code afterwards: +4 % at 185 W. An early version
+    gave results that changed from run to run, because memory and conversion instructions read their registers late.
+    Short tests passed; none of 20 long replies did.
+  - **Chats.** The template drops the last answer's reasoning from the next prompt, so the window layers' rings had to go back further
+    than they reach and the whole chat was read again. Snapshots at the end of each prompt fix that: 43.6 -> 1.3 s and
+    43.9 -> 0.26 s at 16.9k tokens. Other chats wait in RAM (8 GiB by default).
+  - **Fixed.** A chat that went back twice within 1,024 tokens (say, a new answer, stopped, and then an earlier message edited) could go on
+    from rows of the window layers' rings that had been overwritten. The engine now counts what the rings hold from the last row
+    written; `tools/test_back.py` compares such replies with a whole new read.
+  - **Tried and left off.** f16 sums over a whole row: +5.5 % reading, but 8 times the product's error. cuBLAS HGEMM: 0.5-3 % slower,
+    because the product was f16 already. Two more GEMM tile designs: not faster.
+
+- **22 Dec 2026 (morning):** 🚀 **q4e writes sampled replies 14-16 % faster, the same tokens.** A sampled token brought its whole
+  row of 248,320 logits to the host to find the 64 best, ~0.8 ms a token; now the cards sort their blocks, a request's `logit_bias`
+  added there, and the host merges short lists. The MTP layer drafts after the token the sampler took (it followed the greedy one).
+  Temperature 0.7 with top-p 0.95: 121.9 -> 141.5 tok/s at 125 W (chunks of 2048; 139.2 with 4096); greedy as before. The prompt reader's buffers share one pool a
+  card, so `Q4E_PF_CHUNK=4096` fits beside three slots: a 36k read 1,787 -> 1,884 tok/s, sampled writing 11-15 % faster than before, greedy 0-2 % slower than with
+  chunks of 2048. All 15 seeded texts, the short prompts, a 36k and a 137k read are the same bit for bit. DFlash 2 is ported and off:
+  it does not pay here ([docs/Q4E.md](Q4E.md#sampled-replies-and-a-smaller-reader-22-dec-2026)).
+- **22 Dec 2026:** 🤝 **Four P100s on `main`, opt-in** (Leachman-p100, #79): the four-card proof of concept for Flash-Next
+  (`build.sh --4x`; KaneQuah, itsskin and Kenzu's work on branch `poc-4x-p100`) applies to today's engine. `engine/` and
+  `CMakeLists.txt` are untouched and `build.sh` makes the same cmake calls without `--4x`. We have two cards: both splits
+  (`FF4X=64` and `32`) build here, the runs are the owners'. On 146 greedy requests four cards score as two do; the answers part
+  after a median of 37 tokens, because each card's partial sum is rounded to fp16 before the cards add them
+  ([docs/POC-4X.md](POC-4X.md)).
+- **21 Dec 2026 (late night):** 🤝 **q4e on Kepler** (technomonkey58, [#75](https://github.com/Megla123/Scream-P100/pull/75)):
+  `ARCH=sm_35` builds q4e with CUDA 11.8 and g++ up to 11 for two Quadro K6000 12 GB: the Titan Xp build's f32 prompt path,
+  f32 stand-ins for `__hadd2` / `__hmul2` / `__hsub2` below sm_37, and 11.x's `cudaGraphInstantiate`. Qwen4-35B-A3B
+  UD-Q3_K_XL at 40k: 55.8 tok/s writing, 76.2 / 78.9 on the edits, 134.6 reading 38,844 tokens; llama.cpp wrote 15.6 on the
+  same cards. With `Q4E_GRAPH_T=1` for the 12 GB cards, a window's T-agnostic base graph ran for the first time and faulted.
+  The port runs windows above `Q4E_GRAPH_T` part by part with `s_T = T` (the exact-T kernels, the same bits). The fault was
+  ours, on any card: the generic expert kernel `k_w_moe_gu` keeps x 65 floats a 64-value chunk, and `iq_qdot` read IQ3_S /
+  IQ4_XS quarters there with 16-byte loads. It now reads those four floats one by one (`iq_x4`); on a GTX 1660 Super the
+  generic kernel gives the same bits as `k_w_moe_gu3` for both types, in windows of 1 and 5 tokens. Built kernel by kernel
+  against main for sm_60, sm_61, `--p5000` and sm_52, the port changes no arithmetic: a few kernels only take a multiply's
+  operands in another order. Details in [KEPLER.md](KEPLER.md).
+- **21 Dec 2026 (night):** 🌀 **Mistral 5 Nano reads 3-8 % faster, the same logits.** A read's timeline (33,577 tokens, a card)
+  showed the compute stream busy 45.7 of 48 s, 4.5 s of it the P2P copies of each block's partial sums (25 MB a chunk, two or
+  three times a block). The last GEMM before an exchange now runs in two halves of 1,024 tokens, the first half crossing while
+  the second computes; in MoE blocks the shared expert's down GEMM goes last. cuBLAS takes the same kernel for 1,024 tokens as
+  for 2,048, so the logits stay (checked at 4k and 33k and through the server); slices of 512 changed them and are not used.
+  Cold at 125 W: 4,198 tokens 670 -> 723 tok/s, 33,577 700 -> 718. Tried the same night: an attention kernel with more loads
+  in flight (the same bits, no faster: the kernel is bound by its instructions, not by memory).
+- **21 Dec 2026 (late evening):** 🌀 **Mistral 5 Nano samples on the cards.** A sampled token's draw needs only the 64 highest
+  logits, but every token copied the whole 262,144-logit row to the host and searched it there: sampled writing was 15-27 %
+  slower than greedy. Now each card sorts its half's highest logits (64-bit keys: the value's bits made ordered, the lower id
+  first on equal values; a bitonic sort of 2,048 a block, level after level), the ids a request's logit_bias or penalties move
+  get their raw values too, and the host draws from the merged list: with 64 + that many from the cards no other token can
+  reach the top 64, so the draw is the same (seeded replies checked word for word). Through the server at 125 W: code edit
+  70.5 -> 79.4 tok/s, quote 67.9 -> 72.2, prose 81.4 -> 92.9, short 80.2 -> 91.7. Verify windows: each piece of the window's
+  vectors is loaded once for all rows (it was loaded for every row) and the rows past 2,048 positions take the token path's
+  list attention: windows of 4 with every draft accepted 89-93 -> 117-121 tok/s on code (60 -> 74 after 33,577 tokens), the
+  same tokens. The server can check prompt-lookup drafts in them (`M5N_LOOKUP=3`, the same answers), but a window of 4 still
+  costs about 3 tokens' time, so they pay only on quoting (+4-6 %) and stay off by default.
+- **21 Dec 2026 (evening):** 🌀 **Mistral 5 Nano writes 90 tok/s on the current upload.** Writing one token reads every dense
+  matrix once (on a card ~2.4B weights a token, more than half of a token's time in BF16). ggml-org's current upload has them in
+  Q8_0, and `m5n` now keeps them so on the cards instead of rounding them to BF16 at load: int8 rows and f16 scales in two
+  arrays (2.34 instead of 4.24 GiB a card), a weight built from its byte in one exact `fmaf` (the byte in bits 8..15 of 2^23,
+  then fmaf(b, d / 256, -(2^15 + 128) d) = q·d before its single rounding), 16 columns a lane, 4 rows a warp. `bench/mb_q8.cu`
+  checks every dense shape bit for bit against a host emulation of that order and times it: the dense mat-vecs 1.5x faster.
+  At 125 W on the same file, Q8_0 kept against rounded to BF16: writing code 70-72 -> 90 tok/s, after 33,577 tokens 43.7 ->
+  60.2, reading ~700 either way; expert slots 46 -> 54 % (8k), 31 -> 39 % (256k), 19 -> 28 % (512k). Through the server the
+  needle documents read as before (223,936 tokens in 350 s, 459,080 in 12.9 min, both facts found) and written after at 65.6
+  and 48 tok/s (52 and 42.5 in BF16). KL against llama.cpp on the same file 0.0003-0.0023 (llama.cpp's CPU path rounds the
+  activations to 8 bits against Q8_0 weights; between the two uploads llama.cpp itself moves by as much, and `m5n` on the
+  Q8_0 upload is closer to llama.cpp on the BF16 one than llama.cpp on the Q8_0 one). The current upload is the recommended
+  file now; revision `5b23cec` runs the BF16 kernels as before (`M5N_Q8=0` rounds the Q8_0 weights to BF16 instead).
+- **21 Dec 2026 (noon):** 🌀 **Mistral 5 Nano loads ggml-org's re-upload too** (#76, reported by t-durand). On 18-19 Dec
+  ggml-org replaced `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`: 53.4 GB instead of 59.9, the dense weights in Q8_0 instead of
+  BF16, `hc_*_mix` and `indexer.proj` in BF16 instead of F32, and the MTP head (`blk.40`) in its own
+  `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`; the experts are the same bytes. `m5n` stopped at the missing
+  `nextn_predict_layers`.
+  - **What changed.** `nextn_predict_layers` may be missing; an `mtp-` file beside the model is read for the tensors the model
+    lacks (gguf_min's `Q4E_EXTRA_GGUF`, as for Qwen4's MTP file). Q8_0 is decoded at load (`d * q`, exact in F32) and rounded to
+    BF16 (ties to even) where the kernels take BF16, the token table included; F32 tensors (norms, the BF16 `hc_*_mix`) are
+    widened exactly. The kernels are unchanged.
+  - **Checked.**
+    - The decode: against an independent one on three of the re-upload's tensors, every value the same, and every f16 bit pattern.
+    - The 5b23cec file: production `m5n` and the changed one, the same logits and tokens bit for bit.
+    - The re-upload's form, built from its own header, dense tensors and MTP file plus the identical experts:
+      - the same 64 tokens written;
+      - KL 0.0005 median (0.005 at most);
+      - 63.7 tok/s writing;
+      - the server answered right at 62-69 tok/s.
+  - **Recommended:** revision `5b23cec` (BF16, what the numbers were measured on); the download line is in
+    [engine-m5n/README.md](../engine-m5n/README.md#requirements).
+- **21 Dec 2026 (late morning):** 🌀 **Mistral 5 Nano writes deep in the context up to 2x faster.** A written token's attention
+  scored every earlier position and took its softmax over all of them three times in 8 blocks (~2.9 ms a layer at 460k), although
+  only the indexer's 2,048 are used. Now the indexer's flags become a list, only the listed keys are scored, each head's weights
+  and sum are taken over the list in the old order, and the V rows go through shared memory once for all heads: the same bits
+  (all 64 written tokens' logits compared after a 131,072-token prompt: 33 -> 42 tok/s). At 125 W through the server: after a
+  223,936-token document 33 -> 52 tok/s, after a 459,080-token one 22 -> 42.5 tok/s, the same answers word for word.
+
+- **21 Dec 2026 (morning):** 🌀 **Mistral 5 Nano reads long prompts 1.6-2.1x faster.** Each new token's indexer scores every
+  earlier position, so long reads grew with the square of the length (a 459,080-token document took 27.6 min). The scores now take
+  a thread a key instead of a warp, with the warp's arithmetic done in the same order in one thread (the same bits, 3.5x); the
+  top-2,048 comes from one pass over a sample's candidates instead of five passes over all scores (the same lists, 5-6x); each card
+  lists half of a chunk's tokens. At 125 W through the server: 223,936 tokens in 348 s (552 before), 459,080 in 12.9 min (27.6),
+  the same answers word for word; the test program reads 131,072 tokens in 194 s (263).
+
+- **21 Dec 2026:** 🌀 **Mistral 5 Nano: pick the context.** The server takes `-c 128k` (the default), `256k` or `512k` (or a count
+  of positions up to 524,288) and refuses more with a clear message; the measured numbers for each are in
+  [engine-m5n/README.md](../engine-m5n/README.md#context-sizes).
+
+- **20 Dec 2026 (late evening):** 🔆 **Muse Glimmer 1.5 writes 48 tok/s, 🌀 Mistral 5 Nano 70-71.**
+  - **Nano up to 512k.** The model is trained for 1M; 128k was our choice, since each position takes ~13 KB on each card from
+    the expert slots. 256k leaves 31 % of the experts in VRAM, 512k 19 %. Through the server at 125 W a 223,936-token document
+    read in 552 s and a 459,080-token one in 27.6 min, both with two hidden facts found; writing at those depths 33 and 22 tok/s.
+  - **Glimmer.** A writing token's attention ran its 16 query heads in one block a split. Up to ~14k positions there are only
+    a few splits, so it took ~38 µs a layer, 2 ms a token. The heads now run in 4 groups of blocks (`MG_AHG`). Every query's
+    operations and their order stay the same, so the bits do too. Writing at 125 W: 46.5 -> 48.05 tok/s short, 45.3 -> 46.5
+    at a 3.6k depth. Card 1 also runs on one thread for the whole run now (+0.6 %).
+  - **Nano.** CUDA graphs are on by default (+1.9 %, the same logits). The 1.6 GB token table is copied out of the model
+    file's mapping at load: a new token's row had been a page fault between two tokens (the cards waited 0.69 ms a token,
+    now 0.13). Writing at 125 W went from 69.5 (jittery) to 70.7 tok/s (steady), and a 16,951-token document now reads at
+    673 tok/s through the server.
+  - **Measured again and left off.** Nano's expert prefetch: 96.5 % hits, but 68.6 against 69.9 tok/s. Nano's short
+    mat-vecs with other rows a warp, unroll or block size: within ±1 %. Glimmer's smaller q|k|v|g and o tiles: slower.
+- **20 Dec 2026 (evening):** 🌀 **Mistral 5 Nano reads prompts layer by layer.**
+  - **Why.** A chunk of 2,048 tokens picks nearly every expert of a layer. Reading chunk after chunk, ~70 % of all expert
+    halves crossed PCIe again for every chunk.
+  - **What changed.** A group of up to 4 chunks now goes through each layer before the next (`M5N_LM`). A layer's missing
+    experts are copied once a group. The next layer's experts for the first chunk are copied while the other chunks still run
+    the layer (`M5N_LM_PF`). Chunk states live in expert slots borrowed for the group. Snapshots inside a group are written
+    layer by layer.
+  - **Speed.** Cold reads at 125 W: a 4,198-token prompt **551 -> 717 tok/s**, a 33,577-token one **532 -> 642 tok/s**,
+    through the server a 16,951-token document 533 -> 632.
+  - **Checks.** The same logits and written tokens (`cmp`), and the same server answers.
+  - **A correction.** The 665 / ~600 tok/s given until now were measured with the prompt's experts still in VRAM from an
+    earlier run of the same prompt. From a cold cache it was 551 / 532.
+  - **Writing.** Card 1's work now runs on one thread bound to its NUMA node, not a new thread a token: 1-9 % faster, the same
+    logits.
+
+- **20 Dec 2026:** 🔆 **Muse Glimmer 1.5 on `mg`, an engine of its own** (`engine-mg/`), two days after Meta released the model.
+  - **Correct from the first run.** The engine follows llama.cpp's `muse-glimmer` graph: KL 0.0009 / 0.003 on two short prompts
+    and 0.0013 on the last 64 of 3,635 tokens, past the 2048-token window.
+  - **Writing, 12.8 -> 47 tok/s at 125 W, in three rounds:**
+    1. A mat-vec with x padded in shared memory, joined matrices and the RMS norm inside the exchange. Unpacking the Q4_K scales
+       from the bytes of a register uint4 had put that uint4 on the stack (~20 %).
+    2. A dot that turns a nibble into 128 + q with one byte_perm, and tiles tuned in the engine itself rather than in the
+       microbenchmark: 33.9 -> 42.5 tok/s, the same tokens.
+    3. f16 products: a nibble pair masked out of a qs word is already a half2 of subnormals: 42.7 -> 47 tok/s. KL and the
+       written tokens stay those of the f32 dots.
+  - **Reading, 10.5 -> 345 tok/s at 125 W (399 with the opt-in `MG_READ_POWER=185`):**
+    - q4e's f16 GEMM, with a 128 x 128 tile;
+    - the exchange on copy engines, overlapped with the product in four parts;
+    - a FlashAttention-style f16 kernel: 228 -> 285 tok/s at 32.7k.
+  - **The GEMM is at cuBLAS HGEMM's speed** on this card (`tools/gemmbench.cu`), so reading is at the hardware's limit for a dense
+    30B.
+  - **Context and serving:** a K/V ring on the 39 window layers fits the full 1M context on the cards. Its OpenAI-compatible server
+    reads only what a turn adds.
+  - **Tried and left off:**
+    - CUDA graphs: the same bits, no gain;
+    - a shared-memory swizzle: slower;
+    - paired f16 folds: +1.5 %, not the same bits;
+    - sending the partials from the producing kernel: slower.
+- **20 Dec 2026:** 🌀 **Mistral 5 Nano reads pictures** with the model's mmproj (1.83 GB, Q8_0): `serve/m5n_vis` runs llama.cpp's
+  mtmd on the CPU (the cards hold the model), a 644×504 picture is 431 rows in ~24 s on 14 cores, and the engine reads them
+  through q4e's GENI request; a later turn reuses the picture. Writing is **66-70 tok/s** on code with the host CPU at its full
+  clock: on a powersave governor the host threads' cores sat at 0.8 GHz (58.95 against 67.36 tok/s, the same tokens), so
+  `tools/cpu_clock_while_busy.py` raises the clock while the cards work. A matrix x vector kernel with x through L1 gave +2.9 %.
+  Tried with the same bits and left off: expert prefetch (half the misses, no faster), the expert cache decided on the card
+  (slower), CUDA graphs (+1.4 % on code only).
 - **19 Dec 2026:** 🌀 **Mistral 5 Nano on `m5n`, an engine of its own** (`engine-m5n/`). Mistral AI's 95.2B MoE preview
   (6.7B active, MXFP4 experts) on the two P100, written from scratch: every layer on both cards, 48 GB of experts in page-locked
   RAM with 40-46 % of them cached in VRAM, prompts read in chunks, its own OpenAI-compatible server. On its own prompts at

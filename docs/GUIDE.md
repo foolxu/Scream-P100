@@ -3,7 +3,9 @@
 [← back to the README](../README.md) · Everything about the port in one place: numbers, each model, install by hand, switches, other machines, limits.
 
 This guide is about `strata-split-2`. The engines we wrote from scratch have guides of their own: **q4e**, Qwen4-35B-A3B's
-default engine (one chat at a time or four at once), [Q4E.md](Q4E.md); `ink2` for Inkling 2 Mini, [INKLING2.md](INKLING2.md).
+default engine (one chat at a time or four at once), [Q4E.md](Q4E.md); `ink2` for Inkling 2 Mini, [INKLING2.md](INKLING2.md);
+`mg` for Muse Glimmer 1.5, [engine-mg/README.md](../engine-mg/README.md); `m5n` for Mistral 5 Nano,
+[engine-m5n/README.md](../engine-m5n/README.md).
 
 ## Qwen3.8-Flash-Next on two Tesla P100
 
@@ -89,15 +91,21 @@ picks the host compiler to match (12.0–12.3 g++-12, 12.4–12.7 g++-13, 12.8+ 
   the f16 tiles of `k_gemm4_job` with an f32 tile GEMM, the design of the M40 port (`m40_pf_gemm.cuh` on `origin/m40-2x`):
   a block is 128 rows of the expert by 96, 48 or 16 tokens of a job, each thread decodes its row's 32-value run straight
   to f32 (the scale times the grid value is exact in f32) and the token values go to f32 once per block in shared memory;
-  the sums are f32 FMAs in k order, so the same result from run to run. The weights are not rounded to f16 first like the
-  P100's, so a P5000 answer is the P100 release's at rounding level — the bar the M40 build was held to (see "Exact and
-  lossy"). `FNX_P5000_PF=0` puts the f16 kernel back, which is the P100's bits and much slower here.
+  the sums are f32 FMAs in k order, so the same result from run to run. It handles IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL,
+  IQ4_XS, Q4_0, Q2_0, Q4_K, Q5_K and Q6_KH half blocks; an expert of any other type stays on the P100's f16 kernel, silently
+  unless `FNX_P5000_LOG=1` (which says each path and type once). The weights are not rounded to f16 first like the P100's,
+  and f32 sums round differently from f16 ones: a P5000 answer is the P100 release's at rounding level — the bar the M40
+  build was held to (see "Exact and lossy") — not bit for bit. `FNX_P5000_PF=0` (separate from `FNX_P5000_ROWS`) puts
+  the f16 expert kernel back, much slower here; the dense prompt products stay f32 on sm_61 either way.
 - **Decode-path experts.** `engine/src/p5000_rows.cuh` (new; `FNX_P5000_ROWS` on by default in an sm_61 build) is the
   decode counterpart, a port of the M40's `m40_moe_rows.cuh` adapted to this engine's f16 activation rows: a lane owns a
   row of the expert and the job's tokens, the rows are converted to f32 once into shared memory a group at a time, and
-  each weight run is decoded straight to f32 (the grids' bytes and a scale, as ggml's `dequantize_row_*`). A run's sums
-  stay on the grid's small integers and its scale goes on once, so a token costs f32 FMAs instead of half2 ones; the
-  weights are not rounded to f16, so a P5000 answer is the P100 release's at rounding level. `FNX_P5000_ROWS=0` puts the
+  each weight run is decoded straight to f32 (the grids' bytes and a scale, as ggml's `dequantize_row_*`). It handles the
+  same types as the prompt path; Q4_K, Q5_K, Q6_KH and IQ4_XS decode their weights to f32 per value, the other types
+  multiply the grid's small integers in f32 and apply the run's scale once, and any other type stays on the P100's f16
+  row kernel (silently unless `FNX_P5000_LOG=1`). A token costs f32 FMAs instead of half2 ones and the weights are not
+  rounded to f16, so its rounding differs from the f16 path: not bit-exact (`FNX_P5000_PF=0 FNX_P5000_ROWS=0` is the f16
+  reference path, still f32 in the dense prompt products). `FNX_P5000_ROWS=0` (separate from `FNX_P5000_PF`) puts the
   P100's f16 row kernel back (much slower here). Gate|up of a window of up to 4 rows spreads five lanes over a row's
   chunks (`FNX_P5000_LPR`, default 5; 1 off): a row a lane would give 640 rows five blocks, too few warps to hide the
   loads.
@@ -112,8 +120,9 @@ picks the host compiler to match (12.0–12.3 g++-12, 12.4–12.7 g++-13, 12.8+ 
 - **`--lookup 3` and `FNX_READ_WINDOWS=32`** (P100: 15 and 144). As on the M40, whose cards have the same f16 arithmetic,
   a verify window over four rows costs more per token than it pays: the f32 row kernels' fast form is the five-lanes-a-row
   gate|up for up to 4 rows, and `--lookup 3` keeps lookup windows at four rows. Edits with 15: 39.5 / 38.8 tok/s; with 3:
-  58.9 / 60.9. `FNX_READ_WINDOWS=32` sends prompts over 32 rows through the prompt path, whose f32 GEMMs are several times
-  faster per token than the row kernels. `setup.sh --p5000` writes both; the other builds keep the P100's values.
+  58.9 / 60.9. (On two P40s with Qwen4-35B-A3B it is the other way round: 15 and 144 wrote 95.6 tok/s against 93.0,
+  [#62](https://github.com/Megla123/Scream-P100/issues/62).) `FNX_READ_WINDOWS=32` sends prompts over 32 rows through the
+  prompt path, whose f32 GEMMs are several times faster per token than the row kernels. `setup.sh --p5000` writes both; the other builds keep the P100's values.
 
 **mdh-technics's numbers** (measured by mdh-technics on two Quadro P5000 16 GB, 96 GB of RAM; this folder's sources, one
 freshly loaded engine, `bench/bench.py` through Strata v0.2.9's server at `FNX_ROUTE_PRIOR=0`; the P100 columns are
@@ -129,11 +138,22 @@ freshly loaded engine, `bench/bench.py` through Strata v0.2.9's server at `FNX_R
 | New messages: 2,029 / 3,586 / 5,259 / 7,142 / 11,081 / 14,212 / 20,243 tokens (tok/s) | 416 / 450 / 453 / 428 / 467 / 457 / 460 | 729 / 854 / 900 / 842 / 1,000 / 927 / 961 |
 | Load, until the server reports loaded | 481 s (29 GiB of experts read into RAM) | 308 s |
 
-The P5000 build is not the P100 build's bits: its f32 paths round differently. Four prompts were run through both this
-engine and the same engine with the P100's f16 kernels forced on (`FNX_P5000_ROWS=0 FNX_P5000_PF=0`): two completions were
-byte for byte the same, and the other two differed only in the reasoning's wording and ended with the same final answer;
-a wider 12-prompt set agreed on the first 16 tokens in all 12. That is the M40 build's bar (see "Exact and lossy"): the
-same tokens at rounding level, not the same bits.
+The P5000 build is not the P100 build's bits: its f32 paths round differently from the f16 ones. Four prompts were run
+through both this engine and the same engine with the f16 expert kernels forced on (`FNX_P5000_ROWS=0 FNX_P5000_PF=0`):
+two completions were byte for byte the same, and the other two differed only in the reasoning's wording and ended with
+the same final answer; a wider 12-prompt set agreed on the first 16 tokens in all 12. That is the M40 build's bar (see
+"Exact and lossy"): the same tokens at rounding level, not the same bits. Even `FNX_P5000_PF=0 FNX_P5000_ROWS=0` is not
+the P100 release's bits, because the dense prompt products stay f32 on sm_61 (`FNX_PF_F16ACC` is ignored).
+
+Both switches are worth leaving on, and each acts on its own path. On the IQ3_S model (101-token prompt, 64 generated,
+`FNX_P5000_LOG=1`): both on took 1,582 ms for the prompt and 1,450 ms for the decode (44.1 tok/s); with
+`FNX_P5000_PF=0` the decode stayed at 1,512 ms but the prompt took 9,802 ms; with `FNX_P5000_ROWS=0` the prompt stayed
+at 1,726 ms but the decode took 3,497 ms (18.3 tok/s); both off took 9,273 ms and 3,251 ms. On Qwen4-35B-A3B's
+geometry (71-token prompt, 64 generated) its Q4_K, Q5_K and Q6_KH experts ran on the same kernels with no fallback log:
+842 ms prompt (84.3 tok/s) and 803 ms decode (79.7 tok/s). The four added types cost the IQ3_S path nothing measurable:
+old HEAD against this tree's `p5000_rows.cuh` on Qwen4's two per-card geometries (N=256, K=2048 and N=2048, K=256;
+64 experts; T=1..16), six alternating runs each, per-case medians differed from −0.87 % to +0.06 % (largest 0.87 %,
+within the 2 % limit).
 
 The cards' 288 GB/s in place of 732 and 20 SMs in place of 56 explain most of the distance (the long read is at 2.1x the
 P100's time for 2.5x less bandwidth). The two rewritten paths add no further penalty: the profile's `gu`/`down` (the
@@ -1783,8 +1803,20 @@ none of them was measured on another machine.
 
   Reading stayed flat with the conversation's size (1,706-1,841 tok/s up to 72k characters). The slower writing may be
   the four-chat profile or the guest's copies through the host's IOMMU; it was not measured apart.
-- **Three or four cards in one engine:** Strata's code has them; this port runs on two (an unverified four-card build is
-  on branch `poc-4x-p100`).
+- **An X99 board, one Xeon E5-2690 v4, no P2P** (measured on a user's machine, #77, 21 Dec): 128 GB DDR4, two P100-PCIE-16GB on
+  x16 each at 175 W, driver 575, CUDA 12.8. `bench.py`, against our reference runs at 125 W (q4e) and 185 W (IQ3_S):
+
+  | | q4e, UD-Q4_K_XL | ours | Flash-Next IQ3_S | ours |
+  |---|---:|---:|---:|---:|
+  | fresh (12 prompts) | 155.4 tok/s | 152.7 | 66.7 | 66.5 |
+  | edits (py / md) | 320.4 / 339.5 | 291.2 / 303.0 | 110.0 / 115.2 | 110.7 / 115.8 |
+  | the long read (38.8k tokens) | 2,039 | 1,731 | 1,018.5 | 1,012 |
+  | writing after it | 127.6 | 127.3 | 64.3 | 61.5 |
+
+  Inkling 2 Mini wrote 77-99 tok/s and read 680-920, Muse Glimmer 1.5 45-48 and 330-410, Mistral 5 Nano 58-61 and 200-300 (our
+  70-72 and ~670 that day): without P2P, Nano's reading loses most.
+- **Three or four cards in one engine:** Strata's code has them; this port runs on two. A four-card
+  build is an opt-in proof of concept (`build.sh --4x`, [POC-4X.md](POC-4X.md)).
 - **An older processor** (no AVX2, e.g. Sandy Bridge or Ivy Bridge Xeons): the engine and Strata's server need none, but
   Strata's picture encoder is built for an AVX2 baseline by default; on Sandy Bridge-EP NVIDIA's driver also runs the
   cards at PCIe Gen2 unless told otherwise. `tune/check.py` checks both (next section).

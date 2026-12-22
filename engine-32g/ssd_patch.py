@@ -25,8 +25,19 @@ if "ssd_patch.py" in (S / "model.cpp").read_text(encoding="utf-8"):
     sys.exit("ssd_patch.py: applied already")
 shutil.copy(Path(__file__).resolve().parent / "ssd.hpp", S / "ssd.hpp")
 
+# ---------------------------------------------------------------- gguf.cpp: leave routed Q2_0 experts in their source form
+rep("gguf.cpp",
+    "        if (t.type == T_Q2_0 && t.name.find(\"_exps.\") != std::string::npos) {\n",
+    "        const char* ssd_q2_env = std::getenv(\"FNX_SSD_EXPERTS\");\n"
+    "        const bool ssd_q2 = ssd_q2_env && std::atoi(ssd_q2_env) != 0;\n"
+    "        if (!ssd_q2 && t.type == T_Q2_0 && t.name.find(\"_exps.\") != std::string::npos) {\n")
+
 # ---------------------------------------------------------------- model.cpp: no host copies, the file places, the tags, the fill
-rep("model.cpp", '#include "model.hpp"\n', '#include "model.hpp"\n#include "ssd.hpp"   // ssd_patch.py\n')
+rep("model.cpp", '#include "model.hpp"\n', '#include "model.hpp"\n#include "ssd.hpp"   // ssd_patch.py\n#include "tensor_convert.hpp"   // ssd_patch.py, Q2_0 expert rows\n')
+rep("model.cpp",
+    '        if (n.find("_exps.weight") == std::string::npos || n.find("shexp") != std::string::npos) continue;\n',
+    '        if (n.find("_exps.weight") == std::string::npos || n.find("shexp") != std::string::npos) continue;\n'
+    '        if (ssd_on() && kv.second.type == T_Q2_0) continue;   // ssd_patch.py: raw Q2_0 is read and repacked by ssd.hpp\n')
 rep("model.cpp",
     "    std::vector<void*>* track = nullptr;  // a worker placing its experts: what it allocates (Model::free_experts)\n",
     "    std::vector<void*>* track = nullptr;  // a worker placing its experts: what it allocates (Model::free_experts)\n"
@@ -45,6 +56,9 @@ rep("model.cpp",
 rep("model.cpp",
     "                host_of[e] = dp + (size_t) kh++ * stride;\n",
     "                host_of[e] = h ? dp + (size_t) kh++ * stride : nullptr;   // ssd_patch.py: null, tagged by load_card\n")
+# Placement scores and pool sizes both use the expanded down matrix, while reads use the original file size.
+rep("model.cpp", 'g.t(b + "ffn_down_exps.weight").nbytes', 'ssd_down_bytes(g.t(b + "ffn_down_exps.weight"))', count=2)
+
 # expert_rows2: gate and up, the card's rows
 rep("model.cpp",
     "        const size_t half = (size_t) (r1 - r0) * w.row_bytes, src_mat = (size_t) t1.ne[1] * w.row_bytes;\n"
@@ -60,6 +74,56 @@ rep("model.cpp",
     "        }\n"
     "        experts(w, stride, (int) t1.ne[2], host_of, perm, perm_at, [&](int64_t e, uint8_t* dst) {\n")
 # expert_cols: down, the card's blocks of every row
+rep("model.cpp",
+    "        const TypeInfo tb = type_info(t.type);\n"
+    "        if (tb.block != 32 && (tb.block % 32 || (b0 * 32) % tb.block || (b1 * 32) % tb.block))\n"
+    "            throw std::runtime_error(t.name + \": columns [\" + std::to_string(b0 * 32) + \", \" + std::to_string(b1 * 32) + \") do not fall on its \" +\n"
+    "                                     std::to_string(tb.block) + \"-value blocks\");\n"
+    "        if (tb.block != 32) b0 = b0 * 32 / tb.block, b1 = b1 * 32 / tb.block;\n"
+    "        const TypeInfo ti = tb;\n"
+    "        DW w;\n"
+    "        w.type = t.type;\n"
+    "        w.n_in = (b1 - b0) * ti.block;\n"
+    "        w.n_out = (int) t.ne[1];\n"
+    "        w.row_bytes = (size_t) (b1 - b0) * ti.bytes;\n"
+    "        stride = (size_t) w.n_out * w.row_bytes;\n"
+    "        const size_t src_row = t.row_bytes(), src_mat = (size_t) t.ne[1] * src_row;\n",
+    "        const bool ssd_q2 = ssd_on() && t.type == T_Q2_0;\n"
+    "        const TypeInfo tb = type_info(ssd_q2 ? T_Q4_0 : t.type);\n"
+    "        if (!ssd_q2 && tb.block != 32 && (tb.block % 32 || (b0 * 32) % tb.block || (b1 * 32) % tb.block))\n"
+    "            throw std::runtime_error(t.name + \": columns [\" + std::to_string(b0 * 32) + \", \" + std::to_string(b1 * 32) + \") do not fall on its \" +\n"
+    "                                     std::to_string(tb.block) + \"-value blocks\");\n"
+    "        if (!ssd_q2 && tb.block != 32) b0 = b0 * 32 / tb.block, b1 = b1 * 32 / tb.block;\n"
+    "        const TypeInfo ti = tb;\n"
+    "        DW w;\n"
+    "        w.type = ssd_q2 ? T_Q4_0 : t.type;\n"
+    "        w.n_in = (b1 - b0) * ti.block;\n"
+    "        w.n_out = (int) t.ne[1];\n"
+    "        w.row_bytes = (size_t) (b1 - b0) * ti.bytes;\n"
+    "        stride = (size_t) w.n_out * w.row_bytes;\n"
+    "        const size_t src_row = t.row_bytes(), src_mat = (size_t) t.ne[1] * src_row;\n"
+    "        if (ssd_q2) {   // routed Q2_0 blocks are repacked to Q4_0 by the normal loader; with SSD, do it only for requested rows\n"
+    "            const size_t out_row = 2 * src_row;\n"
+    "            if (t.ne[0] % 64 || b0 < 0 || b1 <= b0 || (size_t) b1 * ti.bytes > out_row)\n"
+    "                throw std::runtime_error(t.name + \": invalid Q2_0-to-Q4_0 card slice\");\n"
+    "            if (host_of && !store) {\n"
+    "                if (t.ne[2] != NEXP) throw std::runtime_error(\"FNX_SSD_EXPERTS: \" + t.name + \" does not hold NEXP experts\");\n"
+    "                std::vector<SsdLayer>& v = g_ssd_layers[c.dev & (SSD_DEVS - 1)];\n"
+    "                if (v.size() != (size_t) NL) v.resize(NL);\n"
+    "                SsdLayer& s = v.at((size_t) layer);\n"
+    "                s.fd_down = ssd_fd(t), s.down0 = t.offset;\n"
+    "                s.dn_mat = src_mat, s.dn_row = src_row, s.dn_skip = (size_t) b0 * ti.bytes;\n"
+    "                s.dn_take = w.row_bytes, s.dn_rows = w.n_out, s.dn_q2_0 = true;\n"
+    "            }\n"
+    "            std::vector<uint8_t> q4_row(out_row);\n"
+    "            experts(w, stride, (int) t.ne[2], host_of, perm, perm_at, [&](int64_t e, uint8_t* dst) {\n"
+    "                for (int r = 0; r < w.n_out; ++r) {\n"
+    "                    conv::repack_q2_0_row_to_q4_0(t.data + e * src_mat + (size_t) r * src_row, src_row, q4_row.data());\n"
+    "                    std::memcpy(dst + (size_t) r * w.row_bytes, q4_row.data() + (size_t) b0 * ti.bytes, w.row_bytes);\n"
+    "                }\n"
+    "            });\n"
+    "            return w;\n"
+    "        }\n")
 rep("model.cpp",
     "        experts(w, stride, (int) t.ne[2], host_of, perm, perm_at, [&](int64_t e, uint8_t* dst) {\n"
     "            for (int r = 0; r < w.n_out; ++r)\n",
@@ -134,8 +198,8 @@ rep("model.cpp",
     "        if (how != Load::PLAIN || store) throw std::runtime_error(\"FNX_SSD_EXPERTS: a plain load only (not the lab's holder)\");\n"
     "        if (resident.empty()) throw std::runtime_error(\"FNX_SSD_EXPERTS needs the expert cache (FNX_EXPERT_RAM_GIB not off)\");\n"
     "        ssd_open(g);\n"
-    "        std::fprintf(stderr, \"fnx: FNX_SSD_EXPERTS: no routed expert in page-locked RAM; read from the file through the page cache \"\n"
-    "                             \"when a card needs one (%d readers, a prompt's layers %d ahead)\\n\", ssd_threads(), ssd_ahead());\n"
+    "        std::fprintf(stderr, \"fnx: FNX_SSD_EXPERTS: file-backed misses; Q2_0 routed down experts are repacked losslessly on demand; \"\n"
+    "                             \"other load-converted expert tensors use host buffers (%d readers, a prompt's layers %d ahead)\\n\", ssd_threads(), ssd_ahead());\n"
     "    }\n"
     "    const auto t0 = std::chrono::steady_clock::now();\n"
     "    Stager st(g, stage_groups(g), NCARD);\n")
@@ -184,10 +248,10 @@ rep("engine.cu",
     "    }\n")
 rep("engine.cu",
     "    for (int k = 0; k < n; ++k) {\n"
-    "        const int i = out[(size_t) k], s = to + k;\n",
-    "    std::vector<SsdFill> refill;   // ssd_patch.py: the experts with no host copy, read from the file after the loop\n"
+    "        // FNX_ARENA_ALL: the coldest of the ones that come back in the lowest slot, so the slots are coldest first again and the\n",
+    "    std::vector<SsdFill> refill;   // ssd_patch.py: experts with no host copy, read from their source after the loop\n"
     "    for (int k = 0; k < n; ++k) {\n"
-    "        const int i = out[(size_t) k], s = to + k;\n")
+    "        // FNX_ARENA_ALL: the coldest of the ones that come back in the lowest slot, so the slots are coldest first again and the\n")
 rep("engine.cu",
     "        ck(cudaMemcpy(at, w.ec_host_gu[(size_t) i], L.gu_e_stride, cudaMemcpyDefault), \"arena: refill\");\n"
     "        ck(cudaMemcpy(at + ec.dn_off[p], w.ec_host_dn[(size_t) i], L.down_e_stride, cudaMemcpyDefault), \"arena: refill\");\n",

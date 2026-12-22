@@ -2206,5 +2206,11 @@ __global__ void k_pf_mtp_in(const float* __restrict__ e, const float* __restrict
     }
 }
 
+// Q4E_PF_EH5 (21 Dec): y[t][s N + i] += e[t][i] for the HC streams s: the next token's part of the MTP layer's input projection
+__global__ void k_pf_eh_add(const float* __restrict__ e, float* __restrict__ y) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (i < D) y[(size_t) t * D + i] += e[(size_t) t * N + (i & (N - 1))];
+}
+
 }  // namespace pf
 }  // namespace q4e

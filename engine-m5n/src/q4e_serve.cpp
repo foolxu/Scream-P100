@@ -182,8 +182,80 @@ public:
         top();
         return draw();
     }
+    // 21 Dec 2026 (engine-m5n): the same pick from the engine's row r without the whole row on the host. The ids the request moves
+    // (A: logit_bias's, and with a temperature the penalized recent tokens) and the engine's top need + |A| raw logits (G, value
+    // descending, lower id first: Picker's order) hold the pick's candidates: every id outside G and A is unmoved and below each of
+    // the >= need unmoved ids of G, so the top TOPK_N (need) of the moved row come from G and A. A's raw values outside G come from
+    // the engine; then bias, penalties, top and draw as pick() (the candidates in id order through the same heap): the same token.
+    // Engines without top_logits, and requests moving more than TOPK_FAST - need ids, read the whole row
+    int pick(ServeEngine& e, int r, const std::vector<int>& recent) {
+        static constexpr int TOPK_FAST = 1024;
+        static const bool fast = [] { const char* v = std::getenv("Q4E_PICK_TOP"); return !(v && std::string(v) == "0"); }();
+        if (fast) {
+            const bool sampled = s_.temperature > 0.f, pen = sampled && s_.penalizes();
+            adj_.clear();
+            for (const auto& [id, b] : s_.bias) adj_.push_back(id);
+            if (pen) {
+                count(recent);
+                for (const auto& [id, c] : cnt_)
+                    if (id >= 0 && id < vocab_) adj_.push_back(id);
+            }
+            std::sort(adj_.begin(), adj_.end());
+            adj_.erase(std::unique(adj_.begin(), adj_.end()), adj_.end());
+            const int need = sampled ? TOPK_N : 1, k = need + (int) adj_.size();
+            if (k <= TOPK_FAST) {
+                tv_.resize((size_t) k), ti_.resize((size_t) k);
+                const int got = e.top_logits(r, k, tv_.data(), ti_.data());
+                if (got >= std::min(k, vocab_)) {
+                    cand_.clear();
+                    for (int i = 0; i < got; ++i) cand_.emplace_back(tv_[(size_t) i], ti_[(size_t) i]);
+                    // A's ids not in G: their raw values
+                    std::vector<int> ids;
+                    for (int id : adj_)
+                        if (std::find(ti_.begin(), ti_.begin() + got, id) == ti_.begin() + got) ids.push_back(id);
+                    std::vector<float> v(ids.size());
+                    if (ids.empty() || e.logits_at(r, ids.data(), (int) ids.size(), v.data())) {
+                        for (size_t i = 0; i < ids.size(); ++i) cand_.emplace_back(v[i], ids[i]);
+                        std::sort(cand_.begin(), cand_.end(), [](const std::pair<float, int>& a, const std::pair<float, int>& b) { return a.second < b.second; });
+                        for (const auto& [id, b] : s_.bias) at(id) += b;
+                        if (!sampled) {   // max_element's: the highest, the lowest id of equals
+                            size_t m = 0;
+                            for (size_t i = 1; i < cand_.size(); ++i)
+                                if (cand_[i].first > cand_[m].first) m = i;
+                            return cand_[m].second;
+                        }
+                        if (pen)
+                            for (const auto& [id, c] : cnt_) {
+                                if (id < 0 || id >= vocab_) continue;
+                                float& l = at(id);
+                                l = l > 0.f ? l / s_.pen_repeat : l * s_.pen_repeat;
+                                l -= (float) c * s_.pen_freq + s_.pen_present;
+                            }
+                        pool_.swap(cand_);
+                        top(pool_.size(), [&](size_t i) { return pool_[i]; });
+                        return draw();
+                    }
+                }
+            }
+        }
+        return pick(e.logits(r), recent);
+    }
 
 private:
+    // a candidate's value by id (cand_ sorted by id)
+    float& at(int id) {
+        auto it = std::lower_bound(cand_.begin(), cand_.end(), id, [](const std::pair<float, int>& a, int b) { return a.second < b; });
+        return it->first;
+    }
+    void count(const std::vector<int>& recent) {
+        cnt_.clear();
+        const size_t n = std::min(recent.size(), (size_t) s_.pen_last_n);
+        for (size_t i = recent.size() - n; i < recent.size(); ++i) {
+            auto it = std::find_if(cnt_.begin(), cnt_.end(), [&](const std::pair<int, int>& c) { return c.first == recent[i]; });
+            if (it == cnt_.end()) cnt_.emplace_back(recent[i], 1);
+            else ++it->second;
+        }
+    }
     void penalize(const std::vector<int>& recent) {
         cnt_.clear();
         const size_t n = std::min(recent.size(), (size_t) s_.pen_last_n);
@@ -201,12 +273,19 @@ private:
     }
     // the TOPK_N highest logits, descending, the lower id first on ties
     void top() {
+        top((size_t) vocab_, [&](size_t i) { return std::pair<float, int>(row_[i], (int) i); });
+    }
+    // the same over n (value, id) pairs in ascending id order (the whole row, or pick(e, ..)'s candidates)
+    template <class F>
+    void top(size_t n, F get) {
         auto worse = [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
             return a.first > b.first || (a.first == b.first && a.second < b.second);
         };
         cand_.clear();
-        for (int i = 0; i < vocab_; ++i) {
-            const float v = row_[(size_t) i];
+        for (size_t j = 0; j < n; ++j) {
+            const std::pair<float, int> c = get(j);
+            const float v = c.first;
+            const int i = c.second;
             if ((int) cand_.size() < TOPK_N) {
                 cand_.emplace_back(v, i);
                 std::push_heap(cand_.begin(), cand_.end(), worse);
@@ -261,6 +340,9 @@ private:
     std::vector<std::pair<int, int>> cnt_;
     std::vector<std::pair<float, int>> cand_;
     std::vector<double> p_;
+    std::vector<int> adj_, ti_;   // pick(e, ..): the moved ids, the engine's top ids
+    std::vector<float> tv_;
+    std::vector<std::pair<float, int>> pool_;   // pick(e, ..)'s candidates in id order
 };
 
 // stdin: STOP acts the moment it arrives, every other line is queued. STOP is for the latest request line in (the server
@@ -560,7 +642,7 @@ Finish generate(ServeEngine& e, int first, const GenRequest& r, const DraftHook&
         }
         return true;
     };
-    int cur = full ? pk->pick(e.logits(0), recent) : first;
+    int cur = full ? pk->pick(e, 0, recent) : first;
     if (!put(cur)) return why;
     std::vector<int> ctx;   // the conversation for prompt lookup: what the engine holds and the token it reads next
     if (drafts) {
@@ -614,7 +696,7 @@ Finish generate(ServeEngine& e, int first, const GenRequest& r, const DraftHook&
         } else {
             seen = recent;
             for (;; ++a) {
-                const int t = pk->pick(e.logits(a), seen);
+                const int t = pk->pick(e, a, seen);
                 if (a < (int) d.size() && t == d[(size_t) a]) {
                     if (r.s.penalizes()) seen.push_back(t);
                     continue;
@@ -654,7 +736,7 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
     Output o{out, {}};
     auto inp = std::make_shared<Input>();   // the reader may outlive serve() (it waits on stdin)
     std::thread([inp, &in] { inp->run(in); }).detach();
-    const DraftHook drafts = default_drafts(e, a);
+    const DraftHook own = e.own_drafts(a.lookup), drafts = own ? own : default_drafts(e, a);
     const int nbatch = e.batch_slots();
     // drafts in the batch slots' windows (Q4E_BATCH_DRAFTS=0: one token a slot, as before 6 Dec)
     const bool bdrafts = nbatch > 1 && e.batch_drafts() && (a.spec > 0 || a.lookup > 0) &&

@@ -3,6 +3,7 @@
 /build-p5000/
 /build-q35/
 /build-q35-p5000/
+/build-4x/
 /engine-inkling2/build/
 /third_party/llama.cpp/
 __pycache__/

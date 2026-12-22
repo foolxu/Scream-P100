@@ -9,10 +9,12 @@
 //   - a run's grid products are summed unscaled per token and its scale goes on once (twice for the types with a scale a half run);
 //   - a lane owns a row and its TT tokens' sums, so a block is 128 rows of the expert by the job's 1 .. 16 tokens.
 // Types: the IQ3_S set's gate|up IQ3_XXS and IQ2_S, its down IQ4_NL and Q4_0 (Q2_0 is repacked to Q4_0 at load, tensor_convert.hpp;
-// the case stays for engines that read it raw), and the other table types p100_moe_rows.cuh handles. Any other stays on its kernels.
+// the case stays for engines that read it raw), and the q4x_patch types Q4_K, Q5_K, Q6_KH and IQ4_XS (p5_dq, ggml's dequantize_row_*
+// in f32) besides the other table types p100_moe_rows.cuh handles. Any other stays on its kernels.
 #pragma once
 
 #include "env.hpp"
+#include "p5000_pf_gemm.cuh"
 
 namespace fnx {
 namespace {
@@ -27,6 +29,7 @@ template <> struct P5RTabU<22> { static constexpr int n = 1024 * 8 / 16; };
 template <> struct P5RTabU<18> { static constexpr int n = 256 * 4 / 16; };
 template <> struct P5RTabU<21> { static constexpr int n = 512 * 4 / 16; };
 template <> struct P5RTabU<20> { static constexpr int n = 4; };
+template <> struct P5RTabU<23> { static constexpr int n = 4; };
 
 template <int TY, int NT = kP5RT>
 __device__ __forceinline__ void p5r_stage(uint4* tab, const int tid) {
@@ -38,7 +41,7 @@ __device__ __forceinline__ void p5r_stage(uint4* tab, const int tid) {
     else if constexpr (TY == 22) cp(iq2s_grid, P5RTabU<22>::n);
     else if constexpr (TY == 18) cp(iq3xxs_grid, P5RTabU<18>::n);
     else if constexpr (TY == 21) cp(iq3s_grid, P5RTabU<21>::n);
-    else if constexpr (TY == 20) {
+    else if constexpr (TY == 20 || TY == 23) {
         if (tid < 16) reinterpret_cast<float*>(tab)[tid] = float(kvalues_iq4nl[tid]);
     }
 }
@@ -161,6 +164,16 @@ __device__ __forceinline__ void p5r_run(const uint32_t (&W)[kGrW<TY>], const uin
             p5r_mac<TT, XS>(v, xs, AT + 8 * j, n, p);
         }
         p5r_scale<TT>(h2f(uint16_t(g16<B>(W))), p, s, n);
+    } else if constexpr (TY == 12 || TY == 13 || TY == 46 || TY == 23) {   // q4x_patch.py: decoded to f32 weights, as the prompt path
+        float w[32];
+        p5_dq<TY, IB>(W, tab, w);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float v[8] = {w[8 * j + 0], w[8 * j + 1], w[8 * j + 2], w[8 * j + 3],
+                                w[8 * j + 4], w[8 * j + 5], w[8 * j + 6], w[8 * j + 7]};
+            p5r_mac<TT, XS>(v, xs, AT + 8 * j, n, p);
+        }
+        p5r_scale<TT>(1.0f, p, s, n);
     } else {   // Q2_0: blocks of 64, 2 bits a value (code - 1); run IB is half IB & 1 of block IB >> 1
         constexpr int B = 18 * (IB >> 1), H = 8 * (IB & 1);
         const uint32_t ql = g16<B + 2 + H>(W) | (g16<B + 4 + H>(W) << 16), qh = g16<B + 6 + H>(W) | (g16<B + 8 + H>(W) << 16);
@@ -399,7 +412,13 @@ bool p5000_moe_rows_launch(const DW& A, const RowArgs& a, int T, int njobs_cap, 
         case T_Q4_0: p5r_launch<2>(a, T, njobs_cap, s); break;
         case T_Q2_0: p5r_launch<42>(a, T, njobs_cap, s); break;
         case T_IQ2_XXS: p5r_launch<16>(a, T, njobs_cap, s); break;
-        default: return false;
+        case T_Q4_K: p5r_launch<12>(a, T, njobs_cap, s); break;   // q4x_patch.py
+        case T_Q5_K: p5r_launch<13>(a, T, njobs_cap, s); break;
+        case T_Q6_KH: p5r_launch<46>(a, T, njobs_cap, s); break;   // Qwen4-35B (Q6_K half blocks)
+        case T_IQ4_XS: p5r_launch<23>(a, T, njobs_cap, s); break;
+        default:
+            p5000_log_unsupported<1>("rows", A.type);
+            return false;
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("p5000 moe rows: ") + cudaGetErrorString(e));
