@@ -74,6 +74,7 @@
 #include "q4e_fast.cuh"
 #include "q4e_kern.cuh"
 #include "q4e_win.cuh"
+#include "q4e_g3fit.hpp"
 #include "q4e_top.cuh"
 #include "q4e_serve.hpp"
 #include "q4e_d2.hpp"
@@ -370,6 +371,7 @@ Mat mat(const GTensor& t, const std::vector<uint8_t>& bytes, int ncols) {
         }
         m.q8 = (int8_t*) upload(q.data(), q.size());
         m.q8d = (__half*) upload(d.data(), d.size() * 2);
+        pf::g3_add(m.q8, pf::g3_max_q8(d.data(), nb), pf::G3_LIM_Q8);
         return m;
     }
     m.d = upload(bytes.data(), bytes.size());
@@ -1190,14 +1192,19 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
 #endif
             db.insert(db.end(), d.begin(), d.end());
         }
+        // (k_gemm3's short decoders: gate and up count together, the largest scale of both)
+        const float g3u = std::max(pf::g3_max_kq((int) ge.type, gb.data(), gb.size()), pf::g3_max_kq((int) ue.type, ub.data(), ub.size()));
+        const float g3d = pf::g3_max_kq(L.d_type, db.data(), db.size());
         if (L.gu_type == T_Q6_K) gb = pad_q6k(gb), ub = pad_q6k(ub);
         if (L.gu_type == T_Q6_KX) gb = q6x_rows(gb, N / 256), ub = q6x_rows(ub, N / 256);
         if (L.gu_type == T_IQ3_S) gb = repack_iq3s(gb), ub = repack_iq3s(ub);
         L.gate_e = upload(gb.data(), gb.size());
         L.up_e = upload(ub.data(), ub.size());
+        pf::g3_add(L.gate_e, g3u, pf::g3_lim(L.gu_type));
         if (L.d_type == T_Q6_K) db = pad_q6k(db);
         if (L.d_type == T_Q6_KX) db = q6x_down(db, N);
         L.down_e = upload(db.data(), db.size());
+        pf::g3_add(L.down_e, g3d, pf::g3_lim(L.d_type));
     }
 }
 
@@ -5729,7 +5736,7 @@ int main(int argc, char** argv) {
             en.pf = pf::make_reader(en, KM > 0);
         }
         std::fprintf(stderr, "q4e: loaded in %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-        const auto P = read_prompts(prompts);
+        auto P = read_prompts(prompts);
         if (const char* mv = std::getenv("Q4E_MULTI")) {
             // Q4E_MULTI=n: prompts 0 .. n - 1 decoded together, each with its own drafts (Q4E_LOOKUP: prompt lookup, Q4E_MTP: the MTP
             // layer's chain; its first draft from the fold) in one window; each answer must be the one of that prompt alone
@@ -5981,8 +5988,27 @@ int main(int argc, char** argv) {
             for (int l = 0; l < NL; ++l) std::fwrite(v.data() + (size_t) l * TMAX * TOPK, 4, (size_t) T * TOPK, fsel);
             std::fflush(fsel);
         };
+        // Q4E_PF_SWEEP=G3,G3,... (a measurement): all prompts once a value of Q4E_PF_G3 in one load; the dumps: PREFIX_v0.N, PREFIX_v1.N ...
+        std::vector<int> sweep;
+        const size_t np0 = P.size();
+#ifdef Q4E_G3
+        if (const char* e = std::getenv("Q4E_PF_SWEEP")) {
+            std::stringstream ss(e);
+            for (std::string s; std::getline(ss, s, ',');) sweep.push_back(std::atoi(s.c_str()));
+            for (size_t v = 1; v < sweep.size(); ++v)
+                for (size_t i = 0; i < np0; ++i) P.push_back(std::vector<int>(P[i]));
+        }
+#endif
+        const std::string dump0 = dump;
         for (size_t n = 0; n < P.size(); ++n) {
             en.reset();
+#ifdef Q4E_G3
+            if (!sweep.empty()) {
+                pf::g_g3 = sweep[n / np0];
+                dump = dump0 + "_v" + std::to_string(n / np0);
+            }
+#endif
+            const std::string dn = dump + "." + std::to_string(n % np0);
             std::vector<float> lg;
             auto t1 = std::chrono::steady_clock::now();
             int nxt = 0;
@@ -6040,7 +6066,7 @@ int main(int argc, char** argv) {
             }
             const double tp = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
             {
-                FILE* f = std::fopen((dump + "." + std::to_string(n)).c_str(), "wb");
+                FILE* f = std::fopen(dn.c_str(), "wb");
                 std::fwrite(lg.data(), 4, lg.size(), f);
                 std::fclose(f);
             }
@@ -6164,7 +6190,7 @@ int main(int argc, char** argv) {
             en.t_win = en.t_mtp = 0;
             en.n_win = en.n_mtp = 0;
             if (greedy) {
-                FILE* f = std::fopen((dump + "." + std::to_string(n) + ".tok").c_str(), "w");
+                FILE* f = std::fopen((dn + ".tok").c_str(), "w");
                 for (int t : out) std::fprintf(f, "%d\n", t);
                 std::fclose(f);
             }

@@ -17,13 +17,18 @@ line protocol, so the OpenAI and Anthropic APIs, tool calls, streaming, reasonin
 
 **Which config?** `setup.sh` writes both ([One chat or four](#one-chat-or-four)):
 
-- `profile-one.json`: one conversation at a time (others wait their turn). It reads 6 % faster.
+- `profile-one.json`: one conversation at a time (others wait their turn). It reads 8 % faster.
 - `profile.json`: up to four at once, for a chat app and a coding agent together, a few users or a few agents.
 
 `strata-split-2`'s build for Qwen4-35B-A3B stays in this repository ([docs/QWEN4-35B.md](QWEN4-35B.md),
 `setup.sh --engine split`): it writes a little faster right after a long read (129 against 133 tok/s) and at 137k (124 against 116).
 
+[![Reading with q4e, before and now: 2,060 tok/s at 125 W, 2,406 with the opt-in 185 W while reading](q4e-1223.jpg)](#a-faster-product-for-reading-23-dec-2026)
+
 ## Numbers (8 Dec 2026, 125 W a card)
+
+**Since then** the read has become faster: 36k tokens at **2,067 tok/s** with one chat and 1,917 with the four-chat config
+([23 Dec](#a-faster-product-for-reading-23-dec-2026)). The tables here are 8 December's, q4e and `strata-split-2` side by side.
 
 Through Strata's server, the 768k configs `setup.sh` writes, temperature 0, started under `numactl --interleave=all` (see
 [Two-socket boards](#two-socket-boards)), with Qwen's [MTP update of 7 Dec](#the-mtp-update-of-7-dec); q4e the means of two
@@ -221,13 +226,16 @@ either layer; only how many drafts stand changes.
 - **Drafted output equals undrafted output, bit for bit.** Every window size (1 to 16 tokens) has its own kernels and CUDA
   graph, and each token's sums are the same in every window size and in every layout of several conversations.
 - **K/V in f16**, as llama.cpp's default cache. First-token KL against llama.cpp on 16 prompts: median 0.00101, mean 0.0230,
-  the same first token in 15 of 16 (with f32 K/V: 0.00099 / 0.0225 / 15). On 4 long prompts (2.5k-14k) against llama.cpp
-  with f32 K/V: mean KL 0.081.
+  the same first token in 15 of 16 (with f32 K/V: 0.00099 / 0.0225 / 15). With the read of
+  [23 Dec](#a-faster-product-for-reading-23-dec-2026): 0.00101 / 0.0322 / 15; the build before it, the same day: 0.00143 / 0.0321 / 15.
+  Four long prompts (2.5k-14k) cannot rank the reads, because llama.cpp's own answers move with its settings there. Mean KL against
+  llama.cpp with f32 K/V: 0.117 (the build before 0.081, our exact read in windows 0.174); against its default f16: 0.241 (0.269, 0.275).
 - **Two tiers give the same bits as one.** A 120k prompt read with a cache of 40,960 positions on the cards and the rest in
   host memory gives the same logits and tokens as with every position on the cards.
 - A prompt read by the windows in an extra slot (above) sums in f32 where the chunked read multiplies in f16: its first
   tokens can differ a little from the same prompt read in slot 0.
-- No lossy switch: every expert of every token is computed, every sum is f32 (the chunked read multiplies in f16 and adds in f32).
+- No lossy switch: every expert of every token is computed. The windows sum in f32; the chunked read multiplies in f16 and takes its f16
+  sums into f32 every 64 columns.
 
 ## How it works
 
@@ -274,7 +282,8 @@ bash run.sh /data/qwen4-35b --config /data/qwen4-35b/profile-one.json
 
 Measured served (8 Dec, 125 W, two runs each, tok/s): reading 36k **1,888 / 1,889** against 1,776 / 1,772 with four slots
 (+6 %); fresh writing 155.7 / 155.7 against 155.7 / 155.7, edits 300.0 / 312.2 and 299.5 / 312.0 against 300.2 / 312.5 and
-299.2 / 312.6, writing after the 36k read 129.3 / 129.0 against 129.4 / 129.2: the same.
+299.2 / 312.6, writing after the 36k read 129.3 / 129.0 against 129.4 / 129.2: the same. On 23 Dec, with the
+[faster product](#a-faster-product-for-reading-23-dec-2026), reading 36k ran at **2,067** against 1,917 (+8 %).
 
 ### ggml-org's GGUF
 
@@ -488,7 +497,7 @@ the P100's kernels and bits.
 | `Q4E_P2P_PROBE=0` | probe | skips both P2P checks: the child process's (below) and the in-process test (#49), where with peer access reported 1 MiB goes each way by copy and by a kernel's stores, and on a mismatch (an IOMMU translating DMA without `iommu=pt` delivers zeros with no CUDA error) the engine exchanges through host memory and says so in the log |
 | `Q4E_P2P_CHECK=0` | check | skips only the child process's check (13 Dec). Before the engine touches CUDA it forks a process that turns peer access on, runs the 1 MiB test and a ping-pong between the cards card to card and through mapped host memory, each with a time limit. A CUDA error, a crash, a hang (`Q4E_P2P_TIMEOUT`, 45 s), zeros or stores that never arrive leave the engine on host memory with the reason in the log, instead of ending or hanging the load; P2P that works but takes over 1.25x host memory's round trip and 1 us more goes through host memory too. `Q4E_P2P_FAKE=crash\|hang\|zeros\|slow` acts out a failure (tests). Our two P100: ~2-4 s more at load |
 
-Every switch below keeps every bit: the same tokens and logits as with all of them off.
+Every switch below keeps every bit: the same tokens and logits as with all of them off. The one exception is `Q4E_PF_G3`, which says so.
 
 The read's switches. The engine leaves each one **off unless its variable is set**; the two shipped configs set them, so a
 profile written by hand has to name them itself (`Q4E_PF_HCSPLIT` alone is 9 % of the 36k read; #64, #68):
@@ -500,6 +509,7 @@ profile written by hand has to name them itself (`Q4E_PF_HCSPLIT` alone is 9 % o
 | `Q4E_PF_GDNSIDE=2` | 0 (off) | 2 | the read's GDN recurrence on a stream of its own, beside the next half's work (+0.6 %) |
 | `Q4E_SELR=2` | 0 (off) | 2 | QSA's one-block selection reads a token's scores once (`1`); `2` also selects in three radix passes of 12, 12 and 8 bits into one histogram (`k_idx_selq`: 40 → 23 µs a layer at 36k) |
 | `Q4E_PF_QSA2=1` | 0 (`k_pf_qsap`) | 1 | (16 Dec) the read's QSA attention as `k_pf_qsa2`: 64 threads a block, q in registers, whole K / V rows through shared memory as f32, the parts of `k_pf_qsa` bit for bit (P100 at ~36k: 4.78 µs a token against `k_pf_qsap`'s 7.10; the 36k read −2.0 %, 137k −1.7 %) |
+| `Q4E_PF_G3=0` | 7 (on) | – | (23 Dec, P100 only) the read's products as before, through `k_gemm`. Bits: 1 the dense Q8_0 matrices, 2 the mixers' up, 4 the experts through `k_gemm3`. Its last bits differ from `k_gemm`'s, the quality does not ([below](#a-faster-product-for-reading-23-dec-2026)) |
 | `Q4E_PF_CHUNK=4096` | 4096 / 3072 / 2048 by the free memory, 2048 with extra slots | one-chat config only | the read's chunk. Since 22 Dec a reader of 4096 takes less memory than one of 2048 did ([below](#sampled-replies-and-a-smaller-reader-22-dec-2026)): worth trying with extra slots too |
 
 On by default in the engine since 8 Dec (`Q4E_OFF=name` turns one off; `Q4E_ON=name` turns on the ones not listed here):
@@ -616,6 +626,53 @@ for the split engine, [QWEN4-35B.md](QWEN4-35B.md#a-dflash-2-drafter-beside-the-
 Q8_0 GGUF named there). Its FFN is split between the cards (233 MB a card) and a block of up to 7 drafts takes ~2.5 ms. The replies
 stay the same, but this engine's MTP rounds are already cheap: code at temperature 0 to 0.3 is written 3-4 % faster, everything else
 1-3 % slower. It is here for whoever wants to take it further; `Q4E_D2_STATS=1` prints a reply's blocks.
+
+### A faster product for reading (23 Dec 2026)
+
+At 125 W a P100 reads at the speed its power limit allows, so what counts is products a joule. `k_gemm3` (`src/q4e_g3.cuh`,
+brought back from [engine-mg](../engine-mg/README.md), where it had come from this engine's `k_gemm`) does the read's f16
+products with fewer instructions around them:
+
+- **Short decoders.** A quantized value stays where it is in its byte: read as an f16 it is a tiny number (a subnormal), and
+  one fused multiply-add with a larger scale makes the weight. Every matrix is checked against the decoders' range while it
+  loads; one that does not fit keeps `k_gemm` (Q3_K and IQ types always do).
+- **Bigger tiles for the big matrices.** 128 rows x 128 tokens a block instead of 64 x 64: half the memory reads a product.
+  Only where a matrix gives every SM three tiles or more; 64 big tiles on 56 SMs leave the card half idle.
+- **Register banks.** `build.sh` runs engine-mg's `tools/sassfix.py` on this kernel after ptxas (the same instructions, other
+  register numbers, read back and compared): +2.5 %. `Q4E_SASSFIX=0` builds without it.
+- The sparse attention's and the block scores' operands now lie in different register banks: 3 % off that kernel, the same bits.
+
+125 W a card, chunks of 4096, one chat:
+
+| Prompt | Before | **Now** |
+|---|---:|---:|
+| 3,999 tokens | 1,904 tok/s | **2,105** |
+| 8,200 tokens | 1,876 | **2,045** |
+| 36,391 tokens | 1,985 | **2,119** |
+| 137,446 tokens | 1,864 | **2,040** |
+| 36,406 tokens, through the server, three slots at 768k | 1,904 | **2,060** |
+| 102,686 tokens, the same | 1,871 | **2,011** |
+| 36,406 tokens, `profile-one.json` (before: 17 Dec) | 1,857 | **2,067** |
+| 36,406 tokens, `profile.json`, four chats (before: 17 Dec), chunks of 2,048 | 1,761 | **1,917** |
+
+With the opt-in `Q4E_READ_POWER=185` (185 W a card while a prompt of 8,192+ tokens is read, 125 W otherwise), the same bits:
+
+| Prompt | Before | **Now** |
+|---|---:|---:|
+| 36,406 tokens, through the server, three slots at 768k | 2,252 tok/s | **2,406** |
+| 137,446 tokens | 2,204 | **2,365** |
+
+The switch itself had a gap, now closed: a long read that began in the ~0.3 s in which the limit was going back (2.0-2.3 s after
+the last long read) ran at the base limit to its end, and an engine told to stop in that moment did not end.
+
+The sums' last bits change, the quality does not. Against the exact read in windows (`Q4E_PF=0`), 64 pieces of 700 tokens: KL
+median 0.0013 (before 0.0030), mean 0.0066 (0.0076), the same most likely token in 62 of 64 (63). All 120 codes hidden in two
+documents of 103k and 112k tokens came back, as before. Four long prompts (2.5k-14k) against the
+same exact read: mean KL 0.046, before 0.082. Chunks of 2048 and 4096 give the same bits at 13 lengths from 33 to 137,446 tokens.
+`Q4E_PF_G3=0` gives the old bits.
+
+Writing runs the same code as before. The 12 fresh test replies average 153.0 tok/s (before 155.6): some are worded differently after
+the new read, and one that wrote at 184 is now another text at 163. Sampled replies went from 140.4 to 143.6.
 
 ## Parked conversations
 

@@ -44,12 +44,12 @@ import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 def ctx_arg(s):
-    """-c: a count of positions, or 128k / 256k / 512k (k = 1024). Tested: 128k (the default), 256k, 512k; each position takes
-    ~13 KB on each card from the expert slots (with the Q8_0 upload 128k leaves 45 % of the experts in VRAM, 256k 39 %, 512k 28 %)"""
+    """-c: a count of positions, or 128k / 256k / 512k / 768k (k = 1024; all tested, 128k the default). A position takes 10 KB on each
+    card from the expert slots, but only once the conversation reaches it (M5N_KVGROW)"""
     t = s.strip().lower()
     n = int(t[:-1]) * 1024 if t.endswith("k") else int(t[:-1]) * 1048576 if t.endswith("m") else int(t)
-    if not 8192 <= n <= 524288:
-        raise argparse.ArgumentTypeError(f"-c {s}: from 8192 to 524288 (512k) positions; 1M (the model's own) does not fit on two 16 GB cards")
+    if not 8192 <= n <= 786432:
+        raise argparse.ArgumentTypeError(f"-c {s}: from 8192 to 786432 (768k) positions; 1M (the model's own) does not fit on two 16 GB cards")
     return n
 
 
@@ -58,7 +58,7 @@ ap.add_argument("--port", type=int, required=True)
 ap.add_argument("--host", default="127.0.0.1")
 ap.add_argument("--alias", default="mistral5-nano")
 ap.add_argument("--model", required=True)
-ap.add_argument("-c", "--ctx", type=ctx_arg, default=131072, help="128k (default), 256k or 512k, or a count of positions")
+ap.add_argument("-c", "--ctx", type=ctx_arg, default=131072, help="128k (default), 256k, 512k or 768k, or a count of positions")
 ap.add_argument("--engine", required=True, help="engine-m5n's m5n")
 ap.add_argument("--tok", required=True, help="m5n_tok (the tokenizer that stays up)")
 ap.add_argument("--mmproj", default="", help="the model's vision projector (mmproj GGUF): pictures, encoded on the CPU by m5n_vis")

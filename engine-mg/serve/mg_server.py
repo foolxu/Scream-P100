@@ -21,7 +21,8 @@ node and bridge) asks: /health (loaded: false while the engine loads), /props, /
 - Sampling: the request's temperature, top_p, top_k, min_p, penalties and seed; none given: the GGUF's (temperature 1.0, top_p 0.95,
   top_k 64; MG_TEMP, MG_TOP_P, MG_TOP_K).
 - One generation at a time; the others wait (SSE comments while they do). A client that leaves stops its generation.
-- Pictures: not yet (the mmproj is not wired to the engine). SIGTERM stops the engine and the tokenizer too.
+- Pictures (--mmproj): mg_vis encodes them on the CPU (llama.cpp's mtmd, Glimmer's projector); the engine reads the rows as
+  GENI. SIGTERM stops the engine, the tokenizer and the encoder.
 """
 import argparse
 import base64
@@ -52,11 +53,13 @@ ap.add_argument("-c", "--ctx", type=int, default=262144)
 ap.add_argument("--engine", required=True, help="engine-mg's mg")
 ap.add_argument("--tok", required=True, help="m5n_tok (the tokenizer that stays up)")
 ap.add_argument("--drafter", default=os.environ.get("MG_DRAFTER", ""), help="the model's DFlash 2 drafter (GGUF): drafts checked in windows, the replies stay the same")
-ap.add_argument("--mmproj", default="", help="the model's vision projector (mmproj GGUF): pictures, encoded on the CPU by m5n_vis")
-ap.add_argument("--vis", default="", help="m5n_vis (default: beside --tok)")
+ap.add_argument("--mmproj", default="", help="the model's vision projector (mmproj GGUF): pictures, encoded by mg_vis (CPU by default; --vis-gpu puts the projector on a third GPU (CUDA device 2))")
+ap.add_argument("--vis", default="", help="mg_vis (default: beside this server; mg_vis-gpu with --vis-gpu)")
+ap.add_argument("--vis-gpu", action="store_true", default=os.environ.get("MG_VIS_GPU", "").lower() in ("1", "true", "yes", "on"),
+                help="encode pictures on a third GPU (CUDA device 2) with mg_vis-gpu (CUDA sm_60 build, CUDA_VISIBLE_DEVICES=2); default: CPU mg_vis")
 ap.add_argument("--vis-threads", type=int, default=int(os.environ.get("MG_VIS_THREADS", "14")))
 ap.add_argument("--vis-max-tokens", type=int, default=int(os.environ.get("MG_VIS_MAX_TOKENS", "1024")),
-                help="a picture's most encoder rows (a bigger one is scaled down: the CPU encode takes about 60 ms a row)")
+                help="a picture's most encoder rows (a bigger one is scaled down: the CPU encode takes about 112 ms a row)")
 ap.add_argument("--no-webui", action="store_true")
 A, _unknown = ap.parse_known_args()
 
@@ -224,9 +227,35 @@ class Tok:
 TOK = Tok()
 
 
-# ------------------------------------------------------------------ pictures (--mmproj; 20 Dec): m5n_vis kept up, the engine's GENI
-IMG_PAD = 10                      # [IMG]: the engine's image_pad; a picture is a run of them (the engine gives them their rows)
+# ------------------------------------------------------------------ pictures (--mmproj; 22 Dec): mg_vis kept up, the engine's GENI
+IMG_PAD = 202047                   # < |reserved_special_token_2047|>: the engine's image_pad; a picture is a run of them (never
+                                   # emitted for text: a run of a real byte token like 10 could hide in ordinary text). The engine
+                                   # gives each cell its row from the encoder's file.
 IMG_RE = re.compile("(\\d+)")   # a picture's place in the rendered prompt (private-use characters around its index)
+
+
+def _as_stb_friendly(data):
+    """JPEGs re-encoded as PNG before mg_vis sees them. mg_vis's mtmd tries stb_image first; stb rejects some JPEGs
+    (a progressive gd-jpeg: 'bad huffman code'), and its ffmpeg/video fallback then drops a still image under
+    -vf fps=4 (0 frames) so mtmd_tokenize yields only a 'Video:' text chunk -> 'no picture chunk'. PNG re-encode
+    keeps the decoded pixels losslessly and stb decodes PNG fine. Non-JPEGs pass through; a Pillow failure passes
+    the original through too."""
+    if len(data) < 3 or data[:3] != b"\xff\xd8\xff":
+        return data
+    try:
+        import io
+        from PIL import Image
+        im = Image.open(io.BytesIO(data))
+        im.load()
+        if im.mode == "P":
+            im = im.convert("RGBA" if "transparency" in im.info else "RGB")
+        elif im.mode not in ("RGB", "RGBA", "L"):
+            im = im.convert("RGB")
+        out = io.BytesIO()
+        im.save(out, "PNG")
+        return out.getvalue()
+    except Exception:
+        return data
 
 
 def _img_source(p):
@@ -261,15 +290,16 @@ def take_images(messages):
 
 
 class Vis:
-    """m5n_vis (the picture encoder on the CPU), kept up; a picture's rows cached by its bytes' hash (a conversation's next turn
-    sends the same picture again: no second encode)."""
+    """mg_vis (the picture encoder), kept up; a picture's rows cached by its bytes' hash (a conversation's next turn
+    sends the same picture again: no second encode). CPU mg_vis by default; --vis-gpu uses mg_vis-gpu on a third GPU (CUDA device 2)."""
 
     def __init__(self):
         self.lock = threading.Lock()
         self.p = None
         self.dir = tempfile.mkdtemp(prefix="m5n-vis-", dir="/dev/shm" if os.path.isdir("/dev/shm") else None)
         self.cache = {}   # sha -> (path, n, post ids); insertion order = age
-        self.exe = A.vis or os.path.join(os.path.dirname(os.path.abspath(A.tok)), "m5n_vis")
+        self.exe = A.vis or os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "mg_vis-gpu" if A.vis_gpu else "mg_vis")
 
     def encode(self, data):
         sha = hashlib.sha256(data).hexdigest()
@@ -278,22 +308,28 @@ class Vis:
                 self.cache[sha] = self.cache.pop(sha)
                 return sha, self.cache[sha]
             if self.p is None or self.p.poll() is not None:
-                self.p = subprocess.Popen([self.exe, "--model", A.model, "--mmproj", A.mmproj, "--threads", str(A.vis_threads),
-                                           "--max-tokens", str(A.vis_max_tokens)],
-                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=dict(os.environ, CUDA_VISIBLE_DEVICES=""))
+                cmd = [self.exe, "--model", A.model, "--mmproj", A.mmproj, "--threads", str(A.vis_threads),
+                       "--max-tokens", str(A.vis_max_tokens)]
+                if A.vis_gpu:
+                    cmd.append("--gpu")
+                self.p = subprocess.Popen(cmd,
+                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                          env=dict(os.environ, CUDA_VISIBLE_DEVICES="2" if A.vis_gpu else ""))
                 if not self.p.stdout.readline().startswith(b"ready"):
-                    raise RuntimeError("m5n_vis did not start")
+                    raise RuntimeError("mg_vis did not start")
             pic = os.path.join(self.dir, sha + ".img")
             rows = os.path.join(self.dir, sha + ".sve")
             with open(pic, "wb") as f:
-                f.write(data)
+                f.write(_as_stb_friendly(data))
             self.p.stdin.write(f"{rows}\t{pic}\n".encode())
             self.p.stdin.flush()
             ans = self.p.stdout.readline().decode("utf-8", "replace").split()
             os.unlink(pic)
             if not ans or ans[0] != "ok":
-                raise RuntimeError("m5n_vis: " + " ".join(ans[1:12]))
-            ent = (rows, int(ans[1]), [int(x) for x in ans[3:]])
+                raise RuntimeError("mg_vis: " + " ".join(ans[1:12]))
+            # ok N MS NPRE PRE... POST... : the tokens mtmd puts before and after the picture
+            npre = int(ans[3])
+            ent = (rows, int(ans[1]), [int(x) for x in ans[4:4 + npre]], [int(x) for x in ans[4 + npre:]])
             print(f"mg_server: a picture, {ent[1]} rows in {ans[2]} ms", file=sys.stderr, flush=True)
             self.cache[sha] = ent
             while len(self.cache) > 32:
@@ -322,8 +358,8 @@ def prompt_ids(text, pics):
             if piece or j == 0:
                 ids += TOK.ids(piece, j == 0)
         else:
-            sha, (rows, n, post) = VIS.encode(pics[int(piece)])
-            ids += [IMG_PAD] * n + post
+            sha, (rows, n, pre, post) = VIS.encode(pics[int(piece)])
+            ids += pre + [IMG_PAD] * n + post
             files.append(rows)
             keys.append(sha[:16])
     emb = tempfile.NamedTemporaryFile(prefix="geni-", suffix=".sve", dir=VIS.dir, delete=False)
@@ -342,7 +378,7 @@ LOCK = threading.Lock()
 
 class Engine:
     def __init__(self):
-        cmd = [A.engine, "--serve", "--native", A.model, "--max-context", str(A.ctx)] + (["--vision"] if False else [])
+        cmd = [A.engine, "--serve", "--native", A.model, "--max-context", str(A.ctx)] + (["--vision"] if A.mmproj else [])
         if A.drafter:   # the DFlash 2 drafter (21 Dec): the same replies, faster
             cmd += ["--mtp", A.drafter, "--spec", "7"]
         print("mg_server: starting " + " ".join(cmd), file=sys.stderr, flush=True)
@@ -831,6 +867,8 @@ def _stop(*_):
     try:
         if ENGINE:
             ENGINE.p.terminate()
+        if VIS is not None and VIS.p:
+            VIS.p.terminate()
         if TOK.p:
             TOK.p.terminate()
     finally:
@@ -842,7 +880,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGINT, _stop)
     ENGINE = Engine()
     if A.mmproj:
-        raise SystemExit("mg_server: pictures are not wired to engine-mg yet (no --mmproj)")
+        VIS = Vis()   # the picture encoder, kept up beside the engine (its first encode starts it)
     threading.Thread(target=lambda: TOK.ids("", False), daemon=True).start()   # the tokenizer up before the first request
     srv = ThreadingHTTPServer((A.host, A.port), H)
     srv.daemon_threads = True

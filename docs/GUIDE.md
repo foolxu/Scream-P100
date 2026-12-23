@@ -1815,6 +1815,12 @@ none of them was measured on another machine.
 
   Inkling 2 Mini wrote 77-99 tok/s and read 680-920, Muse Glimmer 1.5 45-48 and 330-410, Mistral 5 Nano 58-61 and 200-300 (our
   70-72 and ~670 that day): without P2P, Nano's reading loses most.
+- **An AM4 desktop board (X370, Ryzen 5 2600), both cards on x8** (measured on a user's machine, #86, 22-23 Dec): 64 GB DDR4, two
+  P100-PCIE-16GB at 140 W, driver 580. q4e `6b94698` in the one-chat profile, `bench.py`: 150.1 tok/s fresh, edits 303 / 319, the
+  38.8k-token read at 1,877, writing after it 134.6. The new read of 23 Dec is worth 4-5 % there (7-10 % on our x16 links).
+  Muse Glimmer 1.5 with its drafter: 70 tok/s on a story and 106 on code (53 without drafts), reading 3k / 12k / 25k tokens at
+  435 / 430 / 413. A 220k-token read ran at 187 tok/s with one card at 79 °C, probably slowed down by heat: watch both cards'
+  temperature on long prompts.
 - **Three or four cards in one engine:** Strata's code has them; this port runs on two. A four-card
   build is an opt-in proof of concept (`build.sh --4x`, [POC-4X.md](POC-4X.md)).
 - **An older processor** (no AVX2, e.g. Sandy Bridge or Ivy Bridge Xeons): the engine and Strata's server need none, but

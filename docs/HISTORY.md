@@ -104,6 +104,40 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **23 Dec 2026 (evening):** 🖼️ **Muse Glimmer 1.5 reads pictures** (Neon-Pumpkin, #85). `mg_vis` runs llama.cpp's mtmd with the model's
+  mmproj, and the engine reads the rows like text (`GENI`, as `m5n` does).
+  - **Our check** (two P100 at 125 W, the drafter on, the encoder on 14 CPU threads): 672×448 is 384 rows in 36.9 s, 1600×900 is 1,008 rows
+    in 99.2 s. Shapes, colours, small print and the order of two pictures came back right as far as the replies went (the longest was cut at 900 tokens); a second question about a picture took 2.4 s.
+  - **Text** replies are the same before and after the pictures.
+  - **On a third card** (Neon-Pumpkin): 1,008 rows in about 3.7 s, with llama.cpp built with `GGML_CUDA_FORCE_CUBLAS`: the projector
+    overflows in FP16 on Pascal, and llama.cpp's BF16 accumulation alone does not cure it there (median cosine 0.90 against the CPU's rows,
+    0.999 with cuBLAS in F32).
+  - It needs llama.cpp `b4db4ebf8` or newer.
+- **23 Dec 2026 (night):** 🌀 **Mistral 5 Nano: up to 768k of context, and only a long conversation pays for it.** The K/V rows and indexer keys (10 KB a position on each card) used to be set aside at
+  load for the whole `-c`. Now their addresses lie inside the expert slots, and a slot gives up its experts only when the conversation reaches the rows under it; the warm experts among them move to slots
+  that held cold ones (1,089 halves in 25 ms before a 224k document), and a shorter conversation gives the slots back. The kernels do not change.
+    - 14 short tasks of 512 tokens at 125 W, two runs of the old build and four of the new: 96 tok/s at `-c 256k` before, **105** at `-c 768k` now (54 % of the experts in VRAM instead of 43 %), every token the same; also
+      with the rows growing 256 positions at a time. A conversation of five turns after 29,127 tokens: the same text, written 3-8 % faster.
+    - A 733,780-token document read in 12 min (1,016 tok/s), both hidden facts found, then 47 tok/s. `M5N_KVGROW=0` sets the context aside at load as before.
+- **23 Dec 2026 (evening):** 🌀 **Mistral 5 Nano: faster writing, drafts and next turns, the same bits.** At 125 W, against the build of the evening before: code (1,024 tokens, the builds in turn)
+  96 -> **104 tok/s** (the old one wrote 101 the evening before), a Python file rewritten through the server 108 -> 115, a question about quoting a document 99 -> 109, new code 98 -> 101, a story 106 -> 109; 33,577 tokens
+  read cold 1,490 -> **1,540 tok/s**, a 223,936-token document in 163 s (168). Eight whole replies (FP16 and FP32 reads), a conversation of five turns and the logits after 4,198 and 33,577 tokens are identical.
+    - **Writing.** The latent down projection runs beside the router instead of behind it, and GDP's step loads its state four floats an instruction.
+    - **Draft windows.** The picks in VRAM run inside the window's graph, as they do for one token, and missing experts read their DOWN half straight from RAM: 2 / 3 / 4 tokens 15.1 / 18.4 / 21.2 -> 12.7 / 15.9 / 18.7 ms.
+    - **After a read** every MoE block keeps its most used experts in VRAM (`M5N_RKEEP`). Before, only the last ~11 blocks had theirs. The first 64 tokens after 33,577 are written at 70 instead of 55 tok/s (77 with the changes above), a next turn of 1,046 tokens is read at 836 instead of 649.
+    - **Reading.** `k_hg3`, the FP16 product with operands that never share a register bank, and `tools/sassfix.py` (engine-mg's) behind ptxas.
+    - Off by default: `M5N_GDPB=1`, GDP 8 tokens at a time, another 1.5 % at 33k with other last bits. Tried and dropped: the products before an exchange sending their rows themselves (105 -> 95 tok/s:
+      8-byte packets over PCIe), and a missing expert's UP half read from RAM (105.6 -> 102). Details in [engine-m5n/README.md](../engine-m5n/README.md#how-it-works).
+- **23 Dec 2026:** 🚀 **q4e reads prompts 7-10 % faster at the same 125 W.** The read's f16 products go through `k_gemm3`, the kernel
+  engine-mg made out of q4e's: weights decoded with one fused multiply-add from f16 subnormals, tiles of 128 x 128 for the big
+  matrices, and `tools/sassfix.py` behind ptxas for the register banks. 36,406 tokens through the server 1,904 -> **2,060 tok/s**,
+  137,446 tokens in 67.4 s (73.7); with the opt-in `Q4E_READ_POWER=185` 2,252 -> **2,406 tok/s**. One chat (`profile-one.json`) reads 36k
+  at 2,067 at 125 W, the four-chat config at 1,917 (17 Dec: 1,857 and 1,761). The sums' last bits change: against the exact read the KL
+  divergence is smaller than before (median 0.0013, was 0.0030), and all 120 codes hidden in 103k and 112k tokens come back.
+  Writing runs the same code; the test replies, some of them worded differently now, average 153 tok/s (156). `Q4E_PF_G3=0` gives the old bits.
+  Tried and left out: f16 sums over 128 columns (+1 %, farther from the exact read), bigger expert tiles (+11 % alone, nothing in
+  the engine), wider tiles for the f32 router (slower). Fixed: `Q4E_READ_POWER` missed a long read that began while the limit was
+  going back. Details in [docs/Q4E.md](Q4E.md#a-faster-product-for-reading-23-dec-2026).
 - **22 Dec 2026 (night):** 🔆 **Muse Glimmer 1.5 reads 5 % faster.** At 125 W, the builds in turn: 3,635 tokens 414-423 -> 433-440 tok/s,
   32,715 tokens 379 -> 401. Through the server with the opt-in 185 W while reading: 4,043 tokens 460 -> 486, 30,543 tokens 428 -> 455,
   98,353 tokens 376 -> 405.

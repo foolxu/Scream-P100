@@ -411,6 +411,7 @@ static CardPool g_pool;
 
 struct Engine {
     Model& M;
+    std::vector<q4e::Image> imgs;   // the current request's pictures (GENI): a token >= q4e::IMAGE_TOK takes its row from here (22 Dec)
     float* hemb = nullptr;   // page-locked: the chunk's embeddings
     float* hlog = nullptr;   // page-locked: both halves of the logits
     float* hfeat = nullptr;  // page-locked, --feat only: [5 taps][T][N] of the last chunk
@@ -422,10 +423,22 @@ struct Engine {
         for (int c = 0; c < NC; ++c) CK(cudaHostAlloc((void**) &am[c], 8 * WMAX, cudaHostAllocPortable));
         setup_cfg();
     }
-    void set_emb(const int* toks, int T) {
+    void set_emb(const int* toks, int T, int pos0 = 0) {
         for (int t = 0; t < T; ++t) {
+            float* d = hemb + (size_t) t * N;
+            if (toks[t] >= q4e::IMAGE_TOK) {   // a picture cell: the encoder's row for this absolute position
+                const int pos = pos0 + t;
+                bool hit = false;
+                for (const q4e::Image& im : imgs)
+                    if (pos >= im.cell && pos < im.cell + im.n && im.rows) {
+                        std::memcpy(d, im.rows + (size_t) (pos - im.cell) * N, (size_t) N * 4);
+                        hit = true; break;
+                    }
+                if (!hit) throw std::runtime_error("mg: picture cell at " + std::to_string(pos) + " without its row");
+                continue;
+            }
             if (toks[t] < 0 || toks[t] >= VOCAB) throw std::runtime_error("mg: token " + std::to_string(toks[t]) + " outside the vocabulary");
-            deq_q4k_row(M.embd + (size_t) toks[t] * NBN * QB, NBN, hemb + (size_t) t * N);
+            deq_q4k_row(M.embd + (size_t) toks[t] * NBN * QB, NBN, d);
         }
     }
     struct MvCfg {
@@ -621,7 +634,7 @@ struct Engine {
     void runw(const int* toks, int T, int pos0, int* next, std::FILE* flog = nullptr) {
         if (T < 1 || T > WMAX) throw std::runtime_error("mg: a window of " + std::to_string(T) + " tokens");
         if (pos0 + T > M.ctx) throw std::runtime_error("mg: the context (" + std::to_string(M.ctx) + ") is full");
-        set_emb(toks, T);
+        set_emb(toks, T, pos0);
         g_pool.both([&](int c) { window(c, pos0, T); });
         for (int t = 0; t < T; ++t) {
             int i0, i1;
@@ -914,7 +927,7 @@ struct Engine {
             runw(toks, 1, pos0, &nx, dump_lo >= 0 ? flog : nullptr);
             return nx;
         }
-        set_emb(toks, T);
+        set_emb(toks, T, pos0);
         const int need = dump_lo >= 0 ? std::max(0, dump_lo) : final ? T - 1 : T;
         g_pool.both([&](int c) { forward(c, pos0, T, need); });
         if (need >= T) return -1;
@@ -1016,6 +1029,9 @@ struct MgServe : q4e::ServeEngine {
     }
     MgServe(Model& m, Engine& e, Drafter* d = nullptr) : M(m), E(e), hl((size_t) VOCAB), dr(d), pk(m, d) {}
     int vocab() const override { return VOCAB; }
+    int image_pad() const override { return 202047; }   // < |reserved_special_token_2047|>: never emitted for text; GENI runs of it are picture cells
+    int image_width() const override { return N; }
+    void set_images(const std::vector<q4e::Image>& images) override { E.imgs = images; }
     int max_context() const override { return M.ctx; }
     bool is_eos(int t) const override { return t == 200001 || t == 200008; }   // <|end_of_text|>, <|eot|> (not <|eom|>: a message's end)
     int max_window() const override { return g_il ? WMAX : 1; }

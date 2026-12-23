@@ -51,7 +51,7 @@ Our own CUDA engine for Meta's Muse Glimmer 1.5 on two P100 16 GB cards (sm_60),
   - writing uses other kernels (`k_lr`, `k_wattn`), so its last bits differ; the KL against llama.cpp is the same (0.0013);
   - with drafts and without them, 20 of 20 greedy replies are the same tokens (28 of 28 others the same as the first drafter build's),
     and a token's logits are the same in a window of 1, 2, 3, 5 or 8 at depths of 300, 2,200 and 5,000 tokens.
-- **Not yet:** pictures (the mmproj).
+- **Pictures (22 Dec 2026, live-verified):** `--mmproj` encodes images on the CPU by llama.cpp's mtmd (`serve/mg_vis`, Glimmer's 50-layer projector) and the engine reads the rows as `GENI`; `MG_VIS_MAX_TOKENS` (1024) caps a picture's rows, at about 112 ms a row on 14 cores. A 1600×900 photo and a 64×64 PNG both answered correctly through the live server, with the second turn reusing the cached image prefix. `--vis-gpu` (or `MG_VIS_GPU`) encodes on a third GPU (CUDA device 2) instead, with `mg_vis-gpu` built from a separate CUDA sm_60 llama.cpp (`build/llama-cuda60/`, CPU build untouched, `GGML_CUDA_FORCE_CUBLAS=ON` so cuBLAS computes in F32: Pascal's fp16 path overflows this projector's q8_0 down-projection): the 1008-row photo takes ~3.7 s instead of ~113 s and about 2.2 GiB on that card alone; CPU stays the default. JPEGs are re-encoded as PNG first (`_as_stb_friendly`): stb_image rejects some progressive JPEGs and mtmd's ffmpeg fallback then drops the still. Pillow is used for the re-encode; without it JPEGs pass through unchanged and some progressive JPEGs may fail. The llama.cpp build must be `b4db4ebf8` or newer (the Glimmer projector arrived in ggml-org/llama.cpp#35153; engine-m5n's `b8cf501a3` is too old and stops with `unknown projector type: muse-glimmer-1.5`); `7e9975545` tested. On our two P100s at 125 W, with 14 CPU threads: 384 rows in 37 s, 1,008 rows in 99 s, and a second question about the same picture in 2.4 s.
 
 ## Layout on the cards
 
@@ -240,6 +240,13 @@ python3 serve/test_chat.py http://127.0.0.1:8080      # a question, a stream, th
 python3 serve/test_long.py http://127.0.0.1:8080 DOC  # a document and a question on it
 ```
 
+Pictures need the model's mmproj and `mg_vis`, built against llama.cpp `b4db4ebf8` or newer:
+
+```
+MG_VIS_LLAMA=/path/to/llama.cpp serve/build_mg_vis.sh        # a llama.cpp built with shared libraries in build/bin
+serve/run_server.sh ... --mmproj mmproj-Muse-Glimmer-1.5-30B-INT4.gguf
+```
+
 Through the server:
 
 - six replies of 400 tokens, greedy and sampled: 76-110 tok/s with the drafter, 53-54 without it, the same text (125 W);
@@ -337,3 +344,4 @@ Other switches:
 - The drafter is Meta's DFlash 2; its math follows llama.cpp's `dflash.cpp` and `dflash2.cpp`, and its attention and top-16 come from our
   engine-inkling2.
 - The split-card exchange, the server and the tokenizer come from engine-m5n; the GGUF reader comes from the Hy4 / q4e engines.
+- Pictures (`serve/mg_vis.cpp`, `--mmproj`) are Neon-Pumpkin's work (#85), on llama.cpp's mtmd.

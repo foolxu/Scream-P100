@@ -21,6 +21,6 @@ m = res["choices"][0]["message"]
 print(f"=== 1: {dt:.1f} s, timings {json.dumps(res.get('timings'))}")
 print("content:", (m.get("content") or "")[:900])
 msgs += [{"role": "assistant", "content": m.get("content") or ""}, {"role": "user", "content": "What is in the picture? Answer in one sentence."}]
-res, dt = post({"messages": msgs, "max_tokens": 300, "temperature": 0, "reasoning_effort": "low"})
+res, dt = post({"messages": msgs, "max_tokens": 600, "temperature": 0, "reasoning_effort": "low"})  # 300 ate by reasoning_content on mg (23 Dec); 600 is safe
 print(f"=== 2: {dt:.1f} s, timings {json.dumps(res.get('timings'))}")
 print("content:", (res["choices"][0]["message"].get("content") or "")[:600])

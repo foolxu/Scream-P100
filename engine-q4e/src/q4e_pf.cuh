@@ -1494,7 +1494,8 @@ __global__ void __launch_bounds__(256) k_pf_idx_score(const float* __restrict__ 
             for (int e = tid; e < NB * 8; e += 256) {
                 const int row = e >> 3, c4 = e & 7;
                 const int j = min(j0 + row, nvt - 1);
-                ks[row][c4] = ldh4(Kpool + (size_t) j * IDX_D + d0 + 4 * c4);
+                const float4 v = ldh4(Kpool + (size_t) j * IDX_D + d0 + 4 * c4);
+                ks[row][c4] = make_float4(v.y, v.z, v.w, v.x);   // a quarter turn: q's and k's value of a dim in different register banks
             }
             __syncthreads();
 #pragma unroll
@@ -1507,7 +1508,7 @@ __global__ void __launch_bounds__(256) k_pf_idx_score(const float* __restrict__ 
 #pragma unroll
                 for (int i = 0; i < 4; ++i)
 #pragma unroll
-                    for (int j = 0; j < JB; ++j) acc[i][j] += qq[i].x * kk[j].x + qq[i].y * kk[j].y + qq[i].z * kk[j].z + qq[i].w * kk[j].w;
+                    for (int j = 0; j < JB; ++j) acc[i][j] += qq[i].x * kk[j].w + qq[i].y * kk[j].x + qq[i].z * kk[j].y + qq[i].w * kk[j].z;
             }
         }
 #pragma unroll
@@ -1993,12 +1994,15 @@ __global__ void __launch_bounds__(64, 4) k_pf_qsa2(const float* __restrict__ qkv
             raw[r] = *(const uint4*) (rp + 8 * lane);
         }
     };
+    // a quarter turn (23 Dec): a 128-bit load puts .x .. .w in register banks 0 .. 3, so q's and a key's value of one dim would share a
+    // bank (Pascal: a cycle more a product). buf holds dims 4 i + 1, 2, 3, 0 in .x .. .w
+    auto turn = [](const float4& v) { return make_float4(v.y, v.z, v.w, v.x); };
     auto store = [&]() {   // lane: dims 8 lane .. 8 lane + 7 = slice lane / 4, its float4s 2 (lane & 3) and + 1
         const int d0 = lane >> 2, i0 = 2 * (lane & 3);
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
-            buf[4 * w + r][8 * d0 + ((i0 + d0) & 7)] = h4f(make_uint2(raw[r].x, raw[r].y));
-            buf[4 * w + r][8 * d0 + ((i0 + 1 + d0) & 7)] = h4f(make_uint2(raw[r].z, raw[r].w));
+            buf[4 * w + r][8 * d0 + ((i0 + d0) & 7)] = turn(h4f(make_uint2(raw[r].x, raw[r].y)));
+            buf[4 * w + r][8 * d0 + ((i0 + 1 + d0) & 7)] = turn(h4f(make_uint2(raw[r].z, raw[r].w)));
         }
     };
     const int vq = 8 * (tid >> 3) + (((tid & 7) + (tid >> 3)) & 7);   // dims 4 tid .. 4 tid + 3 in a row of buf
@@ -2027,14 +2031,14 @@ __global__ void __launch_bounds__(64, 4) k_pf_qsa2(const float* __restrict__ qkv
 #pragma unroll
                 for (int h = 0; h < 4; ++h) {
                     const float4 q4 = qr[h][i];
-                    sc[0][h] += q4.x * k0.x;
-                    sc[0][h] += q4.y * k0.y;
-                    sc[0][h] += q4.z * k0.z;
-                    sc[0][h] += q4.w * k0.w;
-                    sc[1][h] += q4.x * k1.x;
-                    sc[1][h] += q4.y * k1.y;
-                    sc[1][h] += q4.z * k1.z;
-                    sc[1][h] += q4.w * k1.w;
+                    sc[0][h] += q4.x * k0.w;
+                    sc[0][h] += q4.y * k0.x;
+                    sc[0][h] += q4.z * k0.y;
+                    sc[0][h] += q4.w * k0.z;
+                    sc[1][h] += q4.x * k1.w;
+                    sc[1][h] += q4.y * k1.x;
+                    sc[1][h] += q4.z * k1.y;
+                    sc[1][h] += q4.w * k1.z;
                 }
             }
 #pragma unroll
@@ -2100,10 +2104,10 @@ __global__ void __launch_bounds__(64, 4) k_pf_qsa2(const float* __restrict__ qkv
                 const float e[8] = {e0.x, e0.y, e0.z, e0.w, e1.x, e1.y, e1.z, e1.w};
 #pragma unroll
                 for (int h = 0; h < 8; ++h) {
-                    acc[h][0] += e[h] * v.x;
-                    acc[h][1] += e[h] * v.y;
-                    acc[h][2] += e[h] * v.z;
-                    acc[h][3] += e[h] * v.w;
+                    acc[h][0] += e[h] * v.w;
+                    acc[h][1] += e[h] * v.x;
+                    acc[h][2] += e[h] * v.y;
+                    acc[h][3] += e[h] * v.z;
                 }
             };
             if (8 * k + 8 <= cjn) {
