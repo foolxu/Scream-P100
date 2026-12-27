@@ -143,6 +143,28 @@ inline void q8_block(const float* x, int8_t* q, uint16_t* s) {
     for (int i = 0; i < 32; ++i) q[i] = (int8_t) std::lround(x[i] * id);
 }
 
+// n / 32 blocks of a Q5_K row from column c0 on (a multiple of 32) at 6 bits a weight: a block's nibbles (16 B: byte 4 (i / 8) + i % 4 has weight i in its low half if
+// i % 8 < 4, else in its high one), its fifth bits (byte i % 4, bit i / 4) and its step and minimum multiplied out, two f16
+inline void q5_row(const uint8_t* row, int c0, int n, uint8_t* nib, uint32_t* hi, uint32_t* sm) {
+    for (int b = 0; b < n / 32; ++b) {
+        const int c = c0 / 32 + b, j = c & 7;
+        const uint8_t *p = row + (size_t) (c >> 3) * 176, *qh = p + 16, *q = p + 48 + (j >> 1) * 32;
+        uint16_t d[2];
+        std::memcpy(d, p, 4);
+        uint8_t ls, lm;
+        scale_min_k4(j, p + 4, ls, lm);
+        sm[b] = (uint32_t) f2h(h2f(d[0]) * (float) ls) | (uint32_t) f2h(h2f(d[1]) * (float) lm) << 16;
+        uint8_t* o = nib + (size_t) b * 16;
+        std::memset(o, 0, 16);
+        uint32_t h = 0;
+        for (int i = 0; i < 32; ++i) {
+            o[i / 8 * 4 + (i & 3)] |= (uint8_t) ((j & 1 ? q[i] >> 4 : q[i] & 15) << (i & 4));
+            h |= (uint32_t) ((qh[i] >> j) & 1) << (8 * (i & 3) + i / 4);
+        }
+        hi[b] = h;
+    }
+}
+
 #ifdef DS41
 // ------------------------------------------------------------------ expert halves of V4.1: 1152 of the 2304 hidden units a card, so down's rows are cut inside a
 // superblock of 256 columns. A row is units of 32 columns; every field of a matrix lies apart, its superblocks' f16 steps last:

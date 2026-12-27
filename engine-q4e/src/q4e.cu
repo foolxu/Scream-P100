@@ -828,6 +828,31 @@ std::vector<uint8_t> repack_iq3s(const std::vector<uint8_t>& in) {
     }
     return out;
 }
+// IQ3_XXS superblocks (98 bytes: d | qs[64] | 8 x (4 x 7-bit sign index, 4-bit scale)) as IQ3_S rows: signs expanded to bytes
+// (ggml's ksigns_iq2xs), scale nibbles as IQ3_S's 1 + 2 sc, times 1/4 in the kernels (ggml's d (0.5 + sc) 0.5), qh 0, pad bit 0 = 1: the
+// kernels read the grid rows 512 + qs (iq3xxs_grid, q4e_iq.cuh)
+std::vector<uint8_t> repack_iq3xxs(const std::vector<uint8_t>& in) {
+    if (in.size() % 98) throw std::runtime_error("q4e: IQ3_XXS bytes not whole superblocks");
+    const size_t n = in.size() / 98;
+    std::vector<uint8_t> out(n * IQ3S_SB, 0);
+    for (size_t i = 0; i < n; ++i) {
+        const uint8_t* s = in.data() + 98 * i;
+        uint8_t* d = out.data() + IQ3S_SB * i;
+        std::memcpy(d + IQ3S_QS, s + 2, 64);
+        for (int ib = 0; ib < 8; ++ib) {
+            uint32_t a;
+            std::memcpy(&a, s + 66 + 4 * ib, 4);
+            d[IQ3S_SC + (ib >> 1)] |= (uint8_t) ((a >> 28) << (4 * (ib & 1)));
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t k = (a >> (7 * l)) & 127u;
+                d[IQ3S_SG + 4 * ib + l] = (uint8_t) (k | ((__builtin_popcount(k) & 1) << 7));
+            }
+        }
+        std::memcpy(d + IQ3S_D, s, 2);   // d as is: the kernels' f32 factor 1/4 for the pad's mark (d / 4 would be an f16 subnormal)
+        d[IQ3S_D + 2] = 1;
+    }
+    return out;
+}
 // the gate/up experts' types: the K-quants, and IQ3_S / IQ4_XS (Unsloth's UD-Q3_K_XL, 12 Dec 2026)
 template <class F>
 void dispatch_exp(int type, F&& f) {
@@ -845,6 +870,8 @@ void dispatch_exp(int type, F&& f) {
 template <class F>
 void dispatch_dn(int type, F&& f) {
     if (type == T_Q6_KX) f(std::integral_constant<int, T_Q6_KX>{});
+    else if (type == T_IQ3_S) f(std::integral_constant<int, T_IQ3_S>{});   // UD-Q2_K_XL's down experts (the generic kernels)
+    else if (type == T_IQ4_XS) f(std::integral_constant<int, T_IQ4_XS>{});
     else dispatch(type, f);
 }
 // rows a warp so that a matrix takes about 160 blocks of 8 warps (the vector is staged once a block)
@@ -1154,7 +1181,7 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
         const GTensor& ge = g.t(blk(il, "ffn_gate_exps.weight"));
         const GTensor& ue = g.t(blk(il, "ffn_up_exps.weight"));
         const GTensor& de = g.t(blk(il, "ffn_down_exps.weight"));
-        L.gu_type = (int) ge.type;
+        L.gu_type = ge.type == G_IQ3_XXS ? (int) T_IQ3_S : (int) ge.type;   // UD-Q2_K_XL: IQ3_XXS rows run as IQ3_S's (repack_iq3xxs)
         if (ue.type != ge.type) throw std::runtime_error("gate and up experts of different types");
         // Q6_K gate/up (UD-Q5_K_XL: 8 layers): superblocks padded to Q6K_SB like down's, as every expert kernel reads them; IQ3_S
         // (UD-Q3_K_XL) moved into 112-byte superblocks (repack_iq3s)
@@ -1171,7 +1198,7 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
         L.d_type = (int) de.type;
 #endif
         if (L.d_type == T_Q6_K && q6x_on()) L.d_type = T_Q6_KX;
-        L.d_rb = L.d_type == T_Q6_KX ? Q6X_SB : L.d_type == T_Q6_K ? Q6K_SB : row_bytes(L.d_type, FFH);
+        L.d_rb = L.d_type == T_Q6_KX ? Q6X_SB : L.d_type == T_Q6_K ? Q6K_SB : L.d_type == T_IQ3_S ? (size_t) (FFH / 256) * IQ3S_SB : row_bytes(L.d_type, FFH);
         L.d_eb = L.d_type == T_Q6_KX ? (size_t) N * 210 : L.d_rb * N;
         std::vector<uint8_t> gb, ub, db;
         gb.reserve(L.gu_eb * NEXP);
@@ -1197,12 +1224,14 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
         const float g3d = pf::g3_max_kq(L.d_type, db.data(), db.size());
         if (L.gu_type == T_Q6_K) gb = pad_q6k(gb), ub = pad_q6k(ub);
         if (L.gu_type == T_Q6_KX) gb = q6x_rows(gb, N / 256), ub = q6x_rows(ub, N / 256);
-        if (L.gu_type == T_IQ3_S) gb = repack_iq3s(gb), ub = repack_iq3s(ub);
+        if (ge.type == G_IQ3_XXS) gb = repack_iq3xxs(gb), ub = repack_iq3xxs(ub);
+        else if (L.gu_type == T_IQ3_S) gb = repack_iq3s(gb), ub = repack_iq3s(ub);
         L.gate_e = upload(gb.data(), gb.size());
         L.up_e = upload(ub.data(), ub.size());
         pf::g3_add(L.gate_e, g3u, pf::g3_lim(L.gu_type));
         if (L.d_type == T_Q6_K) db = pad_q6k(db);
         if (L.d_type == T_Q6_KX) db = q6x_down(db, N);
+        if (L.d_type == T_IQ3_S) db = repack_iq3s(db);
         L.down_e = upload(db.data(), db.size());
         pf::g3_add(L.down_e, g3d, pf::g3_lim(L.d_type));
     }
@@ -3351,7 +3380,7 @@ struct Engine {
             }
             if (!skip("moe")) dispatch_dn(L.d_type, [&](auto ty) {
                 constexpr int TY = decltype(ty)::value;
-                if constexpr (TY == T_Q4_K || TY == T_Q5_K || q6t(TY)) {
+                if constexpr (TY == T_Q4_K || TY == T_Q5_K || q6t(TY) || TY == T_IQ3_S || TY == T_IQ4_XS) {   // IQ: UD-Q2_K_XL's down experts
                     // Q4E_ON=dwave (7 Dec, P1b): windows of Q4E_MOEWAVE_T (7) and more cap the row groups to the blocks that fit at once,
                     // as k_w_moe_gu3's (each block loops over its groups: no second wave)
                     auto dgy = [&](auto kern) {
@@ -3610,10 +3639,21 @@ struct Engine {
     // recurrent states the checkpoint holds), so the same prompt sent again reads only its last token
     // soft (17 Dec): a conversation the next prompt goes on from up to 90 % or more of it (a turn cut at the thinking budget and sent
     // again with a wrap-up, a tool call written again): parked only into room older forms of it leave, never at another's cost
-    void park_slot(int s, bool at_ckpt = false, bool soft = false) {
+    // whole: parked whole whatever the checkpoint (read_through_slot0 looks it up again by all its tokens)
+    void park_slot(int s, bool at_ckpt = false, bool soft = false, bool whole = false) {
         const long guard = park_guard;   // (one park_slot only, whatever it does)
         park_guard = -1;
         static const int pmin = std::getenv("Q4E_PARK_MIN") ? std::atoi(std::getenv("Q4E_PARK_MIN")) : 256;
+        // a read prompt (23 Dec): slot 0 parked right after a prompt read, before a token was written (its checkpoint is the
+        // prompt's last token but one), is parked as at_ckpt: the same prompt comes back when its request lost slot 0 to another
+        // conversation between the read and the first token (a BGEN refused, the request tried again).
+        // Parked whole, it was as long as the prompt, and park_find's "n - 1 tokens at most" passed it over: 234,341 tokens read
+        // again whole, 130 s, with the conversation in the pool. It keeps the usual parking's right to throw out the oldest (a
+        // whole conversation's, not a prompt park's), and it is a whole conversation's park in the pool too: when the reply is
+        // parked whole after it, it goes as an older form of that, not the oldest other conversation. Q4E_PARK_READ_CKPT=0: as before
+        static const bool rck = [] { const char* e = std::getenv("Q4E_PARK_READ_CKPT"); return !(e && std::string(e) == "0"); }();
+        const bool read_ck = rck && !whole && !at_ckpt && s == 0 && ck_pos > 0 && ck_pos + 1 == (int) hist.size() && !k[0].slots.empty();
+        if (read_ck) at_ckpt = true;
         if (at_ckpt && (s != 0 || ck_pos < 0 || ck_pos > (int) hist.size())) return;
         const std::vector<int> h(slot_hist(s).begin(), slot_hist(s).begin() + (at_ckpt ? ck_pos : (long) slot_hist(s).size()));
         const int npos = (int) h.size();
@@ -3671,7 +3711,7 @@ struct Engine {
             // with a small pool, the prompt park of the turn a swap had brought in threw out the conversation the swap had just
             // parked, and that agent's next turn was read whole (Q4E_PARK_PROMPT_EVICT=1: as before)
             static const bool pevict = [] { const char* e = std::getenv("Q4E_PARK_PROMPT_EVICT"); return e && std::string(e) == "1"; }();
-            if (o < 0 && ((!at_ckpt && !soft) || pevict)) o = pick(false);
+            if (o < 0 && (((!at_ckpt || read_ck) && !soft) || pevict)) o = pick(false);
             if (o < 0) break;
             std::fprintf(stderr, "q4e: parked conversation of %zu tokens thrown out (%s)\n", park[(size_t) o].toks.size(),
                          family(park[(size_t) o]) ? "an older form of the one parked now" : "the oldest");
@@ -3680,7 +3720,7 @@ struct Engine {
         }
         if (off == SIZE_MAX) return;
         Parked p;
-        p.toks = h, p.geo = geo_upto(s, npos), p.off = off, p.bytes = bytes, p.used = ++park_clock, p.prompt = at_ckpt;
+        p.toks = h, p.geo = geo_upto(s, npos), p.off = off, p.bytes = bytes, p.used = ++park_clock, p.prompt = at_ckpt && !read_ck;
         for (auto& kc : k) {
             CK(cudaSetDevice(kc.dev));
             p.h[kc.c] = park_pool[kc.c] + off;
@@ -3887,7 +3927,7 @@ struct Engine {
     void capture_multi() {
         Acc acc{t_cap, n_cap};
         for (int m = 0; m < 2; ++m) {
-            if (m && !k[0].dout.d) break;   // no drafter
+            if (m && !k[0].dout.d && !k[0].dout.q8) break;   // no drafter (its head: rows of Q6_K, or Q8_0 as in UD-Q4_K_M and UD-Q5_K_XL)
             for (int T = 1; T <= TS; ++T) {
                 s_T = T, s_multi = 1, s_long = true, s_mpos = m;
                 for (auto& kc : k) {
@@ -4936,7 +4976,7 @@ class Served : public ServeEngine {
         const int q = owner[0];
         const std::vector<int> mine = en.hist;
         if (en.park_bytes(0, (int) mine.size()) > Engine::park_cap() / 2) return -2;   // (the prompt's own parking needs room too)
-        en.park_slot(0);
+        en.park_slot(0, false, false, true);   // whole: park_exact below needs all its tokens
         int pa = en.park_exact(mine);
         if (pa < 0) return -2;
         en.park_pin(pa, true);

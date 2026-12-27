@@ -140,8 +140,8 @@ __device__ __forceinline__ void iq_dec(const Raw& r, int j, int h, uint4* out) {
     } else {   // IQ3_S
         __half_raw dr;
         dr.x = (unsigned short) (r.b.w & 0xFFFFu);
-        const float d = __half2float(__half(dr));
-        const uint32_t scb = (r.b.z >> (8 * j)) & 0xFFu;
+        const uint32_t scb = (r.b.z >> (8 * j)) & 0xFFu, fl = (r.b.w >> 7) & 512u;
+        const float d = __half2float(__half(dr)) * (fl ? 0.25f : 1.f);   // IQ3_XXS rows: pad bit 0 (q4e_iq.cuh)
         const uint32_t qhw = j < 2 ? r.b.x : r.b.y;
         const uint32_t qsw[4] = {r.a.x, r.a.y, r.a.z, r.a.w};
 #pragma unroll
@@ -152,8 +152,8 @@ __device__ __forceinline__ void iq_dec(const Raw& r, int j, int h, uint4* out) {
 #pragma unroll
             for (int lp = 0; lp < 2; ++lp) {
                 const int l = 2 * h + lp;
-                const uint32_t g1 = iq3_grid(((w >> (16 * lp)) & 0xFFu) | ((qh << (8 - 2 * l)) & 256u));
-                const uint32_t g2 = iq3_grid(((w >> (16 * lp + 8)) & 0xFFu) | ((qh << (7 - 2 * l)) & 256u));
+                const uint32_t g1 = iq3_grid(((w >> (16 * lp)) & 0xFFu) | ((qh << (8 - 2 * l)) & 256u) | fl);
+                const uint32_t g2 = iq3_grid(((w >> (16 * lp + 8)) & 0xFFu) | ((qh << (7 - 2 * l)) & 256u) | fl);
                 const uint32_t sb = (sw >> (8 * l)) & 0xFFu;
                 const uint32_t v1 = iq3_signed(g1, sb), v2 = iq3_signed(g2, sb >> 4);
                 out[2 * i + lp] = make_uint4(cv(v1, dd, 0x4140u), cv(v1, dd, 0x4342u), cv(v2, dd, 0x4140u), cv(v2, dd, 0x4342u));

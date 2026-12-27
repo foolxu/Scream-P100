@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # test_engine.py (22 Dec 2026): ds4 --serve over its line protocol, token ids only (no tokenizer): a reply twice, the next turn, a change
-# far back, one just before the end, prompt-lookup drafts against none, a sampled reply twice with one seed, STOP, an over-long prompt.
+# far back, one just before the end, a conversation that others interrupt, prompt-lookup drafts against none, a sampled reply twice with one seed, STOP,
+# an over-long prompt.
 #   python3 test_engine.py ENGINE MODEL.gguf TOKENS.bin [CTX] [N prompt tokens]     (DS4_* as the engine takes them)
 import os, struct, subprocess, sys, time
 eng, model, tokf = sys.argv[1:4]
@@ -9,9 +10,11 @@ raw = open(tokf, "rb").read()
 ids = list(struct.unpack(f"<{len(raw) // 4}i", raw))
 ids = ids[:int(sys.argv[5])] if len(sys.argv) > 5 else ids
 p = subprocess.Popen([eng, "--serve", "--native", model, "--max-context", str(ctx), "--lookup", "3"] + (["--spec", os.environ.get("DS4_SPEC", "1")] if os.environ.get("DS4_MTP") else []), stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+parks = False
 while True:
     l = p.stdout.readline()
     if not l: sys.exit("the engine ended")
+    if l.startswith("INFO"): parks = " conversation_cache_mib=0 " not in l + " "
     if l.startswith("READY"): break
 bad = 0
 def gen(q, n, kv="", stop_at=0):
@@ -39,6 +42,13 @@ q2 = ids[:-2] + [7, 8, 9]
 e, k, d = gen(q2, 8); check("a change 2 tokens before the prompt's end", k == len(ids) - 2, f"kept {k}")
 f, k, d = gen(ids[:40] + ids[60:], 8); check("a change far back", k <= 40, f"kept {k}")
 b, k, d = gen(ids, 24); check("the first prompt after all that", b == a, f"kept {k}, same {same(a, b)}/24")
+if parks and len(ids) >= 2 * int(os.environ.get("DS4_PARK_MIN", 512)):   # two texts in turns, each against the same turn from the same copy without the other one
+    other = ids[len(ids) // 2:] + ids[:len(ids) // 2]
+    q = ids + b + ids[5:25]; gen(ids, 1); c1, k1, d = gen(q, 24); gen(ids, 1)
+    o, k, d = gen(other, 24); check("another text", k == 0, f"kept {k}"); o, k, d = gen(other, 24); gen(ids[7:40], 2)
+    c2, k2, d = gen(q, 24); check("back to the first: nothing of it is read again", c2 == c1 and k2 == k1 >= len(ids) - 1, f"kept {k2} of {len(q)}, same {same(c1, c2)}/24")
+    e, k, d = gen(other, 24); check("and to the other one", e == o and k >= len(ids) - 1, f"kept {k}, same {same(o, e)}/24")
+    gen(ids[7:40], 2); e, k, d = gen(ids[:-2] + [7, 8, 9], 8); check("a change 2 tokens before a parked prompt's end", k == len(ids) - 2, f"kept {k}")
 rep = (ids[:30] * 6)[:170]
 g, k, d = gen(rep, 40); check("a repeating prompt", len(g) == 40, f"drafts {d[6]} of {d[7]} stood")
 if os.environ.get("DS4_LOOKUP_POLICY") == "2":   # the last reply's tokens as drafts, every 5th position's wrong

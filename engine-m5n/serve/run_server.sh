@@ -1,6 +1,6 @@
 #!/bin/bash
 # run_server.sh: start m5n_server.py the way an OpenAI-style launcher (or llama-server's command line) starts a model:
-#   run_server.sh --model NANO.gguf --alias A --host H --port P [-c 128k|256k|512k|768k]
+#   run_server.sh --model NANO.gguf --alias A --host H --port P [-c 128k|256k|512k|1m]
 # -c: the most context a conversation may take, 128k by default; it takes memory only as the conversation grows (README.md, "Context sizes")
 # The server starts the engine (build/m5n --serve) and the tokenizer (serve/m5n_tok) itself. PY: a Python with gguf-py and jinja2.
 D=$(cd "$(dirname "$0")/.." && pwd)

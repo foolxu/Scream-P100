@@ -182,8 +182,9 @@ template <int BT, int XT> __device__ __forceinline__ void x_store(uint32_t (&xw)
     for (int j = 0; j < XT; ++j) xw[4 * j][tid] = x[j].x, xw[4 * j + 1][tid] = x[j].y, xw[4 * j + 2][tid] = x[j].z, xw[4 * j + 3][tid] = x[j].w;
 }
 // k_gemm_half with tile8: tokens t0 .. T - 1, grid ((T - t0) / BT, rows / 64, G)
-template <int BT, int CS, int MB>
-__global__ void __launch_bounds__(BT, MB) k_gemm8(const int8_t* __restrict__ Q, const uint16_t* __restrict__ S, int ncols, int nrows, const __half* __restrict__ X,
+// Q5: rows at 6 bits a weight, Q their nibbles, H the fifth bits, S the pairs of step and minimum
+template <int BT, int CS, int MB, bool Q5 = false>
+__global__ void __launch_bounds__(BT, MB) k_gemm8(const int8_t* __restrict__ Q, const uint32_t* __restrict__ H, const uint16_t* __restrict__ S, int ncols, int nrows, const __half* __restrict__ X,
                                                   const float* __restrict__ xs, int t0, int T, float* __restrict__ Y, int ldy, int add) {
     __shared__ __align__(16) uint32_t ws[CS / 2][BR8 + 4];
     __shared__ __align__(16) uint32_t xw[CS / 2][BT + 4];
@@ -191,8 +192,11 @@ __global__ void __launch_bounds__(BT, MB) k_gemm8(const int8_t* __restrict__ Q, 
     static_assert(WT > 0, "tile");
     const int tid = threadIdx.x, tt = t0 + blockIdx.x * BT, g = blockIdx.z, G = gridDim.z, r0 = g * nrows + blockIdx.y * BR8, r = tid & (BR8 - 1);
     constexpr int WR = BT < BR8 ? BR8 / BT : 1, WH = WT / WR;   // rows a thread, halves of 32 columns a row
-    static_assert(WH > 0, "tile");
+    static_assert(WH > 0 && (!Q5 || (WR == 1 && WH == 1)), "tile");
     const int h0 = BT > BR8 ? tid / BR8 : 0;
+    const size_t k5 = (size_t) (r0 + r) * (ncols >> 5);   // Q5: the row's first block of 32 columns
+    uint2 q5;
+    uint32_t h5 = 0, m5 = 0;
     const uint4* qp = (const uint4*) (Q + (size_t) (r0 + r) * ncols) + h0;
     const uint16_t* sp = S + (size_t) (r0 + r) * (ncols >> 5);
     const uint4* xp = tt + tid < T ? (const uint4*) (X + ((size_t) (tt + tid) * G + g) * ncols) : nullptr;
@@ -206,6 +210,11 @@ __global__ void __launch_bounds__(BT, MB) k_gemm8(const int8_t* __restrict__ Q, 
     const bool act = tt + tg < T;
     tile8<BT, CS, 512>(ncols, act, ws, xw,
         [&](int s) {
+            if (Q5) {
+                const size_t b = k5 + (CS == 32 ? s : s >> 1);
+                q5 = __ldg((const uint2*) Q + 2 * b + (CS == 32 ? h0 : s & 1));
+                if (CS == 32 || !(s & 1)) h5 = __ldg(H + b), m5 = __ldg((const uint32_t*) S + b);
+            } else
 #pragma unroll
             for (int w = 0; w < WR; ++w) {
 #pragma unroll
@@ -216,7 +225,18 @@ __global__ void __launch_bounds__(BT, MB) k_gemm8(const int8_t* __restrict__ Q, 
 #pragma unroll
                 for (int j = 0; j < XT; ++j) x[j] = __ldg(xp + s * XT + j);
         },
-        [&](int) {
+        [&](int s) {
+            if (Q5) {
+                const float2 sm = __half22float2(as_h2(m5));
+                const __half2 e = __float2half2_rn(sm.x * GSC), m = __float2half2_rn(-sm.y * GSC), o5 = as_h2(0xe400e400u);   // -1024
+                const int hh = CS == 32 ? h0 : s & 1;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint32_t a = q5g(i < 2 ? q5.x : q5.y, h5, 4 * hh + i);
+                    ws[8 * h0 + 2 * i][r] = as_u32(__hfma2(__hadd2(as_h2((a & 0x00ff00ffu) | 0x64006400u), o5), e, m));
+                    ws[8 * h0 + 2 * i + 1][r] = as_u32(__hfma2(__hadd2(as_h2(((a >> 8) & 0x00ff00ffu) | 0x64006400u), o5), e, m));
+                }
+            } else
 #pragma unroll
             for (int w = 0; w < WR; ++w) {
                 const __half2 e = __float2half2_rn(d[w] * GSC);

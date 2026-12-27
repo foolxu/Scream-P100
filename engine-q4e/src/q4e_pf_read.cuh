@@ -74,8 +74,8 @@ struct ReadPower {
         th.join();
     }
     // the limit before a raised stretch is kept in a file while the stretch lasts: an engine killed mid-read leaves it for the next
-    // start, which sets that limit again
-    static std::string mark_path() { return "/dev/shm/q4e-read-power-" + std::to_string(getuid()); }
+    // start, which sets that limit again. One name for all our engines: the next one started may be another (26 Dec)
+    static std::string mark_path() { return "/dev/shm/p100-read-power-" + std::to_string(getuid()); }
     void at_start() {
         if (w <= 0) return;
         FILE* f = std::fopen(mark_path().c_str(), "r");

@@ -39,5 +39,5 @@ while kill -0 $P 2>/dev/null; do
 done
 wait $P || echo "build: failed, see $OUT.log"
 grep -iE "error|warning|CHECK" "$OUT.log" | head -30
-grep "^sassfix" "$OUT.log" | awk '{a += $(NF-2); b += $NF; n++} END {if (n) print "sassfix: " n " kernels, bank conflicts " a " -> " b}'
+grep "^sassfix.*HFMA2" "$OUT.log" | awk '{a += $(NF-2); b += $NF; n++} END {if (n) print "sassfix: " n " kernels, bank conflicts " a " -> " b}'
 [ -x "$OUT.new" ] && mv "$OUT.new" "$OUT" && echo "build: $OUT"

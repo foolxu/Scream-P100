@@ -21,11 +21,12 @@ struct CpuExpert {
 };
 // a token's input as the card writes it, tag << 16 | f16 bits, times scale -> f32; waits until every word has the tag
 void take_x(const uint32_t* w, uint32_t tag, float scale, float* out);
+extern const bool CPU_VNNI;   // the CPU's files were compiled for AVX-512 VNNI
 class CpuExperts {
 public:
     explicit CpuExperts(int threads);
     ~CpuExperts();
-    static bool supported();   // AVX-512 F / BW / DQ / VL / VNNI
+    static bool supported();   // compiled for AVX-512 F / BW / DQ / VL / VNNI, and the processor has them (else only with DS4_CPU_PLAIN=1)
     // y[t][EN] = the sum of token t's experts in their order here (sorted by t), for t < T; tokens without experts get zeros.
     // start() returns at once, wait() helps and returns when all is done
     void start(const CpuExpert* e, int n, int T, float* y);

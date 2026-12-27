@@ -1,4 +1,4 @@
-// ds4_cpub.cpp (23 Dec 2026): see ds4_cpub.hpp. Built with the same flags as ds4_cpu.cpp; without AVX-512 the same steps in plain code (tests only).
+// ds4_cpub.cpp (23 Dec 2026): see ds4_cpub.hpp. Built with the same flags as ds4_cpu.cpp; without AVX-512 VNNI the same steps in plain code (tests only).
 #include "ds4_cpub.hpp"
 #ifdef DS41
 #include "ds41_cpu.hpp"
@@ -436,8 +436,10 @@ bool CpuBatch::supported() {
     for (int ok : {__builtin_cpu_supports("avx512f"), __builtin_cpu_supports("avx512bw"), __builtin_cpu_supports("avx512dq"), __builtin_cpu_supports("avx512vl"),
                    __builtin_cpu_supports("avx512vnni"), __builtin_cpu_supports("bmi2")})
         if (!ok) return false;
-#endif
     return true;
+#else
+    return std::getenv("DS4_CPU_PLAIN");
+#endif
 }
 CpuBatch::CpuBatch(int n) : pos_(new Pos[(size_t) n]), use_(n) {
     for (int i = 0; i < n; ++i) th_.emplace_back([this, i] { loop(i); });

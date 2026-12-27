@@ -5,7 +5,11 @@
 This guide is about `strata-split-2`. The engines we wrote from scratch have guides of their own: **q4e**, Qwen4-35B-A3B's
 default engine (one chat at a time or four at once), [Q4E.md](Q4E.md); `ink2` for Inkling 2 Mini, [INKLING2.md](INKLING2.md);
 `mg` for Muse Glimmer 1.5, [engine-mg/README.md](../engine-mg/README.md); `m5n` for Mistral 5 Nano,
-[engine-m5n/README.md](../engine-m5n/README.md).
+[engine-m5n/README.md](../engine-m5n/README.md); `ds4` for DeepSeek V4 Flash and V4.1 Flash, a test build,
+[engine-ds4/README.md](../engine-ds4/README.md); and, new since 24 Dec 2026, `hy41` for Tencent's Hy4.1 flash, a test build,
+[engine-hy41/README.md](../engine-hy41/README.md).
+
+![Flash-Next 125B on two Tesla P100, on strata-split-2: 67 tok/s writing with IQ3_S, 111 to 116 on code edits, 1,012 reading a 39k prompt; UD-Q4_K_XL at 56 and 958, Edge0-145B at 55 and 691](flashnext-1225.jpg)
 
 ## Qwen3.8-Flash-Next on two Tesla P100
 
@@ -40,12 +44,12 @@ it does with 96 GB, bit for bit (see "32 GB of RAM").
 > UD-Q4_K_XL is the larger quantization (72 GiB of experts against 49), so fewer of its experts fit on the cards, edits
 > wait for PCIe, and 96 GB of RAM is tight for it (see "Unsloth's UD-Q4_K_XL"). Edge0-145B is a different model: it writes
 > faster than UD-Q4_K_XL and slower than IQ3_S, and reads prompts slower than both; its authors report it a little better
-> at agentic coding, and in our tests its Slovenian is clearly weaker (see "Edge0-145B").
+> at agentic coding, and in our tests it is clearly weaker in a smaller language (see "Edge0-145B").
 
 **Coder** (`setup.sh DATA --coder`, either file): the router picks only from the half of the experts that ISTA-DASLab's
 Coder release keeps. On our server fresh writing and code edits ran 9-11 % faster on IQ3_S, and code edits 43 % faster
 on UD-Q4_K_XL. But it is a different, smaller model: it is worse outside code, and in our tests it ignored an
-instruction given in Slovenian (see "Coder"). With UD-Q4_K_XL it also runs on **32 GB of RAM**, with the same answers as
+instruction given in another language (see "Coder"). With UD-Q4_K_XL it also runs on **32 GB of RAM**, with the same answers as
 with 96 GB (`--model q4_k_xl --coder --ram 32`, see "32 GB of RAM").
 
 The engine is one executable. [Strata](https://github.com/Niko1221/Strata)'s Python server (v0.2.9) drives it and gives
@@ -106,9 +110,16 @@ picks the host compiler to match (12.0–12.3 g++-12, 12.4–12.7 g++-13, 12.8+ 
   row kernel (silently unless `FNX_P5000_LOG=1`). A token costs f32 FMAs instead of half2 ones and the weights are not
   rounded to f16, so its rounding differs from the f16 path: not bit-exact (`FNX_P5000_PF=0 FNX_P5000_ROWS=0` is the f16
   reference path, still f32 in the dense prompt products). `FNX_P5000_ROWS=0` (separate from `FNX_P5000_PF`) puts the
-  P100's f16 row kernel back (much slower here). Gate|up of a window of up to 4 rows spreads five lanes over a row's
+  P100's f16 row kernel back (much slower here). The gate|up and down rows of a window spread lanes over a row's
   chunks (`FNX_P5000_LPR`, default 5; 1 off): a row a lane would give 640 rows five blocks, too few warps to hide the
-  loads.
+  loads. A row whose chunks do not divide by 5 but do divide by 8, 4 or 2 — Qwen4-35B-A3B's gate|up rows, 2,048 values,
+  eight chunks of 256, and a card's down row, 256 values, two chunks of 128 — takes that many lanes instead of one,
+  one chunk a lane, and lane 0 adds the parts in chunk order. Each lane rounds its own chunk before the add, so a split
+  row's sum is not the single-lane kernel's bit for bit, and at temperature 0 the text can differ from one load to the
+  next: the draft length comes from measured round times (`FNX_DRAFT_COST_LIVE`, on by default), so the window sizes a
+  load runs are not the next load's. The window's shared memory caps the lane count (a GP100/GP102
+  block gets 48 KB): an eight-token window runs 4 lanes, a 12- or 16-token one falls back to the single-lane kernel,
+  and a two-chunk row splits only up to eight rows.
 - **Everything else stays the P100's kernels.** The attention (prompt, and decode with the profile's `FNX_P100_ATTN_DEC=1`)
   and the dense matrices run the f32/int8 P100 kernels on any sm < 70 build. The sm_60 kernels and the P100 build's bits
   are unchanged: `--p5000` adds sm_61 paths instead of editing the sm_60 ones.
@@ -231,8 +242,8 @@ directly (it prints them beside yours). Edge0-145B's run, on 17 Nov, is in "Edge
 
 ### Our rounds
 
-The rounds named (`splitNN`, `q4kN`) are in our measurement logs, which are not part of this release (they are in
-Slovenian and mixed with our private setup); the numbers and findings in this guide and the rest of `docs/` are taken from them.
+The rounds named (`splitNN`, `q4kN`) are in our measurement logs, which are not part of this release (they are
+mixed with our private setup); the numbers and findings in this guide and the rest of `docs/` are taken from them.
 They ran our own chain of tests (the benchmark's fresh prompts and Markdown edit, other texts for the reads and the
 Python edit), IQ3_S at `FNX_ROUTE_PRIOR=0`:
 
@@ -505,7 +516,7 @@ it (P), in turn C P C P, each on a fresh load; the numbers are the means of the 
 
 **Turning it off.** Remove `FNX_DRAFT_STOP_ISO` from the profile. `fill_profile.py` leaves it out wherever it was not
 measured: the 64 GB and 32 GB modes, the Coder mask, the fast profile, `--cpu-experts`, `--pictures-gpu`, any
-`--route-prior` above 0, and another `--draft-vocab` (the tables were fit with the Slovenian one).
+`--route-prior` above 0, and another `--draft-vocab` (the tables were fit with `draft_vocab_sl.bin`).
 
 ### Short reads copy only the experts they pick (2 Dec)
 
@@ -620,7 +631,7 @@ same test window on 13 Nov 2026, each once on a freshly loaded engine, tok/s:
 | Edit: a 5,000-character Markdown text with a word replaced (1,228 tokens) | 121.5-122.5 | 133.0-133.9, did not edit | 79.4-83.2 | 102.6-108.5, did not edit |
 | Cold read of 36,424 tokens | 943 | **979** (+4 %) | 695 | 751-886 |
 | New messages on a running conversation, 1,719 to 20,787 tokens | 665-941 | 738-980 | 459-781 | 571-906 |
-| Picture, asked in Slovenian: the answer, time to it | "Rdeča in modra", 3.4 s | "red, blue", 2.9 s | not run | "red, blue", 3.2 s |
+| Picture, asked in another language: the answer, time to it | "red and blue" in that language, 3.4 s | "red, blue", 2.9 s | not run | "red, blue", 3.2 s |
 
 With `FNX_EXPERT_RAM_GIB=26` instead of 29 (more of the kept experts on the cards) IQ3_S Coder was not faster (fresh
 73.6). UD-Q4_K_XL's reads vary between runs because its RAM is tight (see "Unsloth's UD-Q4_K_XL").
@@ -640,10 +651,10 @@ and edits through an `edit` tool 69.2 (the exact full UD-Q4_K_XL: 50.8 and 44.4;
   gave KL 0.041 (26 of 27), and our IQ3_S production engine against this build without the mask, both at 0.15,
   KL 0.0034 (29 of 29; at 0 the two give KL 0).
 - **The Python edit** (rename a variable): the same text as the full model's, on both files.
-- **The Markdown edit,** asked in Slovenian to replace a word in a Markdown text: the full model replaced every
+- **The Markdown edit,** asked in another language to replace a word in a Markdown text: the full model replaced every
   occurrence, and the Coder returned the text without a single replacement on both files. So its speed in that row is
   the speed of copying the text.
-- **The picture question,** asked in Slovenian: the full model answered in Slovenian, the Coder correctly but in English.
+- **The picture question,** asked in another language: the full model answered in that language, the Coder correctly but in English.
 - **Code benchmarks:** we have not run any. ISTA-DASLab's card gives, for their own file, SWE-bench Verified 79.20
   (82.80 at BF16) and LiveCodeBench v6 87.43 (the same as BF16). Those are not numbers for the masked IQ3_S or UD-Q4_K_XL.
 
@@ -656,7 +667,7 @@ not checked it on English prose.
 > UD-Q4_K_XL profile: the first token differs in about a quarter of our prompts, and the same prompt at temperature 0
 > can give a different text from one load to the next. In our tests the *content* held up: code that passes the same
 > hidden tests, the same edits, the same English answers (numbers below). That is a test of 87 tasks, not a guarantee.
-> It also **may ignore instructions in languages other than English** (in Slovenian it skipped a word replacement and a
+> It also **may ignore instructions in languages other than English** (in one of them it skipped a word replacement and a
 > bug fix it did in English) and answers pictures in English. Use it for code and English. For anything else, or when
 > you need the same answer every time, use the exact profile.
 
@@ -702,7 +713,7 @@ against any OpenAI-style endpoint), reasoning effort low, temperature 0:
   exact specs.
 - **26 edits:** 11 in a coding agent's way (the file comes as a `read` tool result, the model must call `edit` with an
   `oldString` copied exactly, a wrong one is refused as OpenCode does), 4 whole-file rewrites of 127-161 lines with
-  tests for every function in the file, and 11 English twins of the tasks asked in Slovenian.
+  tests for every function in the file, and 11 English twins of the tasks asked in another language.
 - **16 English questions** with one checkable answer (arithmetic, logic, facts) and 4 open English prompts read by hand.
 
 | | Exact | Fast, λ 1.0: four loads (the last one 256k) | All 11 runs with the mask (λ 0.15-2.0, some with CPU experts) |
@@ -710,9 +721,9 @@ against any OpenAI-style endpoint), reasoning effort low, temperature 0:
 | Functions, English (41) | 40 | 41, 41, 39, 41 | 39-41, on average 40.4; a different task missed each time |
 | Edits, English (15) | 15 | 15, 15, 15, 15 | 15 every run; no `oldString` ever refused |
 | English questions (16) | 16 | 16, 16, 16, 16 | 16 every run |
-| Functions and edits asked in Slovenian (15) | 15 | 15, 15, 15, 15 | 14-15 |
-| Markdown edit asked in Slovenian (5 replacements) | 5 | 0, 2, 2, 5 | 0-5 |
-| A picture (red and blue), asked in Slovenian | answered in Slovenian | "red, blue" (English) | |
+| Functions and edits asked in another language (15) | 15 | 15, 15, 15, 15 | 14-15 |
+| Markdown edit asked in another language (5 replacements) | 5 | 0, 2, 2, 5 | 0-5 |
+| A picture (red and blue), asked in another language | answered in that language | "red, blue" (English) | |
 
 The exact profile misses one function too (an expression evaluator). In one load the fast profile missed two (a
 variable it forgot to declare `nonlocal` in a sliding median, and an IBAN with hyphens it should have rejected but
@@ -788,7 +799,7 @@ window, each on a freshly loaded engine, 512k, tok/s:
 |---|---:|---:|---:|
 | Fresh writing: 12 new prompts, 300 tokens each | 59.3 | **50.1** | 68.9 |
 | Edit: the Python file (1,388 tokens), three runs | 100.0 / 100.8 / 100.9 | **70.2 / 75.3 / 75.4** | 114.2 / 124.0 / 124.5 |
-| Edit: the Markdown text, asked in Slovenian, three runs | 91.1 / 92.2 / 92.2 | 57.0 / 66.5 / 66.6 | 115.5 / 125.6 / 125.3 |
+| Edit: the Markdown text, asked in another language, three runs | 91.1 / 92.2 / 92.2 | 57.0 / 66.5 / 66.6 | 115.5 / 125.6 / 125.3 |
 | Cold read of 36,424 tokens | 802 | **987** | 987 |
 | Writing right after that read | 61.8 | 41.8 | 51.3 |
 | Reads of 6,000 / 12,000 / 18,000 / 24,000 characters (s) | 3.13 / 5.17 / 6.31 / 10.11 | 8.86 / 5.28 / 6.72 / 8.96 | 3.58 / 4.37 / 5.38 / 8.72 |
@@ -805,7 +816,7 @@ window, each on a freshly loaded engine, 512k, tok/s:
 - **Answers, Coder:** the first-token logits of all 150 requests were the Coder's with 96 GB, bit for bit (KL 0, the
   largest difference 0.000), and every answer was the same to the character: 45 of 45 functions with hidden tests (41
   of 41 in English), 26 of 26 edits (15 of 15 in English, no `oldString` refused), 16 of 16 English questions, and the
-  Markdown edit asked in Slovenian with 2 of its 5 replacements, as with 96 GB. Where an expert's bytes come from does
+  Markdown edit asked in another language with 2 of its 5 replacements, as with 96 GB. Where an expert's bytes come from does
   not change what is computed, and at λ 0 the routing does not depend on what the cards hold.
 - **Answers, fast (same window):** 44 of 45 functions (it failed a rotation task that the Coder profile passed), 26 of
   26 edits, 16 of 16 English questions. Against the Coder with 96 GB the first token was the same in 58 of the first 64
@@ -988,11 +999,11 @@ test chain (see "Our rounds"), round `n17e2` of the same morning: that engine, a
   writing and 95 % in edits, so the model's outputs are what Flash-Next's draft layer expects. With `FNX_LATENT` unset
   these sources gave our UD-Q4_K_XL production engine's first-token logits in 18 of 18 requests (KL 0, round `izdaja1`)
   and its speeds.
-- **Slovenian is weaker than Flash-Next's.** Of 30 short questions in Slovenian (other prompts than the benchmark's),
-  14-18 were answered in another language (Croatian or Serbian, or with Chinese words in between), against 5 for
+- **In a smaller language it is weaker than Flash-Next.** Of 30 short questions in one (other prompts than the benchmark's),
+  14-18 were answered in a neighbouring language, or with Chinese words in between, against 5 for
   Flash-Next IQ3_S. The same with the prompt path in FP32 (`FNX_LAT_F32=1`), so it is the model, not the port. Longer
-  Slovenian answers mix in words that are not Slovenian. We have not checked its English apart.
-- **Pictures** work with ISTA-DASLab's projector: our picture question in Slovenian was answered right.
+  answers in it mix in foreign words. We have not checked its English apart.
+- **Pictures** work with ISTA-DASLab's projector: our picture question was answered right.
 - **RAM:** 96 GB. It keeps 28 GiB of experts and the 26.8 GiB lookup table in RAM, about 80 GiB once loaded (10-13 GiB
   were available on ours).
 - **Its authors' numbers** (Edge0's model card, not ours), Edge0-145B against Qwen3.8-Flash-Next: DeepSWE 1.1 64.6 / 58.7,
@@ -1645,7 +1656,7 @@ of 24 prompts were the same to the character with the rule on, off, and with ful
 | `stop_iso_flash_next_ud_q4_k_xl.txt` | UD-Q4_K_XL 512k (the q4_0 draft layer, no CPU path) | 0.6 / 0.55 / 0.6 | fit on 19,072 traced rounds at six samplings |
 | `stop_iso_flash_next_q4.txt` | bitlamas' Q4_K_XL-IQ4NL with `FNX_CPU_EXPERTS=1` and the English draft vocabulary | 0.45 / 0.525 / 0.375 | our own served setup |
 
-All three use the profile's draft vocabulary (the first two the Slovenian one) and K = 4. They are specific to the model, the
+All three use the profile's draft vocabulary (the first two `draft_vocab_sl.bin`) and K = 4. They are specific to the model, the
 draft layer and the vocabulary, and theta is specific to the machine (a profile that copies its missing experts in pays
 about 16 ms a row here and wants a high theta). Make your own with the tuner (one load traces, the next measures; see
 [tune/README.md](../tune/README.md)):
@@ -1710,7 +1721,7 @@ python3 bench/bench.py --strata-dir "$STRATA" --tests fresh,edit,long,medium,ima
 
 It runs our tests (fresh writing, two edits, a long read, medium reads, optionally a picture), 10-12 minutes on our
 machine, and prints your numbers beside our runs of the same benchmark ("Our numbers"): IQ3_S's or
-UD-Q4_K_XL's by the model the server reports, the 64 GB mode's with `--ours iq3_s_64gb`. Some prompts are in Slovenian,
+UD-Q4_K_XL's by the model the server reports, the 64 GB mode's with `--ours iq3_s_64gb`. Some prompts are not in English,
 as in our runs. The texts are read from the Strata v0.2.9 checkout, so every run reads the same ones. Before you compare:
 
 - **Start the engine fresh and run the benchmark once.** The expert cache learns what it reads, so a second run on the same
@@ -1742,7 +1753,7 @@ means that: the same bits as our previous build.
 
 - **`FNX_ROUTE_PRIOR`** is the one lossy switch. Above 0, past each token's top 2 experts the router prefers experts that
   are already in VRAM. At 0.15 the first-token KL was 0.0095 and a wider check (8 edits, 10 programs, 10 calculations,
-  5 JSON tasks, 3 hidden-data tasks, 6 Slovenian answers) came out the same as at 0. The same prompt at temperature 0 no
+  5 JSON tasks, 3 hidden-data tasks, 6 answers in another language) came out the same as at 0. The same prompt at temperature 0 no
   longer always gives the same text, because the routing depends on what the cache holds. At 0.3 a long Markdown edit
   made only 2 of 6 replacements, so we stopped at 0.15. The template defaults to 0.
 - **`FNX_EXPERT_MASK`** (`--coder`) makes it a different model on purpose, with half of the experts (see "Coder").
@@ -1820,7 +1831,9 @@ none of them was measured on another machine.
   38.8k-token read at 1,877, writing after it 134.6. The new read of 23 Dec is worth 4-5 % there (7-10 % on our x16 links).
   Muse Glimmer 1.5 with its drafter: 70 tok/s on a story and 106 on code (53 without drafts), reading 3k / 12k / 25k tokens at
   435 / 430 / 413. A 220k-token read ran at 187 tok/s with one card at 79 °C, probably slowed down by heat: watch both cards'
-  temperature on long prompts.
+  temperature on long prompts. For comparison, two P100 without P2P on another user's machine (Neon-Pumpkin, #86, 24 Dec, `c97ef29`,
+  `-c 1048576`, up to 210 W a card, 66 °C, the clocks at 1,328 MHz all the time) read 3.7k / 32.8k / 220k tokens at 468 / 456 / 302: so much
+  of the slowdown is the depth itself.
 - **Three or four cards in one engine:** Strata's code has them; this port runs on two. A four-card
   build is an opt-in proof of concept (`build.sh --4x`, [POC-4X.md](POC-4X.md)).
 - **An older processor** (no AVX2, e.g. Sandy Bridge or Ivy Bridge Xeons): the engine and Strata's server need none, but
@@ -1881,17 +1894,17 @@ python3 tune/tune.py --data /data/flash-next --screen           # 2-3 hours, one
 - With a long context and the 4 GB conversation cache, RAM is tight: our server has 6-9 GiB free once loaded. A parked
   conversation takes about 21 KB a token; bigger ones are read again instead of restored.
 - The sources' comments refer to our test tools (`mikro/...`), measurement rounds (`splitNN`), ideas by number and our own
-  apps; those are not part of this release. A few `FNX_PROF` log lines are in Slovenian. We kept the files exactly as
+  apps; those are not part of this release. A few `FNX_PROF` log lines are not in English. We kept the files exactly as
   they run.
 - `history/patches/` holds the last patch scripts we applied, with our build machine's paths. They are a record: their
   changes are already in `engine/`.
-- **Edge0-145B:** its Slovenian is clearly weaker than Flash-Next's (see "Edge0-145B"); it runs at 524,288 positions
+- **Edge0-145B:** in a smaller language it is clearly weaker than Flash-Next (see "Edge0-145B"); it runs at 524,288 positions
   only with D and U split across the cards (`FNX_LAT_SPLIT=1`). Its sources were built in our development build
   directory, not with this folder's `build.sh`; `setup.sh --model edge0 --check`, `fill_profile.py`, `run.sh` and
   `bench/bench.py` ran on our server against the real files (linked, not downloaded). Its coding and reasoning numbers
   are its authors', not ours.
-- **Coder:** worse than the full model outside code, and in our tests it ignored an instruction given in Slovenian and
-  answered a Slovenian question in English (see "Coder"). It has not been run with the IQ3_S's 64 GB mode or through
+- **Coder:** worse than the full model outside code, and in our tests it ignored an instruction given in another language and
+  answered a question asked in it in English (see "Coder"). It has not been run with the IQ3_S's 64 GB mode or through
   `bench/bench.py`; with UD-Q4_K_XL on 32 GB see the next point.
 - **The 32 GB mode** was measured in a 28 GiB memory cgroup on our 96 GB server, with the model files on its SAS SSD
   array, not on a real 32 GB machine or an NVMe drive, with the fast UD-Q4_K_XL (19 and 21 Nov) and the Coder (21 Nov),

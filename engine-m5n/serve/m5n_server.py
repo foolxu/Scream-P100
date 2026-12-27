@@ -20,7 +20,8 @@ client (our node and bridge) asks: /health (loaded: false while the engine loads
 - Drafts: M5N_LOOKUP=3 has the engine verify prompt-lookup drafts (the conversation's own earlier tokens) in windows of up to 4.
 - Sampling: the request's temperature, top_p, top_k, min_p, penalties and seed; none given: M5N_TEMP (0.7) and M5N_TOP_P (0.95).
 - One generation at a time; the others wait (SSE comments while they do). A client that leaves stops its generation.
-- Pictures (--mmproj, 20 Dec): data: URLs; m5n_vis encodes them on the CPU (cached by hash), the engine reads them by GENI
+- Pictures (--mmproj, 20 Dec): data: URLs; the engine encodes them on the cards (24 Dec; --vis-on cpu: m5n_vis on the CPU), cached
+  by hash, and reads their rows by GENI
   (--vision). SIGTERM stops the engine and the tokenizer too.
 """
 import argparse
@@ -32,6 +33,7 @@ import os
 import queue
 import re
 import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -44,12 +46,12 @@ import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 def ctx_arg(s):
-    """-c: a count of positions, or 128k / 256k / 512k / 768k (k = 1024; all tested, 128k the default). A position takes 10 KB on each
-    card from the expert slots, but only once the conversation reaches it (M5N_KVGROW)"""
+    """-c: a count of positions, or 128k / 256k / 512k / 768k / 1m (k = 1024; all tested, 128k the default). A position takes memory from the
+    expert slots only once the conversation reaches it (M5N_KVGROW); past 128k it is 2 KB a card and 8 KB of RAM (M5N_KVRAM)"""
     t = s.strip().lower()
     n = int(t[:-1]) * 1024 if t.endswith("k") else int(t[:-1]) * 1048576 if t.endswith("m") else int(t)
-    if not 8192 <= n <= 786432:
-        raise argparse.ArgumentTypeError(f"-c {s}: from 8192 to 786432 (768k) positions; 1M (the model's own) does not fit on two 16 GB cards")
+    if not 8192 <= n <= 1048576:
+        raise argparse.ArgumentTypeError(f"-c {s}: from 8192 to 1048576 (1m, the model's own) positions")
     return n
 
 
@@ -58,10 +60,12 @@ ap.add_argument("--port", type=int, required=True)
 ap.add_argument("--host", default="127.0.0.1")
 ap.add_argument("--alias", default="mistral5-nano")
 ap.add_argument("--model", required=True)
-ap.add_argument("-c", "--ctx", type=ctx_arg, default=131072, help="128k (default), 256k, 512k or 768k, or a count of positions")
+ap.add_argument("-c", "--ctx", type=ctx_arg, default=131072, help="128k (default), 256k, 512k, 768k or 1m, or a count of positions")
 ap.add_argument("--engine", required=True, help="engine-m5n's m5n")
 ap.add_argument("--tok", required=True, help="m5n_tok (the tokenizer that stays up)")
-ap.add_argument("--mmproj", default="", help="the model's vision projector (mmproj GGUF): pictures, encoded on the CPU by m5n_vis")
+ap.add_argument("--mmproj", default="", help="the model's vision projector (mmproj GGUF): pictures")
+ap.add_argument("--vis-on", choices=["cards", "cpu"], default=os.environ.get("M5N_VIS_ON", "cards"),
+                help="where pictures are encoded: by the engine on the cards, or by m5n_vis on the CPU (also the way out when the cards cannot)")
 ap.add_argument("--vis", default="", help="m5n_vis (default: beside --tok)")
 ap.add_argument("--vis-threads", type=int, default=int(os.environ.get("M5N_VIS_THREADS", "14")))
 ap.add_argument("--vis-max-tokens", type=int, default=int(os.environ.get("M5N_VIS_MAX_TOKENS", "1024")),
@@ -258,78 +262,150 @@ def take_images(messages):
     return out, pics
 
 
+class Pic:
+    def __init__(self, sha):
+        self.sha = sha
+        self.n, self.post = 0, []   # its rows, the token ids that follow it
+        self.pix = self.rows = None   # files: the prepared pixels (--vis-on cards), the encoder's rows
+
+
 class Vis:
-    """m5n_vis (the picture encoder on the CPU), kept up; a picture's rows cached by its bytes' hash (a conversation's next turn
-    sends the same picture again: no second encode)."""
+    """Pictures become rows (the SVE1 records GENI reads), kept by the hash of the picture's bytes: a conversation's next turn sends the
+    same picture again without a second encode. m5n_vis, kept up, prepares the pixels and the engine encodes them (its VIS command, under
+    LOCK); with --vis-on cpu, or when the engine refuses, m5n_vis (another process, mtmd on the CPU) makes the rows."""
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.p = None
-        self.dir = tempfile.mkdtemp(prefix="m5n-vis-", dir="/dev/shm" if os.path.isdir("/dev/shm") else None)
-        self.cache = {}   # sha -> (path, n, post ids); insertion order = age
+        self.cards = A.vis_on == "cards"
+        self.p = {}   # "pixels" / "rows" -> m5n_vis in that mode
+        base = "/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()
+        for d in os.listdir(base):   # what a server that was killed left there
+            m = re.fullmatch(r"m5n-vis-pid(\d+)-\w+", d)
+            if m and not os.path.exists("/proc/" + m[1]):
+                shutil.rmtree(os.path.join(base, d), ignore_errors=True)
+        self.dir = tempfile.mkdtemp(prefix=f"m5n-vis-pid{os.getpid()}-", dir=base)
+        self.cache = {}   # sha -> Pic; insertion order = age
         self.exe = A.vis or os.path.join(os.path.dirname(os.path.abspath(A.tok)), "m5n_vis")
 
-    def encode(self, data):
+    def _ask(self, mode, data, sha):   # the file it wrote and the numbers of its answer: rows, ms, the ids after the picture
+        p = self.p.get(mode)
+        if p is None or p.poll() is not None:
+            cmd = [self.exe, "--model", A.model, "--mmproj", A.mmproj, "--threads", str(A.vis_threads), "--max-tokens", str(A.vis_max_tokens)]
+            p = self.p[mode] = subprocess.Popen(cmd + (["--pixels"] if mode == "pixels" else []), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                env=dict(os.environ, CUDA_VISIBLE_DEVICES=""))   # (it ends with its stdin; a death signal would come with this thread)
+            first = p.stdout.readline().split()
+            if first != ([b"ready", b"pixels"] if mode == "pixels" else [b"ready"]):
+                p.kill()
+                raise RuntimeError("m5n_vis did not start" + (" (an older build without --pixels?)" if first == [b"ready"] else ""))
+        pic, out = os.path.join(self.dir, sha + ".img"), os.path.join(self.dir, sha + (".pix" if mode == "pixels" else ".sve"))
+        with open(pic, "wb") as f:
+            f.write(data)
+        try:
+            p.stdin.write(f"{out}\t{pic}\n".encode())
+            p.stdin.flush()
+            ans = p.stdout.readline().decode("utf-8", "replace").split()
+        finally:
+            os.unlink(pic)
+        if not ans or ans[0] != "ok":
+            raise RuntimeError("m5n_vis: " + (" ".join(ans[1:12]) or "it ended"))
+        return out, [int(x) for x in ans[1:]]
+
+    def prepare(self, data):
+        """What the prompt needs of a picture: how many rows it has and the ids after it (with --vis-on cpu its rows too)."""
         sha = hashlib.sha256(data).hexdigest()
         with self.lock:
             if sha in self.cache:
-                self.cache[sha] = self.cache.pop(sha)
-                return sha, self.cache[sha]
-            if self.p is None or self.p.poll() is not None:
-                self.p = subprocess.Popen([self.exe, "--model", A.model, "--mmproj", A.mmproj, "--threads", str(A.vis_threads),
-                                           "--max-tokens", str(A.vis_max_tokens)],
-                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=dict(os.environ, CUDA_VISIBLE_DEVICES=""))
-                if not self.p.stdout.readline().startswith(b"ready"):
-                    raise RuntimeError("m5n_vis did not start")
-            pic = os.path.join(self.dir, sha + ".img")
-            rows = os.path.join(self.dir, sha + ".sve")
-            with open(pic, "wb") as f:
-                f.write(data)
-            self.p.stdin.write(f"{rows}\t{pic}\n".encode())
-            self.p.stdin.flush()
-            ans = self.p.stdout.readline().decode("utf-8", "replace").split()
-            os.unlink(pic)
-            if not ans or ans[0] != "ok":
-                raise RuntimeError("m5n_vis: " + " ".join(ans[1:12]))
-            ent = (rows, int(ans[1]), [int(x) for x in ans[3:]])
-            print(f"m5n_server: a picture, {ent[1]} rows in {ans[2]} ms", file=sys.stderr, flush=True)
-            self.cache[sha] = ent
-            while len(self.cache) > 32:
-                old = next(iter(self.cache))
+                pic = self.cache[sha] = self.cache.pop(sha)
+                return pic
+            pic = Pic(sha)
+            if self.cards:
                 try:
-                    os.unlink(self.cache.pop(old)[0])
-                except OSError:
-                    pass
-            return sha, ent
+                    pic.pix, v = self._ask("pixels", data, sha)
+                except (RuntimeError, OSError) as ex:
+                    if "cannot read the picture" in str(ex):
+                        raise ValueError(str(ex))
+                    print(f"m5n_server: {ex}; the picture on the CPU", file=sys.stderr, flush=True)
+            if pic.pix is None:
+                pic.rows, v = self._ask("rows", data, sha)
+                print(f"m5n_server: a picture, {v[0]} rows in {v[1]} ms on the CPU", file=sys.stderr, flush=True)
+            pic.n, pic.post = v[0], v[2:]
+            self.cache[sha] = pic
+            return pic
+
+    def rows(self, data):
+        """A picture's rows file; the caller holds LOCK (the engine is free)."""
+        pic = self.prepare(data)
+        if pic.rows:
+            return pic.rows
+        out = os.path.join(self.dir, pic.sha + ".sve")
+        ENGINE.send(f"VIS {pic.pix}\t{out}")
+        ans = None
+        while ans is None:
+            ans = ENGINE.line(1.0)
+        if ans.startswith("VIS "):
+            pic.rows = out
+            print(f"m5n_server: a picture, {pic.n} rows in {ans.split()[2]} ms on the cards", file=sys.stderr, flush=True)
+        else:
+            print(f"m5n_server: {ans}; the picture on the CPU", file=sys.stderr, flush=True)
+            with self.lock:
+                pic.rows, v = self._ask("rows", data, pic.sha)
+            if v[0] != pic.n:
+                pic.rows = None
+                raise RuntimeError(f"m5n_vis: {v[0]} rows where the prompt has {pic.n}")
+            print(f"m5n_server: a picture, {v[0]} rows in {v[1]} ms on the CPU", file=sys.stderr, flush=True)
+        os.unlink(pic.pix)
+        pic.pix = None
+        return pic.rows
+
+    def trim(self):   # the 32 used last stay (LOCK held: no request is about to read a file)
+        with self.lock:
+            while len(self.cache) > 32:
+                pic = self.cache.pop(next(iter(self.cache)))
+                for f in (pic.pix, pic.rows):
+                    try:
+                        if f:
+                            os.unlink(f)
+                    except OSError:
+                        pass
+
+    def embeddings(self, datas, alive):
+        """The file for GENI: the pictures' records in prompt order. Under LOCK."""
+        emb = tempfile.NamedTemporaryFile(prefix="geni-", suffix=".sve", dir=self.dir, delete=False)
+        try:
+            with emb:
+                for d in datas:
+                    alive()
+                    with open(self.rows(d), "rb") as g:
+                        emb.write(g.read())
+        except BaseException:
+            os.unlink(emb.name)
+            raise
+        self.trim()
+        return emb.name
 
 
 VIS = None
 
 
 def prompt_ids(text, pics):
-    """The rendered prompt's token ids; with pictures also the embeddings file for GENI (their records in prompt order) and
-    their keys (img_keys: a hash of each picture's bytes, so a later turn's prefix matches without its rows)."""
+    """The rendered prompt's token ids; with pictures also their bytes in prompt order and their keys (img_keys: a hash of each picture's
+    bytes, so a later turn's prefix matches without its rows)."""
     if not pics:
         return TOK.ids(text, True), None, None
     if VIS is None:
         raise ValueError("this server was started without --mmproj: no pictures")
     pieces = IMG_RE.split(text)
-    ids, files, keys = [], [], []
+    ids, datas, keys = [], [], []
     for j, piece in enumerate(pieces):
         if j % 2 == 0:
             if piece or j == 0:
                 ids += TOK.ids(piece, j == 0)
         else:
-            sha, (rows, n, post) = VIS.encode(pics[int(piece)])
-            ids += [IMG_PAD] * n + post
-            files.append(rows)
-            keys.append(sha[:16])
-    emb = tempfile.NamedTemporaryFile(prefix="geni-", suffix=".sve", dir=VIS.dir, delete=False)
-    with emb:
-        for f in files:
-            with open(f, "rb") as g:
-                emb.write(g.read())
-    return ids, emb.name, keys
+            pic = VIS.prepare(pics[int(piece)])
+            ids += [IMG_PAD] * pic.n + pic.post
+            datas.append(pics[int(piece)])
+            keys.append(pic.sha[:16])
+    return ids, datas, keys
 
 # ------------------------------------------------------------------ the engine (q4e's line protocol)
 STATE = {"ready": False, "busy": False, "n_total": 0, "n_cache": 0, "n_done": 0, "n_decoded": 0, "requests": 0, "t_start": 0.0,
@@ -344,7 +420,8 @@ class Engine:
         if LOOKUP > 0:   # 21 Dec: prompt-lookup drafts verified in windows of up to 4 tokens (the same tokens, faster on repeats)
             cmd += ["--lookup", str(LOOKUP)]
         print("m5n_server: starting " + " ".join(cmd), file=sys.stderr, flush=True)
-        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, preexec_fn=_pdeath)
+        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, preexec_fn=_pdeath,
+                                  env=dict(os.environ, M5N_MMPROJ=A.mmproj) if A.mmproj else None)
         self.q = queue.Queue()
         threading.Thread(target=self._read, daemon=True).start()
 
@@ -626,7 +703,7 @@ class H(BaseHTTPRequestHandler):
         try:
             tools = body.get("tools") if body.get("tool_choice") != "none" else None
             msgs, pics = take_images(body.get("messages") or [])
-            ids, emb, keys = prompt_ids(render(msgs, tools, effort_of(body)), pics)
+            ids, used, keys = prompt_ids(render(msgs, tools, effort_of(body)), pics)
         except jinja2.exceptions.TemplateError as ex:
             return self._send(400, {"error": {"message": f"chat template: {ex}"}})
         except ValueError as ex:
@@ -653,7 +730,8 @@ class H(BaseHTTPRequestHandler):
                 stream.keepalive()
 
         acquired = False
-        done = None
+        done = emb = None
+        sent = False
         try:
             if stream:
                 stream.start()
@@ -667,7 +745,10 @@ class H(BaseHTTPRequestHandler):
                 acquired = LOCK.acquire(timeout=1)
             STATE.update(busy=True, n_total=len(ids), n_cache=0, n_done=0, n_decoded=0, t_start=time.time())
             STATE["requests"] += 1
+            if used:
+                emb = VIS.embeddings(used, service)
             ENGINE.send(gen_line(ids, mx, body, emb, keys))
+            sent = True
             pp = Parts()
             think, content, calls = [], [], []
             out = []
@@ -757,7 +838,7 @@ class H(BaseHTTPRequestHandler):
         except ClientDisconnected:
             self.close_connection = True
             print("m5n_server: the client left", file=sys.stderr, flush=True)
-            if acquired and done is None:   # the engine's reply to the STOP, so the next request starts clean
+            if sent and done is None:   # the engine's reply to the STOP, so the next request starts clean
                 t_end = time.monotonic() + 600
                 while time.monotonic() < t_end:
                     line = ENGINE.line(1.0)
@@ -789,6 +870,8 @@ def _stop(*_):
             ENGINE.p.terminate()
         if TOK.p:
             TOK.p.terminate()
+        if VIS:
+            shutil.rmtree(VIS.dir, ignore_errors=True)
     finally:
         os._exit(0)
 

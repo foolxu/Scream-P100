@@ -1,8 +1,8 @@
 # Coding and English tasks with hidden tests
 
 The tasks we used on 18-19 Nov 2026 to check that the fast, lossy UD-Q4_K_XL profile does not code worse than the exact
-one (docs/GUIDE.md, "Fast UD-Q4_K_XL"). We wrote them for that test, so no model saw them in training. The file and
-variable names are partly Slovenian, as is our work; every task asked in Slovenian also has an English twin (`_en`), and
+one (docs/GUIDE.md, "Fast UD-Q4_K_XL"). We wrote them for that test, so no model saw them in training. Some file and
+variable names are not English; every task asked in another language also has an English twin (`_en`), and
 our verdict counted the English ones.
 
 | File | What it is |

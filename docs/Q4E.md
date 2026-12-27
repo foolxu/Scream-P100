@@ -23,7 +23,7 @@ line protocol, so the OpenAI and Anthropic APIs, tool calls, streaming, reasonin
 `strata-split-2`'s build for Qwen4-35B-A3B stays in this repository ([docs/QWEN4-35B.md](QWEN4-35B.md),
 `setup.sh --engine split`): it writes a little faster right after a long read (129 against 133 tok/s) and at 137k (124 against 116).
 
-[![Reading with q4e, before and now: 2,060 tok/s at 125 W, 2,406 with the opt-in 185 W while reading](q4e-1223.jpg)](#a-faster-product-for-reading-23-dec-2026)
+![Qwen4-35B-A3B on two Tesla P100, on q4e: 153 tok/s writing, 300 and 312 on code edits, 220 in all for four chats at once, 2,067 reading a 36k prompt at 125 W a card (2,406 with the opt-in 185 W while reading), 768k of context](q4e-1225.jpg)
 
 ## Numbers (8 Dec 2026, 125 W a card)
 
@@ -314,6 +314,19 @@ bytes so a quarter of one comes in aligned loads, the block puts IQ3_S's grid in
 ggml's 16-entry table with `__byte_perm`, and the read decodes both straight to f16. A window uses 1 row a warp at T = 1 and 2
 above (`Q4E_IQ_RPW`; `Q4E_OFF=iqsmem`: the grid from global memory); every way gives the same bits.
 
+**UD-Q2_K_XL** (Unsloth, first shard 16.2 GB; the second is UD-Q3_K_XL's) adds IQ3_XXS gate/up experts (ggml type 18) and IQ3_S /
+IQ4_XS *down* experts to the types above; its other tensors are types q4e already had (Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, F32, F16,
+BF16). IQ3_XXS rows are repacked at load (`repack_iq3xxs`) into IQ3_S's 112-byte superblocks: the sign indices expanded to sign
+bytes, the 4-bit scales into IQ3_S's scale nibbles (ggml's `d (0.5 + sc) 0.5` is IQ3_S's `d (1 + 2 sc)` times 1/4, applied in
+f32 by the kernels, because d / 4 would be an f16 subnormal), and bit 0 of the superblock's pad byte marks the type so the
+kernels read `iq3xxs_grid` (rows 512-767 of the same table) instead of `iq3s_grid`: every IQ3_S kernel and the read run on it
+unchanged, and a model may mix both in one layer. The IQ3_S / IQ4_XS down experts use the generic down kernels. 64k of context
+fits on 2x12 GB (`--max-context 65536`; 32k with UD-Q3_K_XL).
+
+Not measured: UD-Q2_K_XL's quality against llama.cpp (no KL run yet). What has been checked is the repack, which reproduces ggml's
+IQ3_XXS decoder exactly on 20,000 random superblocks (PR #90 review), and that UD-Q3_K_XL is unchanged: byte-identical replies
+before and after on three prompts, within 1.3 % in time.
+
 The room it frees goes to the K/V cache on the cards: at load 5.81 GB stay free a card (UD-Q4_K_XL: 3.01 GB), and slot 0 keeps
 270,532 positions on the cards instead of 21,792, so a long conversation reads less from host memory. Measured in one window
 (12 Dec 2026, 125 W a card, the four-chat config, both weights):
@@ -476,6 +489,7 @@ the P100's kernels and bits.
 | `Q4E_TABLES_PIN` | 0 (M40: 1) | 1: that copy is page-locked, so the kernel cannot swap it out when RAM runs short ([below](#parked-conversations)); the same bits |
 | `Q4E_PARK_MIN` | 256 | shorter conversations are not parked |
 | `Q4E_PARK_PROMPT_MAX` | 32768 | prompts of up to this many positions are parked as read |
+| `Q4E_PARK_READ_CKPT` | 1 | (23 Dec) 0: a longer prompt slot 0 loses between its read and its first token is parked whole, as before, and read again whole ([below](#parked-conversations)) |
 | `Q4E_PICK_TOP` | 1 | (22 Dec) 0: a sampled or biased pick reads its whole row of logits on the host, as before, instead of the cards' candidates ([below](#sampled-replies-and-a-smaller-reader-22-dec-2026)); the same tokens |
 | `Q4E_FIX_DRAFTS` | 1 | (22 Dec) 0: after a sampled token other than the row's greedy one the MTP layer's pair is not read again with it, as before; the same tokens |
 | `Q4E_DFLASH2` | none | a DFlash 2 drafter's Q8_0 GGUF beside the MTP layer (P100 build; [below](#sampled-replies-and-a-smaller-reader-22-dec-2026)): not recommended for this engine as it is |
@@ -558,7 +572,7 @@ is read, and puts back the limit it found 2 s after the last long read ends (rea
   sudo without a password for `nvidia-smi`, for example a file `/etc/sudoers.d/nvidia-smi` (made with `visudo -f`) holding
   `youruser ALL=(root) NOPASSWD: /usr/bin/nvidia-smi`. If the command fails, the read goes on at the old limit and the log says
   `(the command failed)`.
-- While the limit is up, the limit to go back to is kept in `/dev/shm/q4e-read-power-<uid>`. An engine killed during a read,
+- While the limit is up, the limit to go back to is kept in `/dev/shm/p100-read-power-<uid>` (one name for all our engines since 26 December). An engine killed during a read,
   or in the 2 s after it, leaves the cards at W and that file behind; the next start sets the limit in the file again.
 - The cards compute the same at any limit: with both switches on, 16 short prompts and a 36k prompt gave the same logits, bit
   for bit, as with both off.
@@ -681,7 +695,10 @@ over a slot's conversation, the slot's state is copied to a pool of page-locked 
 (`Q4E_PARK_MIB`, default 4000 a card, made at the first park: page-locking each one's own took ~125 ms of its ~130) — and
 a prompt that starts with all of a parked conversation's tokens brings it back instead of reading it. Conversations
 shorter than `Q4E_PARK_MIN` (256) are not parked; prompts of up to `Q4E_PARK_PROMPT_MAX` positions (32768) are parked as
-read, at their checkpoint, so the same prompt sent again reads only its last token. When no gap fits, the pool is
+read, at their checkpoint, so the same prompt sent again reads only its last token. A longer prompt is parked so too when
+slot 0 is parked right after reading it, before its first token (23 Dec: a request that lost slot 0 there and was sent again
+found its conversation parked whole, as long as the prompt, which a prompt cannot go on from, and read 230,245 of its
+234,341 tokens again, 130 s; `Q4E_PARK_READ_CKPT=0`: as before). When no gap fits, the pool is
 compacted if the room is there in all; when it is not, a conversation's older forms go first, then the oldest, whatever
 its size (since 11 Dec: "Two agents' long conversations parked" above; before, the pool was first fit, oldest out). What a
 conversation costs parked is about 1.8 GB a card per 120k positions, so the default holds roughly two interleaved

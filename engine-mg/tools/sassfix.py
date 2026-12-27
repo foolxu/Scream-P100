@@ -7,6 +7,11 @@ writes and only HFMA2 / HADD2 of the same straight-line stretch read (a running 
 whole life; it gets one whose bank its reader does not use already. Nothing else changes: the same instructions, order, control codes.
 Checked afterwards: the patched code is disassembled again and must be the old text with exactly the planned names (verify()).
 Registers are only taken from the pool ptxas itself used for such values in the stretch, and only from the moment it first did."""
+# 26 Dec 2026: HFMA2 and HADD2 do not read their sources at issue. On the P100 they carry barriers (a read and a write one in the control word) and
+# may read a source many cycles later. The first version took a register as free one instruction after its last reader, so a new value could
+# overwrite a source still to be read: other bits or NaN, depending on the timing. Now a register is free only from the instruction on that waits
+# for its last reader's barrier (the last reader itself may write it), a register that ptxas itself uses against that rule is left alone, and sassfix_hazards.py
+# checks the result once more on its own. A stretch that cannot be proven stays as ptxas made it. The key of the plan cache is new: old plans are not used.
 import collections
 import hashlib
 import json
@@ -15,6 +20,9 @@ import random
 import re
 import subprocess
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import sassfix_hazards
 
 LINE = re.compile(r"^\s*/\*([0-9a-f]{4,6})\*/\s+(.*?);?\s+/\* 0x([0-9a-f]{16}) \*/\s*$")
 CTRL = re.compile(r"^\s*/\* 0x([0-9a-f]{16}) \*/\s*$")
@@ -44,7 +52,7 @@ def functions(txt):
 
 
 STORE = ("ST", "STS", "STG", "STL", "SUST", "ATOM", "RED")
-# fixed latency, operands read at issue
+# plain ALU instructions; when their operands are read: sassfix_hazards.late()
 FIXED = ("HFMA2", "HADD2", "HMUL2", "FADD", "FADD32I", "FMUL", "FMUL32I", "FFMA", "FFMA32I", "FMNMX", "FSETP", "FCMP", "ISETP", "ICMP", "PSETP", "LOP", "LOP32I", "LOP3",
          "SHR", "SHL", "MOV", "MOV32I", "IADD", "IADD32I", "IADD3", "ISCADD", "ISCADD32I", "LEA", "BFE", "BFI", "SEL", "IMNMX", "XMAD", "NOP")
 FLOW = ("BRA", "SSY", "PBK", "BRK", "SYNC", "EXIT", "RET", "CAL", "JCAL", "PRET", "CONT", "PCNT", "BRX", "JMP", "BAR", "KIL")
@@ -270,6 +278,28 @@ def fix(ins, verbose=True, alu=False, seed=1):
             wb["ok"] = wb["ok"] and False   # may be live after the stretch
         pos = {k: n for n, k in enumerate(ks)}
         END = len(ks)
+        waits = [[pos[k] for k in ks if (ins[k]["ctl"] >> (11 + b)) & 1] for b in range(6)]
+
+        def after(b, p):   # the first instruction behind p that waits for barrier b
+            return min([q for q in waits[b] if q > p] + [END])
+
+        def rel(k):   # from where on k's sources may be written
+            g = sassfix_hazards.late(ins[k]["txt"], ins[k]["ctl"])
+            if g is None and D[k][0] in FIXED:
+                raise Unsafe(f"{ins[k]['txt']} at {ins[k]['at']:#x} without a barrier")
+            return pos[k] if g is None or g == "now" else after(g, pos[k])   # (None: a memory access, below)
+
+        def span(a, uses, lands):   # (from, to, last): a value written at a, its uses; from "to" on the register may be written, and by the instruction "last" itself, its last reader (its own result comes after its own reading)
+            last = max([pos[u] for u in uses], default=None)
+            others = max([rel(u) for u in uses if pos[u] != last] + [lands])
+            return a, max([rel(u) for u in uses] + [lands]), last if last is not None and others <= last else None
+
+        def clear(e, last, s):   # a value that ends so, and one written at s
+            return e <= s or last == s
+
+        def land(k):   # from where on its result has landed
+            b = (ins[k]["ctl"] >> 5) & 7
+            return pos[k] if b > 5 else after(b, pos[k])
         free_webs = [wb for wb in webs if wb["ok"] and wb["use"]]
         pool = sorted({wb["r"] for wb in free_webs})
         first = {x: min(pos[wb["def"]] for wb in free_webs if wb["r"] == x) for x in pool}
@@ -277,18 +307,16 @@ def fix(ins, verbose=True, alu=False, seed=1):
         busy = {x: [] for x in pool}
         for wb in webs:
             if not (wb["ok"] and wb["use"]) and wb["r"] in busy:
-                e = END if wb["dead"] is None else max([pos[u[0]] for u in wb["use"]] + [pos[wb["def"]]])
-                busy[wb["r"]].append((pos[wb["def"]], e))
+                busy[wb["r"]].append((pos[wb["def"]], END, None) if wb["dead"] is None else span(pos[wb["def"]], [u[0] for u in wb["use"]], land(wb["def"])))
         for x in pool:
             ev = sorted((pos[k], t) for k, t in fixed.get(x, []))
             wdefs = sorted(pos[wb["def"]] for wb in webs if wb["r"] == x)
             for n, (p, t) in enumerate(ev):
                 if t == "w":   # a fixed value: until its last fixed read before the next definition, or the end when none follows
                     nxt = min([q for q, u in ev if u == "w" and q > p] + [q for q in wdefs if q > p] + [END])
-                    reads = [q for q, u in ev if u == "r" and p < q <= nxt]
-                    busy[x].append((p, END if nxt == END else max(reads + [p])))
+                    busy[x].append((p, END, None) if nxt == END else span(p, [ks[q] for q, u in ev if u == "r" and p < q <= nxt], land(ks[p])))
                 elif not any(u == "w" and q < p for q, u in ev) and not any(q < p for q in wdefs):
-                    busy[x].append((0, p))
+                    busy[x].append((-1, rel(ks[p]), None) if any(u == "r" and q > p for q, u in ev) else span(-1, [ks[q] for q, u in ev if u == "r" and q <= p], 0))
         # everything that is not a plain ALU instruction (memory, conversions I2F / F2F, MUFU, RRO, S2R ...) may read its registers after it has
         # issued and write after others have: 22 Dec, 0 of 20 texts the same before this covered more than memory
         defs = collections.defaultdict(list)
@@ -299,14 +327,11 @@ def fix(ins, verbose=True, alu=False, seed=1):
             if D[k][0] not in FIXED:
                 for x in D[k][2]:   # a late write nobody waits for: the register is not free before ptxas used it again
                     if x in busy and not any(pos[k] < q for q, t in [(pos[j], u) for j, u in fixed.get(x, [])] if t == "r"):
-                        busy[x].append((pos[k], min([q for q in defs[x] if q > pos[k]] + [END])))
+                        busy[x].append((pos[k], min([q for q in defs[x] if q > pos[k]] + [END]), None))
                 for x in D[k][3]:
                     if x in busy:
-                        busy[x].append((pos[k] - 1, min([q for q in defs[x] if q > pos[k]] + [END])))
-        taken = {x: sorted(b) for x, b in busy.items()}
-
-        def is_free(x, a, b):   # (a, b]: written at a, last read at b (another value may be last read at a, or written at b)
-            return a >= first[x] and all(b <= s or a >= e for s, e in taken[x])
+                        busy[x].append((pos[k] - .5, min([q for q in defs[x] if q > pos[k]] + [END]), None))
+        taken = {x: sorted(b, key=lambda v: v[:2]) for x, b in busy.items()}
 
         n0, c0 = conflicts(ins, ks)
         # per read: the banks its instruction already uses (uncached)
@@ -330,7 +355,7 @@ def fix(ins, verbose=True, alu=False, seed=1):
         # from ptxas's own (valid) assignment: exchange two registers for a chain of overlapping values (Kempe chains) while the
         # number of conflicts does not grow
         for wb in free_webs:
-            wb["a"], wb["b"] = pos[wb["def"]], max(pos[u[0]] for u in wb["use"])
+            wb["a"], wb["b"], wb["last"] = span(pos[wb["def"]], [u[0] for u in wb["use"]], land(wb["def"]))
             wb["x"] = wb["r"]
             bad = collections.Counter(v for u in wb["use"] for v in badbank[u])
             wb["cost"] = [bad[v] for v in range(4)]
@@ -339,7 +364,15 @@ def fix(ins, verbose=True, alu=False, seed=1):
         at_reg = {x: [wb for wb in free_webs if wb["x"] == x] for x in pool}
 
         def fits(wb, x):
-            return wb["a"] >= first[x] and all(wb["b"] <= s or wb["a"] >= e for s, e in taken[x])
+            return wb["a"] >= first[x] and all(clear(wb["b"], wb["last"], s) or clear(e, last, wb["a"]) for s, e, last in taken[x])
+
+        for x in list(pool):   # the rule against ptxas's own registers. ptxas knows more than the rule (it writes a load's address register again before the
+            # load's barrier): such a register is left alone, its values stay in it and no other one comes in
+            v = sorted((q["a"], q["b"], q["last"] or -9) for q in at_reg[x])
+            if any(not clear(p[1], p[2], q[0]) for p, q in zip(v, v[1:])) or not all(fits(q, x) for q in at_reg[x]):
+                pool.remove(x)
+                for q in at_reg[x]:
+                    q["pin"] = True
 
         def chain(wb, x):   # the values to move between wb's register and x, or None
             r, comp, todo = wb["x"], {id(wb): wb}, [wb]
@@ -348,7 +381,7 @@ def fix(ins, verbose=True, alu=False, seed=1):
                 if q["pin"] or not fits(q, x if q["x"] == r else r):
                     return None
                 for o in at_reg[x if q["x"] == r else r]:
-                    if id(o) not in comp and not (o["b"] <= q["a"] or o["a"] >= q["b"]):
+                    if id(o) not in comp and not (clear(o["b"], o["last"], q["a"]) or clear(q["b"], q["last"], o["a"])):
                         comp[id(o)] = o
                         todo.append(o)
                         if len(comp) > 400:
@@ -391,8 +424,8 @@ def fix(ins, verbose=True, alu=False, seed=1):
             if not moved:
                 break
         for x in pool:   # no two values in a register at once
-            v = sorted((q["a"], q["b"]) for q in at_reg[x])
-            assert all(p[1] <= q[0] for p, q in zip(v, v[1:])), "overlap"
+            v = sorted((q["a"], q["b"], q["last"] or -9) for q in at_reg[x])
+            assert all(clear(p[1], p[2], q[0]) for p, q in zip(v, v[1:])), "overlap"
         for wb in free_webs:
             if wb["x"] != wb["r"]:
                 ren[(wb["def"], "d")] = wb["x"]
@@ -400,6 +433,12 @@ def fix(ins, verbose=True, alu=False, seed=1):
                     ren[(k, s)] = wb["x"]
                 done += 1
         prove(ins, ks, D, ren)
+        by = collections.defaultdict(dict)
+        for (k, f), x in ren.items():
+            by[k][f] = x
+        bad = sassfix_hazards.check([{"txt": newtext(i, by[k]) if k in by else i["txt"], "ctl": i["ctl"]} for k, i in enumerate(ins)], ins, ks[0], ks[-1])
+        if bad:
+            raise Unsafe(f"{len(bad)} registers in use: {bad[0]}")
         n1, c1 = conflicts(ins, ks, lambda k, f: ren.get((k, f), fld(ins[k]["hex"], f)))
         tot[0] += n0
         tot[1] += c0
@@ -419,6 +458,24 @@ def newtext(i, m):   # the instruction's text with fields renamed (for the check
     return op + " " + ",".join(args)
 
 
+def place(blob, name):
+    """the offset of section .text.NAME of a 64-bit ELF file, None: not there"""
+    if blob[:5] != b"\x7fELF\x02":
+        return None
+    n = lambda o, k: int.from_bytes(blob[o:o + k], "little")
+    so, sz, num, stri = n(0x28, 8), n(0x3A, 2), n(0x3C, 2), n(0x3E, 2)
+    if num == 0 or stri == 0xFFFF:   # (many sections: the numbers are in the first header)
+        num, stri = num or n(so + 0x20, 8), n(so + 0x28, 4) if stri == 0xFFFF else stri
+    st = n(so + stri * sz + 0x18, 8)
+    want, hit = b".text." + name.encode() + b"\0", []
+    for k in range(num):
+        h = so + k * sz
+        o = st + n(h, 4)
+        if blob[o:o + len(want)] == want:
+            hit.append(n(h + 0x18, 8))
+    return hit[0] if len(hit) == 1 else None
+
+
 def main():
     src, dst = sys.argv[1:3]
     want = sys.argv[3].split(",") if len(sys.argv) > 3 else [""]
@@ -426,11 +483,11 @@ def main():
     quiet = "SASSFIX_QUIET" in os.environ
     blob = bytearray(open(src, "rb").read())
     fs = functions(dump(src))
-    plan, used = {}, set()
+    plan = {}
     for name, ins in fs.items():
         if not any(w in name for w in want) or sum(i["txt"].startswith("HFMA2") for i in ins) < 100:
             continue
-        key = hashlib.sha1(b"9" + b"".join(i["hex"].to_bytes(8, "little") + i["ctl"].to_bytes(3, "little") for i in ins)).hexdigest()
+        key = hashlib.sha1(b"11" + b"".join(i["hex"].to_bytes(8, "little") + i["ctl"].to_bytes(3, "little") for i in ins)).hexdigest()
         cf = os.path.join(cache, key + ".json") if cache else None
         if cf and os.path.exists(cf):
             j = json.load(open(cf))
@@ -457,20 +514,8 @@ def main():
         by = collections.defaultdict(dict)
         for (k, f), x in ren.items():
             by[k][f] = x
-        # the code's place in the file: its bytes, control words between
-        code = b"".join(i["hex"].to_bytes(8, "little") for i in ins[:3])
-        at = -1
-        p = 0
-        while True:
-            p = blob.find(code, p)
-            if p < 0:
-                break
-            if p >= 8 and p not in used and all(int.from_bytes(blob[p - 8 + i["at"]:p + i["at"]], "little") == i["hex"] for i in ins):
-                at = p - 8
-                used.add(p)
-                break
-            p += 8
-        if at < 0:
+        at = place(blob, name)   # the code's place in the file: the section named after the kernel (two kernels may have the same bytes)
+        if at is None or not all(int.from_bytes(blob[at + i["at"]:at + i["at"] + 8], "little") == i["hex"] for i in ins):
             raise SystemExit("  the code is not in the file as disassembled")
         for k, m in by.items():
             i = ins[k]

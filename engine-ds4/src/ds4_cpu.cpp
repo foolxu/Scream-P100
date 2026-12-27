@@ -9,6 +9,7 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 
 namespace ds4 {
 #if defined(DS41) && defined(__AVX512VNNI__)
@@ -162,7 +163,7 @@ float split16(const float* x, int n, int8_t* hi, uint8_t* lo) {
     }
     return st;
 }
-#else   // a build without AVX-512 (CPUFLAGS=-mavx build.sh): the same steps in plain code, only to test the engine around them
+#else   // a build without AVX-512 VNNI: the same steps in plain code, only to test the engine around them (DS4_CPU_PLAIN=1)
 template <bool B8> inline float dot(const MatFmt& f, const uint8_t* half, int r, const int8_t* hi, const uint8_t* lo, const float* bs) {
     float w[Nn];
     unpack_row(f, half, r, w);
@@ -219,13 +220,20 @@ void take_x(const uint32_t* w, uint32_t tag, float scale, float* out) {
     }
 #endif
 }
+#ifdef __AVX512VNNI__
+const bool CPU_VNNI = true;
+#else
+const bool CPU_VNNI = false;
+#endif
 bool CpuExperts::supported() {
 #ifdef __AVX512VNNI__
     for (int ok : {__builtin_cpu_supports("avx512f"), __builtin_cpu_supports("avx512bw"), __builtin_cpu_supports("avx512dq"), __builtin_cpu_supports("avx512vl"),
                    __builtin_cpu_supports("avx512vnni"), __builtin_cpu_supports("bmi2")})
         if (!ok) return false;
-#endif
     return true;
+#else
+    return std::getenv("DS4_CPU_PLAIN");   // (a copy to the cards is much faster than this code)
+#endif
 }
 CpuExperts::CpuExperts(int n) : left_(64) {
     for (int i = 0; i < n; ++i) th_.emplace_back([this, i] { loop(i); });

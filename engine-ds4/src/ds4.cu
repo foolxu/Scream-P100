@@ -74,6 +74,9 @@ static inline void ck_(cudaError_t e, const char* what, const char* file, int li
     quit_with(2);
 }
 #define CK(x) ck_((x), #x, __FILE__, __LINE__)
+#ifndef DS4_ARCH
+#define DS4_ARCH 60   // build.sh's ARCH: the cards the engine is built for
+#endif
 
 namespace ds4 {
 using q4e::GgufMin;
@@ -99,12 +102,16 @@ struct Q8 {
     int8_t* q = nullptr;
     uint16_t* s = nullptr;
     int rows = 0, cols = 0;
+    uint4* n5 = nullptr;                          // or the file's Q5_K at 6 bits a weight (ds4_quant.hpp's q5_row): nibbles, fifth bits, steps and minima
+    uint32_t *h5 = nullptr, *m5 = nullptr;
 };
 struct Part { const GTensor* t; int r0, nr, c0, nc; };   // rows [r0, r0 + nr) x columns [c0, c0 + nc) of a tensor (matrices one behind the other: all their rows)
 struct HQ8 {
     int rows = 0, cols = 0;
     std::vector<int8_t> q;
     std::vector<uint16_t> s;
+    std::vector<uint8_t> n5;
+    std::vector<uint32_t> h5, m5;
 };
 // the parts one under another in Q8_0: a Q8_0 tensor's blocks as they are, others requantized
 static HQ8 make_q8(const std::vector<Part>& ps) {
@@ -136,6 +143,31 @@ static HQ8 make_q8(const std::vector<Part>& ps) {
             }
         });
         at += p.nr;
+    }
+    return h;
+}
+// the same, but parts that are all Q5_K keep their weights: 6 bits instead of 8.5 (DS4_Q5=0, and the default of an sm_60 build: requantized to Q8_0 as well)
+static HQ8 make_dense(const std::vector<Part>& ps) {
+    static const bool on = env_i("DS4_Q5", DS4_ARCH != 60) != 0;
+    bool all = on;
+    for (auto& p : ps) all = all && p.t->type == q4e::G_Q5_K && p.nc == ps[0].nc && p.nc % 32 == 0 && p.c0 % 32 == 0;
+    if (!all) return make_q8(ps);
+    HQ8 h;
+    h.cols = ps[0].nc;
+    for (auto& p : ps) h.rows += p.nr;
+    const size_t nb = (size_t) h.cols / 32, pad = ((size_t) h.rows + 7) / 8 * 8;   // (whole warps read whole groups of rows)
+    h.n5.assign(pad * nb * 16, 0), h.h5.assign(pad * nb, 0), h.m5.assign(pad * nb, 0);
+    size_t at = 0;
+    for (auto& p : ps) {
+        const GTensor& t = *p.t;
+        if (p.r0 + p.nr > t.ne[1] * t.ne[2] || p.c0 + p.nc > t.ne[0]) throw std::runtime_error("ds4: the shape of " + t.name);
+        par_for((p.nr + 63) / 64, [&](int k) {
+            for (int r = 64 * k; r < std::min(p.nr, 64 * k + 64); ++r) {
+                const size_t o = (at + (size_t) r) * nb;
+                q5_row(t.data + (size_t) (p.r0 + r) * t.row_bytes(), p.c0, p.nc, h.n5.data() + o * 16, h.h5.data() + o, h.m5.data() + o);
+            }
+        });
+        at += (size_t) p.nr;
     }
     return h;
 }
@@ -462,7 +494,9 @@ struct Card : Rows {
     }
     Q8 up(const HQ8& h) {
         Q8 m;
-        m.rows = h.rows, m.cols = h.cols, m.q = up(h.q.data(), h.q.size()), m.s = up(h.s.data(), h.s.size());
+        m.rows = h.rows, m.cols = h.cols;
+        if (!h.n5.empty()) m.n5 = (uint4*) up(h.n5.data(), h.n5.size()), m.h5 = up(h.h5.data(), h.h5.size()), m.m5 = up(h.m5.data(), h.m5.size());
+        else m.q = up(h.q.data(), h.q.size()), m.s = up(h.s.data(), h.s.size());
         return m;
     }
 };
@@ -889,7 +923,7 @@ struct Engine {
             const HQ8 aw = make_q8(ap);
             HQ8 iqb, ekv;
             if (idx) iqb = make_q8({full(bn(il, "indexer.attn_q_b.weight"))});
-            if (in(egs)) ekv = make_q8({full(bn(il, "engram_kv.weight"))});
+            if (in(egs)) ekv = make_dense({full(bn(il, "engram_kv.weight"))});
             for (Card& K : cards) {
                 Layer& L = K.L[(size_t) il];
                 on(K);
@@ -930,11 +964,11 @@ struct Engine {
                 L.aw = K.up(aw);
                 if (ratio == R4) L.iqb = K.up(iqb);
 #endif
-                L.qb = K.up(make_q8({rows(bn(il, "attn_q_b.weight"), c)}));
-                L.oa = K.up(make_q8({rows(bn(il, "attn_output_a.weight"), c)}));
-                L.ob = K.up(make_q8({cols(bn(il, "attn_output_b.weight"), c)}));
-                L.sgu = K.up(make_q8({rows(bn(il, "ffn_gate_shexp.weight"), c), rows(bn(il, "ffn_up_shexp.weight"), c)}));
-                L.sdn = K.up(make_q8({cols(bn(il, "ffn_down_shexp.weight"), c)}));
+                L.qb = K.up(make_dense({rows(bn(il, "attn_q_b.weight"), c)}));
+                L.oa = K.up(make_dense({rows(bn(il, "attn_output_a.weight"), c)}));
+                L.ob = K.up(make_dense({cols(bn(il, "attn_output_b.weight"), c)}));
+                L.sgu = K.up(make_dense({rows(bn(il, "ffn_gate_shexp.weight"), c), rows(bn(il, "ffn_up_shexp.weight"), c)}));
+                L.sdn = K.up(make_dense({cols(bn(il, "ffn_down_shexp.weight"), c)}));
                 L.afn = woven(K, bn(il, "hc_attn_fn.weight")), L.abase = f32(K, bn(il, "hc_attn_base.weight"));
                 L.ascale = f32(K, bn(il, "hc_attn_scale.weight")), L.anorm = f32(K, bn(il, "attn_norm.weight"));
                 L.ffn = woven(K, bn(il, "hc_ffn_fn.weight")), L.fbase = f32(K, bn(il, "hc_ffn_base.weight"));
@@ -1012,10 +1046,11 @@ struct Engine {
             if (po.t->type == q4e::G_Q4_K && po.nc % 256 == 0 && env_i("DS4_OUT4", 1)) {
                 const HQ4 h = make_q4(*po.t, po.r0, po.nr);
                 K.out4.q = (uint4*) K.up(h.q.data(), h.q.size()), K.out4.s = (uint32_t*) K.up(h.s.data(), h.s.size()), K.out4.rows = h.rows, K.out4.cols = h.cols;
-            } else K.out = K.up(make_q8({po}));
+            } else K.out = K.up(make_dense({po}));
             tables(K);
             buffers(K);
         }
+        if (!a.virt) inboxes();
         const double t1 = now_s();
         // the experts' halves in page-locked RAM
         double slow = 0;
@@ -1125,6 +1160,7 @@ struct Engine {
         // the CPU's share of the misses
         const int hw = (int) std::thread::hardware_concurrency(), nt = env_i("DS4_CPU_THREADS", std::max(0, hw / 2 - 1));
         if (nt > 1 && CpuExperts::supported()) cpu.reset(new CpuExperts(nt - 1)), cpu->bits8 = env_i("DS4_CPU_BITS", 16) == 8;
+        else if (nt > 1) std::fprintf(stderr, "ds4: built without AVX-512 VNNI: the cards compute every expert\n");
         cpu_ms = std::getenv("DS4_CPU_MS") ? (float) std::atof(std::getenv("DS4_CPU_MS")) : (V41 ? 6.f : 2.2f) / (float) std::max(1, nt);
         plans.resize((size_t) NL);
         std::fprintf(stderr,
@@ -1168,12 +1204,37 @@ struct Engine {
             for (int c = 0; c < NC; ++c) CK(cudaSetDevice(c)), CK(cudaFree(d[c]));
             if (ok) {
                 std::fprintf(stderr, "ds4: copies between the cards %s, %.1f GB/s\n", p2p ? "card to card" : "through host memory", 2.0 * n * 4 / t / 1e9);
+                far = !p2p;
                 return;
             }
             if (!p2p) throw std::runtime_error("ds4: copies between the cards do not arrive");
             p2p = false;
             for (int c = 0; c < NC; ++c) CK(cudaSetDevice(c)), cudaDeviceDisablePeerAccess(1 - c), cudaGetLastError();
         }
+    }
+    // The windows' exchange. Without peer access a card's words must reach the other one through RAM while that one waits for them; if they do
+    // not, the driver's copies stay
+    void inboxes() {
+        if (far) {
+            const int n = XR << 13;
+            for (int c = 0; c < NC && far; ++c) {   // card c's words
+                Card &K = cards[c], &O = cards[1 - c];
+                const unsigned long long base = 0x9e3779b97f4a7c15ull * (unsigned long long) (c + 1);
+                int bad = 0, *b;
+                CK(cudaSetDevice(O.dev)), CK(cudaMalloc((void**) &b, 4)), CK(cudaMemset(b, 0, 4)), CK(cudaDeviceSynchronize());
+                k_probe_get<<<16, 256, 0, O.s>>>(O.in, n, base, b);
+                CK(cudaGetLastError());
+                CK(cudaSetDevice(K.dev));
+                k_probe_put<<<16, 256, 0, K.s>>>(O.in, n, base);
+                CK(cudaGetLastError()), CK(cudaStreamSynchronize(K.s));
+                CK(cudaSetDevice(O.dev));
+                CK(cudaMemcpyAsync(&bad, b, 4, cudaMemcpyDeviceToHost, O.s)), CK(cudaStreamSynchronize(O.s)), CK(cudaFree(b));
+                std::memset(O.in, 0, (size_t) XR << 16);
+                far = bad == 0;
+            }
+            if (!far) std::fprintf(stderr, "ds4: words stored in host memory do not reach the other card\n");
+        }
+        std::fprintf(stderr, "ds4: the windows' exchange: %s\n", !words() ? "copies by the driver" : p2p ? "words, card to card" : "words, through page-locked RAM");
     }
 #ifdef DS41
     void tables(Card& K) {
@@ -1237,6 +1298,8 @@ struct Engine {
     int eg_bank = 0;                          // the running chunk's
     void eg_open(const std::string& k, int n) {
         etab = &g.t("per_layer_token_embd.weight"), ne = n;
+        if (ne > 2) throw std::runtime_error("ds4: more than two Engram layers");
+        for (auto& x : ew.got) x.store(0);
         emul = g.ua(k + "ple.layer_multipliers"), eoff = g.ua(k + "ple.head_offsets"), epri = g.ua(k + "ple.head_vocab_sizes"), emap = g.ia(k + "engram.token_map");
         const int64_t pad = g.i(k + "engram.pad_token_id");
         if (etab->type != q4e::G_IQ4_NL || etab->ne[0] != EGD || emul.size() != (size_t) ne * 4 || eoff.size() != (size_t) ne * EGR || epri.size() != eoff.size() || pad >= (int64_t) emap.size()) throw std::runtime_error("ds4: the Engram table is not as expected");
@@ -1252,7 +1315,8 @@ struct Engine {
                 for (int r = 0; r < EGR; ++r) std::memcpy(bank(t.b) + (((size_t) t.e * ecap + (size_t) k) * EGR + (size_t) r) * EGB, at[r], EGB);
             }
         };
-        for (int i = a.chunk > 0 ? env_i("DS4_ENGRAM_READERS", 96) : 0; i > 0; --i) io.th.emplace_back([this] { io.loop(); });
+        ew.th = std::thread([this] { eg_loop(); });
+        for (int i = a.chunk > 0 ? std::max(1, env_i("DS4_ENGRAM_READERS", 96)) : 0; i > 0; --i) io.th.emplace_back([this] { io.loop(); });
         const uintptr_t lo = (uintptr_t) etab->data & ~(uintptr_t) 4095;
         madvise((void*) lo, (uintptr_t) etab->data + etab->nbytes - lo, MADV_RANDOM);
     }
@@ -1310,25 +1374,61 @@ struct Engine {
         const int nb = (K.T + EgIo::B - 1) / EgIo::B;
         for (int i = t0 / EgIo::B; i <= (t1 - 1) / EgIo::B; ++i) while (!K.got[(size_t) (e * nb + i)].load(std::memory_order_acquire)) doze();
     }
-    // the rows of the tokens ids[t0 .. t1), which follow toks: the kernel fetches the pages it lacks many at a time, then they are copied
-    void eg_rows(const int* ids, int T) {
-        const int p0 = (int) toks.size();
-        const uint8_t* at[TW * 2 * EGR];
-        if (ne > 2) throw std::runtime_error("ds4: more than two Engram layers");
-        size_t i = 0;
-        for (int t = 0; t < T; ++t) {
-            int64_t c[4];   // [3]: the token itself
-            for (int k = 0; k < 4; ++k) { const int p = p0 + t - k; c[3 - k] = p < 0 ? -1 : eg_id(p < p0 ? toks[(size_t) p] : ids[p - p0]); }
-            for (int e = 0; e < ne; ++e, i += EGR) eg_at(c + 3, e, at + i);
+    // A window's rows are read by a thread of their own while the cards work, the first Engram layer's first: a layer waits for its own only
+    struct EgWin {
+        const uint8_t* at[2][TW * EGR];
+        std::atomic<int> got[2];              // the last window whose rows are there
+        int T = 0, seq = 0;
+        bool quit = false;
+        std::mutex mu;
+        std::condition_variable cv;
+        std::thread th;
+        ~EgWin() {
+            { std::lock_guard<std::mutex> l(mu); quit = true; }
+            cv.notify_all();
+            if (th.joinable()) th.join();
         }
-        const size_t n = i;
-        for (i = 0; i < n; ++i) {
-            const uint8_t* p = at[i];
+    } ew;
+    bool eg_ahead = env_i("DS4_EG_AHEAD", 1) != 0;
+    // a layer's rows: the kernel fetches the pages it lacks many at a time, then they are copied
+    void eg_copy(int e) {
+        const int n = ew.T * EGR;
+        for (int i = 0; i < n; ++i) {
+            const uint8_t* p = ew.at[e][i];
             const uintptr_t lo = (uintptr_t) p & ~(uintptr_t) 4095;
             madvise((void*) lo, (uintptr_t) p + EGB - lo, MADV_WILLNEED);
         }
-        i = 0;
-        for (int t = 0; t < T; ++t) for (int e = 0; e < ne; ++e) for (int r = 0; r < EGR; ++r) std::memcpy(bank(2) + (size_t) ((e * TW + t) * EGR + r) * EGB, at[i++], EGB);
+        for (int i = 0; i < n; ++i) std::memcpy(bank(2) + (size_t) (e * TW * EGR + i) * EGB, ew.at[e][i], EGB);
+        ew.got[e].store(ew.seq, std::memory_order_release);
+    }
+    void eg_loop() {
+        int done = 0;
+        std::unique_lock<std::mutex> l(ew.mu);
+        for (;;) {
+            ew.cv.wait(l, [&] { return ew.quit || ew.seq != done; });
+            if (ew.quit) return;
+            done = ew.seq, l.unlock();
+            for (int e = 0; e < ne; ++e) eg_copy(e);
+            l.lock();
+        }
+    }
+    void eg_have(int e) const { while (ew.got[e].load(std::memory_order_acquire) != ew.seq) doze(); }
+    // the rows of the tokens ids[t0 .. t1), which follow toks
+    void eg_rows(const int* ids, int T) {
+        const int p0 = (int) toks.size();
+        for (int e = 0; e < ne; ++e) eg_have(e);   // (a window that failed may have left its thread at work)
+        for (int t = 0; t < T; ++t) {
+            int64_t c[4];   // [3]: the token itself
+            for (int k = 0; k < 4; ++k) { const int p = p0 + t - k; c[3 - k] = p < 0 ? -1 : eg_id(p < p0 ? toks[(size_t) p] : ids[p - p0]); }
+            for (int e = 0; e < ne; ++e) eg_at(c + 3, e, ew.at[e] + t * EGR);
+        }
+        {
+            std::lock_guard<std::mutex> l(ew.mu);
+            ew.T = T;
+            if (!eg_ahead) { for (int e = 0; e < ne; ++e) eg_copy(e); return; }
+            ++ew.seq;
+        }
+        ew.cv.notify_all();
     }
     void eg_fetch(const int* ids, int T, int more = -1) {   // more < 0: a window's
         if (!ne) return;
@@ -1351,6 +1451,7 @@ struct Engine {
     }
     void engram(Card& K, const Layer& L, int T) {   // a window's
         float *x = K.ey, *kv = K.ey + (size_t) T * EGW;
+        eg_have(L.eg);
         k_eg_rows41<<<T, EGR * 8, 0, K.s>>>(bank(2) + (size_t) (L.eg * TW) * EGR * EGB, x);
         mvq(K, L.ekv, x, EGW, kv, 5 * N, T);
         k_engram41<<<T, BN, 0, K.s>>>(kv, L.egate, K.st, K.rs, eps);
@@ -1433,9 +1534,13 @@ struct Engine {
             if (K.c == 0) hw1 = (float*) mapped((size_t) K.dw2.cols * 4);
 #endif
         }
-        K.in = (unsigned long long*) (((uintptr_t) K.dalloc((size_t) (XR + 1) << 16) + 0xffff) & ~(uintptr_t) 0xffff);   // each exchange's rows in a page of 64 KiB
+        void* in = nullptr;
+        if (far) CK(cudaHostAlloc(&in, (size_t) (XR + 1) << 16, cudaHostAllocPortable | cudaHostAllocMapped));
+        else in = K.dalloc((size_t) (XR + 1) << 16);
+        K.in = (unsigned long long*) (((uintptr_t) in + 0xffff) & ~(uintptr_t) 0xffff);   // each exchange's rows in a page of 64 KiB
         static_assert(TW * N / 2 * 8 <= 65536, "an exchange must fit a page");
-        CK(cudaMemset(K.in, 0, (size_t) XR << 16));
+        if (far) std::memset(K.in, 0, (size_t) XR << 16);
+        else CK(cudaMemset(K.in, 0, (size_t) XR << 16));
         for (auto& w : K.hcg) w = (unsigned long long*) K.dalloc((size_t) TW * HcG * 8), CK(cudaMemset(w, 0, (size_t) TW * HcG * 8));
         if (P.TC && K.c == 0) {
             const size_t n = (size_t) (phn = std::min(P.TC, spec_min));
@@ -1546,16 +1651,26 @@ struct Engine {
         if (st != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("ds4: cublasSgemm failed (" + std::to_string((int) st) + ")");
     }
     // G matrices of nr rows times the f16 rows X (k_rows_half<1>'s, scales xs): tiles of 128 tokens, a rest of up to 64 in one of 64
-    void gemm8(Card& K, const int8_t* q, const uint16_t* s, int cols, int nr, int G, const __half* X, const float* xs, int T, float* Y, int ldy, int acc) {
+    void gemm8(Card& K, const Q8& W, int r0, int cols, int nr, int G, const __half* X, const float* xs, int T, float* Y, int ldy, int acc) {
         const int rest = T % 128, T1 = rest && rest <= 64 ? T - rest : T;
-        if (T1) k_gemm8<128, 32, 3><<<dim3((T1 + 127) / 128, nr / BR8, G), 128, 0, K.s>>>(q, s, cols, nr, X, xs, 0, T1, Y, ldy, acc);
-        if (T1 < T) k_gemm8<64, 16, 6><<<dim3(1, nr / BR8, G), 64, 0, K.s>>>(q, s, cols, nr, X, xs, T1, T, Y, ldy, acc);
+        const size_t k = (size_t) r0 * (size_t) (cols / 32);
+        if (W.n5) {
+            const int8_t* q = (const int8_t*) (W.n5 + k);
+            const uint16_t* s = (const uint16_t*) (W.m5 + k);
+            if (T1) k_gemm8<128, 32, 3, true><<<dim3((T1 + 127) / 128, nr / BR8, G), 128, 0, K.s>>>(q, W.h5 + k, s, cols, nr, X, xs, 0, T1, Y, ldy, acc);
+            if (T1 < T) k_gemm8<64, 16, 6, true><<<dim3(1, nr / BR8, G), 64, 0, K.s>>>(q, W.h5 + k, s, cols, nr, X, xs, T1, T, Y, ldy, acc);
+            return;
+        }
+        const int8_t* q = W.q + k * 32;
+        const uint16_t* s = W.s + k;
+        if (T1) k_gemm8<128, 32, 3><<<dim3((T1 + 127) / 128, nr / BR8, G), 128, 0, K.s>>>(q, nullptr, s, cols, nr, X, xs, 0, T1, Y, ldy, acc);
+        if (T1 < T) k_gemm8<64, 16, 6><<<dim3(1, nr / BR8, G), 64, 0, K.s>>>(q, nullptr, s, cols, nr, X, xs, T1, T, Y, ldy, acc);
     }
     // Y[t][0 .. nr) = X[t] . W^T (+ Y), W's rows r0 .. r0 + nr - 1
     void gemm(Card& K, const Q8& W, int r0, int nr, const float* X, int ldx, int T, float* Y, int ldy, int acc = 0) {
         Pf& P = K.pf;
         k_rows_half<1><<<T, 256, 0, K.s>>>(X, ldx, W.cols, P.x16, P.xs);
-        gemm8(K, W.q + (size_t) r0 * W.cols, W.s + (size_t) r0 * (W.cols / 32), W.cols, nr, 1, P.x16, P.xs, T, Y, ldy, acc);
+        gemm8(K, W, r0, W.cols, nr, 1, P.x16, P.xs, T, Y, ldy, acc);
     }
     void gemm(Card& K, const Q8& W, const float* X, int ldx, int T, float* Y, int ldy) { gemm(K, W, 0, W.rows, X, ldx, T, Y, ldy); }
     void rows_cp(Card& K, const void* src, Ring rs, void* dst, Ring rd, int p0, int n, int words) {
@@ -1777,7 +1892,7 @@ struct Engine {
         }
         for (int t0 = first; t0 < o.b; t0 += P.TI) {
             const int n = std::min(P.TI, o.b - t0), nc = (p0 + t0 + n) / L.ratio;
-            gemm8(K, L.iqb.q, L.iqb.s, QR, IH * ID, 1, P.qh + (size_t) t0 * QR, P.qs + t0, n, K.iq, IH * ID, 0);
+            gemm8(K, L.iqb, 0, QR, IH * ID, 1, P.qh + (size_t) t0 * QR, P.qs + t0, n, K.iq, IH * ID, 0);
             k_q<ID, false><<<dim3(IH / 8, n), 256, 0, K.s>>>(K.iq, IH, p0 + t0, L.freq, eps);
             k_rows_half<0><<<n, 256, 0, K.s>>>(K.iq, IH * ID, IH * ID, P.ih, P.is16);
             K.mark("idx: q");
@@ -1803,7 +1918,7 @@ struct Engine {
         if (i) CK(cudaStreamWaitEvent(K.s, P.ev_f[i - 1], 0));
         if (two) CK(cudaStreamWaitEvent(K.s, O.pf.ev_q[i], 0));
         K.mark("wait: blocks");
-        gemm8(K, L.qb.q, L.qb.s, QR, NHC * HD, 1, P.qh + (size_t) t0 * QR, P.qs + t0, n, K.q, NHC * HD, 2);
+        gemm8(K, L.qb, 0, QR, NHC * HD, 1, P.qh + (size_t) t0 * QR, P.qs + t0, n, K.q, NHC * HD, 2);
         k_qh<<<dim3(NHC / 8, n), 256, 0, K.s>>>((const __half*) K.q, P.qs + t0, NHC, p0 + t0, L.freq, eps, (uint32_t*) P.qa);
         K.mark("att: q_b");
         if (two && picks_blocks(L, i, p0)) CK(cudaStreamWaitEvent(K.s, O.pf.ev_l[i], 0)), K.mark("wait: lists");
@@ -1812,7 +1927,7 @@ struct Engine {
         K.mark("att: scores");
         k_att_vm<32><<<n, 512, 0, K.s>>>(K.S, K.ldS, P.mx, K.ldS / 128, nm, Y, p0, t0, L.freq, L.sink, (uint32_t*) P.x16, P.xs);
         K.mark("att: values");
-        gemm8(K, L.oa.q, L.oa.s, OAC, ORK, OGC, P.x16, P.xs, n, K.lo, OGC * ORK, 0);
+        gemm8(K, L.oa, 0, OAC, ORK, OGC, P.x16, P.xs, n, K.lo, OGC * ORK, 0);
         K.mark("att: o_a");
         gemm(K, L.ob, K.lo, OGC * ORK, n, K.part + (size_t) t0 * N, N);
         K.mark("att: o_b");
@@ -2309,7 +2424,7 @@ struct Engine {
         CK(cudaMemcpyAsync(P.hsel + t * TK, K.sel + t * TK, (size_t) n * TK * 4, cudaMemcpyDeviceToHost, K.s));
         CK(cudaEventRecord(P.ev_s[i], K.s));
         k_pairs<<<(unsigned) (n * (N / 1024)), 128, 0, K.s>>>(K.xh + t * N, P.x16);
-        gemm8(K, L.sgu.q, L.sgu.s, N, 2 * FEC, 1, P.x16, K.xs + t, n, K.gu + t * 2 * FEC, 2 * FEC, 0);
+        gemm8(K, L.sgu, 0, N, 2 * FEC, 1, P.x16, K.xs + t, n, K.gu + t * 2 * FEC, 2 * FEC, 0);
         k_swiglu<<<dim3((FEC + 255) / 256, n), 256, 0, K.s>>>(K.gu + t * 2 * FEC, n, K.sh + t * FEC);
         gemm(K, L.sdn, K.sh + t * FEC, FEC, n, K.part + t * N, N);
         K.mark("shared expert");
@@ -2625,8 +2740,20 @@ struct Engine {
         const int g = RPW * nt / 32, nc = B ? T : 0;
         k_mvs<T, RPW, false, P><<<(W.rows + g - 1) / g + nc, nt, (size_t) W.cols * T * 4 / P, st>>>(W.q, W.s, W.cols, W.rows, x, ldx, gr, y, ldy, acc, B ? *B : Comb{}, nc);
     }
+    // rows at 6 bits: two a warp, 16 warps a block; x in as many parts as 48 KB ask for (every shape is within 5 % on an RTX 3060)
+    void mvq5(const Q8& W, const float* x, int ldx, float* y, int ldy, int T, int gr, int acc, cudaStream_t st) {
+        const size_t sh = (size_t) W.cols * T * 4;
+        const int P = sh <= 49152 ? 1 : 2, g = (W.rows + 31) / 32;
+#define DS4_MV5(T_, P_) k_mvs5<T_, 2, false, P_><<<g, 512, sh / P_, st>>>(W.n5, W.h5, W.m5, W.cols, W.rows, x, ldx, gr, y, ldy, acc)
+        if (T == 1) DS4_MV5(1, 1);
+        else if (T == 2) { if (P == 1) DS4_MV5(2, 1); else DS4_MV5(2, 2); }
+        else if (T == 3) { if (P == 1) DS4_MV5(3, 1); else DS4_MV5(3, 2); }
+        else { if (P == 1) DS4_MV5(4, 1); else DS4_MV5(4, 2); }
+#undef DS4_MV5
+    }
     void mvq(Card& K, const Q8& W, const float* x, int ldx, float* y, int ldy, int T, int gr = 0, int acc = 0, cudaStream_t st = nullptr, const Comb* B = nullptr) {   // B: beside it
         if (!st) st = K.s;
+        if (W.n5) return mvq5(W, x, ldx, y, ldy, T, gr, acc, st);
         if (shared_x) {   // (bench/mb_win.cu)
             const bool wide = W.cols > 1024, few = W.rows <= 2048, many = W.rows > 20000;
 #define DS4_MV(T_, R_, NT_, P_) mvs<T_, R_, P_>(W, x, ldx, y, ldy, gr, acc, st, NT_, B)
@@ -2663,7 +2790,8 @@ struct Engine {
     // a window's exchange: the experts' sum or the join writes this card's part into the other card's inbox; the join takes words as they come
     bool p2p = false;
     int xwords = env_i("DS4_XWORDS", 1), fuse = env_i("DS4_FUSE", 1);
-    bool words() const { return xwords && p2p && !a.virt; }   // (on one card a waiting kernel can hold the other's back for good: seen under WSL)
+    bool far = false;   // no peer access: the inboxes lie in page-locked RAM, where both cards reach them (as engine-m5n's, M5N_XCHG=host)
+    bool words() const { return xwords && (p2p || far) && !a.virt; }   // (on one card a waiting kernel can hold the other's back for good: seen under WSL)
     Send to_other(Card& K) { return words() ? Send{cards[1 - K.c].in + ((size_t) (K.xt % XR) << 13), (unsigned) (1 + K.xt % 65535)} : Send{}; }
     void flush(cudaStream_t s) { if (a.virt) cudaStreamQuery(s); }   // (WSL's driver keeps launches back until somebody asks)
     // the streams read for sublayer sub (2 il: attention, 2 il + 1: experts) behind the join I, in one kernel
@@ -2693,7 +2821,7 @@ struct Engine {
             if (!fuse) next = -1;
             HcIn I;
             if (words()) {
-                I.p0 = K.part, I.in = K.in + ((size_t) (K.xt % XR) << 13), I.tag = (unsigned) (1 + K.xt % 65535), I.c = K.c;
+                I.p0 = K.part, I.in = K.in + ((size_t) (K.xt % XR) << 13), I.tag = (unsigned) (1 + K.xt % 65535), I.c = K.c, I.far = far;
                 if (!sent) I.X = to_other(K);
                 ++K.xt;
             } else {
@@ -3016,7 +3144,8 @@ struct Engine {
     void k_mvs_glu(Card& K, const Layer& L, int T) {
         auto go = [&](auto t) {
             constexpr int TT = decltype(t)::value;
-            k_mvs<TT, 2, true><<<(L.sdn.rows + 15) / 16, 256, (size_t) FEC * TT * 4, K.s>>>(L.sdn.q, L.sdn.s, FEC, L.sdn.rows, K.gu, 2 * FEC, 0, K.part, N, 0, Comb{}, 0);
+            if (L.sdn.n5) k_mvs5<TT, 2, true><<<(L.sdn.rows + 15) / 16, 256, (size_t) FEC * TT * 4, K.s>>>(L.sdn.n5, L.sdn.h5, L.sdn.m5, FEC, L.sdn.rows, K.gu, 2 * FEC, 0, K.part, N, 0);
+            else k_mvs<TT, 2, true><<<(L.sdn.rows + 15) / 16, 256, (size_t) FEC * TT * 4, K.s>>>(L.sdn.q, L.sdn.s, FEC, L.sdn.rows, K.gu, 2 * FEC, 0, K.part, N, 0, Comb{}, 0);
         };
         if (T == 1) go(std::integral_constant<int, 1>()); else if (T == 2) go(std::integral_constant<int, 2>());
         else if (T == 3) go(std::integral_constant<int, 3>()); else go(std::integral_constant<int, 4>());
@@ -3130,7 +3259,8 @@ struct Engine {
         H.tk = ntk(il);
         auto both = [&](auto t) {
             constexpr int TT = decltype(t)::value;
-            k_router_gu<TT><<<TT + L.sgu.rows / (NEMAX / 16), NEMAX, (size_t) N * TT * 4, K.s>>>(K.logit, ne, L.bias, fix, escale, K.sel, K.wsel, K.xs, H, L.sgu.q, L.sgu.s, N, L.sgu.rows, K.x, K.gu);
+            if (L.sgu.n5) k_router_gu5<TT><<<TT + L.sgu.rows / (NEMAX / 16), NEMAX, (size_t) N * TT * 4, K.s>>>(K.logit, ne, L.bias, fix, escale, K.sel, K.wsel, K.xs, H, L.sgu.n5, L.sgu.h5, L.sgu.m5, N, L.sgu.rows, K.x, K.gu);
+            else k_router_gu<TT><<<TT + L.sgu.rows / (NEMAX / 16), NEMAX, (size_t) N * TT * 4, K.s>>>(K.logit, ne, L.bias, fix, escale, K.sel, K.wsel, K.xs, H, L.sgu.q, L.sgu.s, N, L.sgu.rows, K.x, K.gu);
         };
         if (T == 1) both(std::integral_constant<int, 1>());
         else if (T == 2) both(std::integral_constant<int, 2>());
@@ -3355,6 +3485,7 @@ struct Engine {
     void mtp_back(int n) {   // the conversation ends at n now
         mtp_fed = std::min(mtp_fed, n), dlo = std::min(dlo, mtp_fed), mrows = std::max(0, std::min(mrow0 + mrows, n) - mrow0);
     }
+    void other_text(int n) { mtp_fed = mrows = 0, mrow0 = flo = fend = dlo = n; }   // the n tokens now read are not the ones its inputs are there for
 #endif
     void mtp_both(const int* next, int T, int p0, int row, bool own, bool draft) {   // own: from its own streams (row of mst), else from the window's
         const double t0 = now_s();
@@ -3391,6 +3522,7 @@ struct Engine {
         mtp_fed = std::min(mtp_fed, std::max(0, n - 1));
         mrows = std::max(0, std::min(mrow0 + mrows, n) - mrow0);
     }
+    void other_text(int n) { mtp_fed = mrows = 0, mrow0 = n; }   // the n tokens now read are not the ones its inputs are there for
 #endif
     int mtp_result(float* p) const {
         const float *a0 = cards[0].mham, *a1 = cards[1].mham, *w = a1[0] > a0[0] ? a1 : a0;
@@ -3451,6 +3583,17 @@ struct Engine {
 
 #include "ds4_draft.cuh"
 #include "ds4_serve.cuh"
+
+// The CPU files' tables are made before main(), with AVX-512 code if they were compiled for it: on another processor the program would end there with SIGILL
+__attribute__((constructor(101))) static void fits_the_processor() {
+    if (!ds4::CPU_VNNI) return;
+    __builtin_cpu_init();
+    if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vl") &&
+        __builtin_cpu_supports("avx512vnni") && __builtin_cpu_supports("bmi2")) return;
+    static const char m[] = "ds4: this program was built for a processor with AVX-512 VNNI, and this one has none. Build it here (bash build.sh), or with VNNI=0\n";
+    if (write(2, m, sizeof m - 1)) {}
+    _exit(1);
+}
 
 int main(int argc, char** argv) {
     setenv("CUDA_DEVICE_MAX_CONNECTIONS", "32", 0);   // a hardware queue a stream: a kernel that waits for the other card must not hold others back
@@ -3526,15 +3669,22 @@ int main(int argc, char** argv) {
             if (E.cpu) E.cpu->bits8 = (int) num("bits", env_i("DS4_CPU_BITS", 16)) == 8;
             if (E.cpu && r.count("spin")) E.cpu->spin_ms = (int) num("spin", 60);
 
+            E.xwords = (int) num("xwords", env_i("DS4_XWORDS", 1));
             E.prune = (int) num("prune", 1), E.split_min = (int) num("split", env_i("DS4_PF_SPLIT", 1024));
             E.fetchers = (int) num("fetch", 16), E.cpub_ms = (float) num("cpub", 0.010);
             if (E.cpub && r.count("pthreads")) E.cpub->use((int) num("pthreads", 9));
+#ifdef DS41
+            E.eg_ahead = num("eg", env_i("DS4_EG_AHEAD", 1)) != 0;
+#endif
             if (num("cold", 0) != 0) {
                 E.forget_slots();
 #ifdef DS41
                 E.eg_forget();
 #endif
             }
+#ifdef DS41
+            else if (num("egcold", 0) != 0) E.eg_forget();   // only the Engram rows: a text never seen before, with warm slots
+#endif
             for (Card& K : E.cards) K.prof = num("prof", env_i("DS4_PROF", 0)) != 0;
             std::vector<int> ids;
             const std::string tok = str("tok", a.tokens);

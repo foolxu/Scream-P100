@@ -1,5 +1,6 @@
 #!/bin/bash
 # build.sh [OUT] : build engine-ds4 (DeepSeek V4 Flash on two P100) with nvcc. MODEL=v41: for DeepSeek V4.1 Flash. ARCH=sm_75 for tests on another card.
+# The CPU's experts are AVX-512 VNNI code. On a machine without it they are left out and the cards compute everything; VNNI=1 / VNNI=0 builds for another machine.
 # Guarded like m5n's: no build under 12 GiB free RAM, and nvcc stops when MemAvailable falls under 6 GiB.
 set -u
 D=$(cd "$(dirname "$0")" && pwd)
@@ -10,11 +11,17 @@ ARCH=${ARCH:-sm_60}
 avail() { awk '/^MemAvailable:/{print int($2/1048576)}' /proc/meminfo; }
 [ "$(avail)" -lt 12 ] && { echo "build: only $(avail) GiB free, no build"; exit 1; }
 CXX=${CXX:-g++-13}
-# the CPU's experts need AVX-512 code; whether the machine has it is checked when the engine starts
-CPUFLAGS=${CPUFLAGS:--mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vnni -mfma -mf16c -mbmi2 -mtune=cascadelake}
+if [ -z "${CPUFLAGS+x}" ]; then
+  if [ -z "${VNNI:-}" ]; then
+    VNNI=1
+    for f in avx512f avx512bw avx512dq avx512vl avx512_vnni fma f16c bmi2; do grep -qw "$f" /proc/cpuinfo || VNNI=0; done
+    [ "$VNNI" = 1 ] || echo "build: this processor has no AVX-512 VNNI, the cards will compute every expert (VNNI=1: a build for a processor that has it)"
+  fi
+  [ "$VNNI" = 1 ] && CPUFLAGS="-mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vnni -mfma -mf16c -mbmi2 -mtune=cascadelake" || CPUFLAGS=
+fi
 O=
 for c in $CPUS; do nice -n 10 "$CXX" -O3 -std=c++17 $M $CPUFLAGS -c "$D/src/$c.cpp" -o "$OUT.$c.o" || exit 1; O="$O $OUT.$c.o"; done
-(nice -n 10 "${NVCC:-nvcc}" -O3 -std=c++17 $M -arch="$ARCH" -ccbin "$CXX" -diag-suppress 177 -lineinfo -o "$OUT.new" "$D/src/ds4.cu" "$D/src/gguf_min.cpp" "$D/src/q4e_serve.cpp" $O -lcublas > "$OUT.log" 2>&1) &
+(nice -n 10 "${NVCC:-nvcc}" -O3 -std=c++17 $M -arch="$ARCH" -DDS4_ARCH="${ARCH#sm_}" -ccbin "$CXX" -diag-suppress 177 -lineinfo -o "$OUT.new" "$D/src/ds4.cu" "$D/src/gguf_min.cpp" "$D/src/q4e_serve.cpp" $O -lcublas > "$OUT.log" 2>&1) &
 P=$!
 while kill -0 $P 2>/dev/null; do
   if [ "$(avail)" -lt 6 ]; then echo "build: RAM low ($(avail) GiB), stopped"; pkill -P $P; kill $P; exit 1; fi

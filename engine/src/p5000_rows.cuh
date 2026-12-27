@@ -276,16 +276,29 @@ __global__ void __launch_bounds__(kP5RT) k_p5r_rows(RowArgs a) {
     }
 }
 
-// FNX_P5000_LPR=5 or 10 (1: off): gate|up of a small window (T <= 4; 10 lanes only to T = 2, for shared memory) with L lanes a row,
+// FNX_P5000_LPR=2, 4, 5, 8 or 10 (1: off): the rows of a window split into L lanes a row,
 // lane l the row's chunks l, l + L, ...: a row a lane gives 640 rows 5 blocks, and at T = 1 the card runs 5 warps an SM and waits on
 // its loads. A block is kP5LR rows; the rows' chunks of a round sit CH + 4 floats apart (the lanes' float4 reads in different banks).
+// The window's shared memory caps the lane count (p5r_lsmem below), so a wide window runs fewer lanes than its rows have chunks.
 // The lanes' sums meet in shared memory and lane 0 adds them in lane order, so a row's sum does not change from run to run.
+// A row's chunks do not have to divide by 5. Qwen4-35B-A3B's gate|up rows have 2,048 values: eight chunks of 256, so five lanes
+// leave three chunks stranded on two of them and the row keeps one lane. When the chunk count divides by 8 (2,048 values) or 4
+// (1,024), that many lanes take one chunk each, and lane 0 adds them in chunk order. The order is the single-lane kernel's, but
+// each lane rounds its own chunk before the add, so the row's sum differs from the single-lane one in the last bits. The four-run
+// types count too: Qwen4-35B-A3B's down experts have 512 values split between the two cards, so a card's down row has 256,
+// two chunks of 128: two lanes, one chunk each. On GP102 those two lanes measure faster at T = 1-6 and 1.4 ms slower at
+// T = 16, so the automatic two-lane case is limited to windows of eight tokens or less.
 constexpr int kP5LR = 32;
 inline int p5r_lpr(int T, int K, int CH) {
     static const int lpr = (int) env_int("FNX_P5000_LPR", 5);
-    if (lpr <= 1 || T > 4 || K % CH) return 1;
-    if (lpr >= 10 && T <= 2 && (K / CH) % 10 == 0) return 10;
-    return (K / CH) % 5 == 0 ? 5 : 1;
+    if (lpr <= 1 || K % CH) return 1;
+    const int nch = K / CH;
+    if (lpr >= 10 && T <= 2 && nch % 10 == 0) return 10;
+    if (lpr == 8) return nch % 8 == 0 ? 8 : 1;
+    if (lpr == 4) return nch % 4 == 0 ? 4 : 1;
+    if (lpr == 2) return nch % 2 == 0 ? 2 : 1;
+    if (nch % 5 == 0) return 5;
+    return nch % 8 == 0 ? 8 : (nch % 4 == 0 ? 4 : (nch % 2 == 0 && T <= 8 ? 2 : 1));
 }
 
 template <int TY, int TT, int L>
@@ -363,23 +376,56 @@ __global__ void __launch_bounds__(kP5LR * L) k_p5r_rows_l(RowArgs a) {
     }
 }
 
+// Shared memory a lane block needs: the round's activation rows, the lanes' reduce array, the token indices, plus the table the
+// block stages. A GP100 or GP102 block may use 48 KB (sharedMemPerBlock 49152; the SM has 96 KB), so a wide window cannot always
+// keep as many lanes as its rows have chunks.
+template <int TY, int TT, int L> constexpr size_t p5r_lsmem() {
+    constexpr int CH = 32 * kRunsGr<TY>;
+    return sizeof(float) * (size_t) TT * (L * (CH + 4) + kP5LR * L) + sizeof(int) * TT + size_t(P5RTabU<TY>::n) * 16;
+}
+constexpr size_t kP5SmemMax = 48 * 1024;
+
+// L lanes a row, halved while the block stays under 48 KB (8 lanes become 4). Halving below four is not worth it: a
+// two-lane block is 64 threads, and at T = 16 that measured 101.4 ms on a 2,048-value row against 62.7 ms single-lane.
+template <int TY, int TT, int L>
+void p5r_lane_l(const RowArgs& a, const dim3& g, size_t tab, cudaStream_t s) {
+    if constexpr (p5r_lsmem<TY, TT, L>() > kP5SmemMax) {
+        if constexpr (L == 10) p5r_lane_l<TY, TT, 5>(a, g, tab, s);
+        else if constexpr (L == 8) p5r_lane_l<TY, TT, 4>(a, g, tab, s);
+        else {
+            const dim3 one((a.N + kP5RT - 1) / kP5RT, g.y);
+            k_p5r_rows<TY, TT><<<one, kP5RT, tab, s>>>(a);
+        }
+    } else
+        k_p5r_rows_l<TY, TT, L><<<g, kP5LR * L, tab, s>>>(a);
+}
+
+template <int TY, int L>
+void p5r_lpr_launch(const RowArgs& a, const dim3& g, size_t tab, int T, cudaStream_t s) {
+    if (T <= 1) p5r_lane_l<TY, 1, L>(a, g, tab, s);
+    else if (T == 2) p5r_lane_l<TY, 2, L>(a, g, tab, s);
+    else if (T == 3) p5r_lane_l<TY, 3, L>(a, g, tab, s);
+    else if (T == 4) p5r_lane_l<TY, 4, L>(a, g, tab, s);
+    else if (T <= 6) p5r_lane_l<TY, 6, L>(a, g, tab, s);
+    else if (T <= 8) p5r_lane_l<TY, 8, L>(a, g, tab, s);
+    else if (T <= 12) p5r_lane_l<TY, 12, L>(a, g, tab, s);
+    else p5r_lane_l<TY, 16, L>(a, g, tab, s);
+}
+
 template <int TY>
 void p5r_launch(const RowArgs& a, int T, int njobs_cap, cudaStream_t s) {
     constexpr size_t smem = size_t(P5RTabU<TY>::n) * 16;
-    constexpr int RUNS = kRunsGr<TY>;
-    if constexpr (RUNS == 8) {
-        const int lpr = p5r_lpr(T, a.K, 32 * RUNS);
-        if (lpr > 1) {
-            const dim3 g((a.N + kP5LR - 1) / kP5LR, njobs_cap);
-            if (lpr == 10) {
-                if (T <= 1) k_p5r_rows_l<TY, 1, 10><<<g, kP5LR * 10, smem, s>>>(a);
-                else k_p5r_rows_l<TY, 2, 10><<<g, kP5LR * 10, smem, s>>>(a);
-            } else if (T <= 1) k_p5r_rows_l<TY, 1, 5><<<g, kP5LR * 5, smem, s>>>(a);
-            else if (T == 2) k_p5r_rows_l<TY, 2, 5><<<g, kP5LR * 5, smem, s>>>(a);
-            else if (T == 3) k_p5r_rows_l<TY, 3, 5><<<g, kP5LR * 5, smem, s>>>(a);
-            else k_p5r_rows_l<TY, 4, 5><<<g, kP5LR * 5, smem, s>>>(a);
-            return;
+    const int lpr = p5r_lpr(T, a.K, 32 * kRunsGr<TY>);
+    if (lpr > 1) {
+        const dim3 g((a.N + kP5LR - 1) / kP5LR, njobs_cap);
+        switch (lpr) {
+            case 10: p5r_lpr_launch<TY, 10>(a, g, smem, T, s); break;
+            case 8:  p5r_lpr_launch<TY, 8>(a, g, smem, T, s); break;
+            case 5:  p5r_lpr_launch<TY, 5>(a, g, smem, T, s); break;
+            case 4:  p5r_lpr_launch<TY, 4>(a, g, smem, T, s); break;
+            default: p5r_lpr_launch<TY, 2>(a, g, smem, T, s); break;
         }
+        return;
     }
     const dim3 grid((a.N + kP5RT - 1) / kP5RT, njobs_cap);
     if (T <= 1) k_p5r_rows<TY, 1><<<grid, kP5RT, smem, s>>>(a);

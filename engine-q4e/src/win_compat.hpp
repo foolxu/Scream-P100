@@ -180,6 +180,15 @@ inline int getuid_impl() { return 0; }
 inline FILE* popen_impl(const char* cmd, const char* mode) { return _popen(cmd, mode); }
 inline int pclose_impl(FILE* f) { return _pclose(f); }
 
+// 26 Dec 2026: repack_iq3xxs() in q4e.cu (UD-Q2_K_XL's IQ3_XXS gate/up rows) uses
+// __builtin_popcount on the host side. MSVC has no such builtin; a portable SWAR popcount
+// keeps the translation unit compiling without depending on a POPCNT-capable CPU.
+inline int popcount_impl(unsigned int x) {
+    x -= (x >> 1) & 0x55555555u;
+    x = (x & 0x33333333u) + ((x >> 2) & 0x33333333u);
+    return (int)(((x + (x >> 4)) & 0x0f0f0f0fu) * 0x01010101u >> 24);
+}
+
 }  // namespace q4e_win
 
 #define setenv q4e_win::setenv_impl
@@ -199,5 +208,9 @@ inline int pclose_impl(FILE* f) { return _pclose(f); }
 #undef pclose
 #endif
 #define pclose q4e_win::pclose_impl
+#ifdef __builtin_popcount
+#undef __builtin_popcount
+#endif
+#define __builtin_popcount q4e_win::popcount_impl
 
 #endif  // _WIN32

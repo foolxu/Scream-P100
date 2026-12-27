@@ -211,6 +211,11 @@ and fatbinary for reading's kernels (`k_gemm3`, `k_fa2` and the two before them)
   With the 22 Dec evening kernels a first build took 13 minutes on our PC, most of it in nvcc.
 - A warning for whoever wants to reuse the idea: memory, conversion and special-function instructions read their registers late. An
   early version of the tool did not know that, and its builds gave results that changed from run to run, while short tests passed.
+- **Builds from before 26 December 2026:** please rebuild. `HFMA2` and `HADD2` read their registers late as well when they carry a barrier, and the tool
+  did not wait for it, so a new value could overwrite a source still to be read. SentientSun found it by reading the code
+  ([issue 103](https://github.com/Megla123/Scream-P100/issues/103)) and sent the repair and a second, independent check of the finished
+  registers (`tools/sassfix_hazards.py`). We had never seen a wrong answer from it, but there was no guarantee. The repair costs some of the gain: over this
+  engine's 28 kernels 13,559 conflicts now become 3,484 (2,834 before).
 
 ## Serving (`serve/`)
 
@@ -230,8 +235,12 @@ and fatbinary for reading's kernels (`k_gemm3`, `k_fa2` and the two before them)
 - **Tokenizer:** engine-m5n's `m5n_tok` (llama.cpp's tokenizer).
 - **Power:** the cards' limits stay as you set them. `MG_READ_POWER=185:1024` (opt-in) raises them to 185 W while a read of
   1024+ tokens runs (needs password-less `sudo -n nvidia-smi -pl`).
-- `make_mg_server.py` shows how `mg_server.py` was made from engine-m5n's `m5n_server.py`: the template, the reply's parser and
-  the defaults change; the rest is the same.
+- **Monitor:** `/` and `/monitor` serve a dark mini page (Model state, Speed graphs, Context fill, Disk read per whole disk
+  from `/proc/diskstats`), fed by `/monitor/data` every 1 s; `--no-webui` turns it all off (page, feed and sampler). The page is `serve/monitor.html`, re-read
+  when its mtime changes, so editing it needs no restart.
+- `make_mg_server.py` shows how `mg_server.py` was made from engine-m5n's `m5n_server.py` of commit `20cfdb11`: the template, the reply's
+  parser and the defaults change; the rest is the same. `m5n_server.py` has gone its own way since then and the script no longer runs on
+  it, so change `mg_server.py` directly.
 
 ```
 serve/run_server.sh --model Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --drafter dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
@@ -343,5 +352,5 @@ Other switches:
 - `k_gemm` and the Q4_K f16 decoder come from engine-q4e (`q4e_pf.cuh`), as does the serving protocol (`q4e_serve.*`).
 - The drafter is Meta's DFlash 2; its math follows llama.cpp's `dflash.cpp` and `dflash2.cpp`, and its attention and top-16 come from our
   engine-inkling2.
-- The split-card exchange, the server and the tokenizer come from engine-m5n; the GGUF reader comes from the Hy4 / q4e engines.
-- Pictures (`serve/mg_vis.cpp`, `--mmproj`) are Neon-Pumpkin's work (#85), on llama.cpp's mtmd.
+- The split-card exchange, the server and the tokenizer come from engine-m5n; the GGUF reader comes from engine-q4e.
+- Pictures (`serve/mg_vis.cpp`, `--mmproj`) are Neon-Pumpkin's work (#85), on llama.cpp's mtmd, and so is the monitor page (`serve/monitor.html`, #89).

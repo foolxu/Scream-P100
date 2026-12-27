@@ -1156,6 +1156,16 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
             continue;
         }
         if (cmd != "GEN" && cmd != "BGEN" && cmd != "GENI" && cmd != "BGENI") {
+            try {
+                if (const std::string s = e.own_command(line); !s.empty()) {
+                    o.say(s);
+                    continue;
+                }
+            } catch (const std::exception& ex) {   // (a failure inside the engine: as a request's)
+                o.say(std::string("ERR ") + ex.what());
+                std::fprintf(stderr, "q4e serve: failed: %s\n", ex.what());
+                return 1;
+            }
             o.say("ERR " + cmd + ": not supported by q4e");
             continue;
         }

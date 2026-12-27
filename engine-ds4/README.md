@@ -7,10 +7,10 @@ Our own CUDA engine for two DeepSeek models on two 16 GB P100s, with the experts
 
 Written from scratch with what engine-q4e (Qwen4) and engine-m5n (Mistral 5 Nano) taught us.
 
-> ⚠️ **Test build, measured on one machine only.** Nobody else has run it yet. Reports are welcome in the
+> ⚠️ **Test build.** We measured it on one machine; one more has run V4.1 Flash since, [without a P100](#other-machines). Reports are welcome in the
 > [issues](https://github.com/Megla123/Scream-P100/issues): your cards, CPU and RAM, the engine's first lines and its tok/s.
 
-![DeepSeek V4 Flash on two Tesla P100: 974 tok/s reading, 50 tok/s writing](../docs/ds4-1223.jpg)
+![DeepSeek V4 Flash 284B on two Tesla P100: 50 tok/s writing, 974 reading 16k tokens, 97 GB of weights, the CPU as a third processor](../docs/ds4-1225.jpg)
 
 ## Speed of V4 Flash (23 Dec 2026)
 Two P100 16 GB at 175 W (PCIe x16, card to card), i9-10900X, 147 GB of RAM in unequal DIMMs, one conversation, greedy.
@@ -41,7 +41,7 @@ Short prompts are bound by the experts they miss, not by arithmetic: a new subje
 llama.cpp's CPU path rounds activations to 8 bits itself, so part of this is its own. The noise of a mean -log p is 0.004 for the long text and 0.011 for the short one.
 
 ## DeepSeek V4.1 Flash
-![DeepSeek V4.1 Flash on two Tesla P100: 1,278 tok/s reading, 42 tok/s writing](../docs/ds41-1223.jpg)
+![DeepSeek V4.1 Flash 552B on two Tesla P100: 42 tok/s writing, 1,278 reading 16k new tokens, a 111 GB table on the SSD](../docs/ds41-1225.jpg)
 
 Nearly twice the parameters of V4 Flash, and it reads long prompts faster: its experts take 1.8 bits a weight instead of 2.6, and its last layers skip
 most of a prompt. The same two cards at 175 W, the same PC, one conversation, greedy; the model and the Engram table on a SATA SSD.
@@ -87,7 +87,7 @@ took between 22.5 s (1,374 tok/s) and 27.4 s on the same day, 16,384 between 12.
 - **A reply is not repeatable to the bit** while the CPU computes experts: who takes a missing one, a card or the CPU, depends on who is free first, and their
   roundings differ. Of 24 greedy tokens the test's repeats kept 14 to 24. With `DS4_CPU_THREADS=0` all repeats were identical, at a lower speed.
 
-**What it needs:** about 115 GB of page-locked RAM for the experts, so **128 GB is the minimum** (measured with 147 GB; nobody has tried 128 yet), 232 GB of
+**What it needs:** about 115 GB of page-locked RAM for the experts, so **128 GB is the minimum** (measured with 147 GB; [with 128 GB](#other-machines) it runs when little else does), 232 GB of
 disk (244 with the drafter's files), and the CPU as above. Loading takes about 5 minutes from a SATA SSD.
 
 ```bash
@@ -133,19 +133,35 @@ The server sees from the file which model it is, and speaks its template and its
   95 % of the head's first drafts stand, but a window of two tokens takes ~40 % longer than one (the second brings its own experts), so one draft a window is about best.
 - **Going back** in a conversation: the compressed rows only grow, the short rings come from a copy in host memory, one a chunk (`DS4_CHUNK=8192`:
   3 to 4 % slower reading, twice as many places to go back to).
+- **Another conversation in between**: the one the cards hold is parked in RAM (its compressed rows, V4.1: 3.1 KB a token, and up to six copies of the short
+  rings) and comes back with its next turn, byte for byte (`DS4_PARK_MIB`).
 
 ## What it needs
 - **Two Tesla P100 16 GB**, both free, on PCIe 3.0 x16 for these speeds. Card to card (P2P) is tried first, host memory is the fallback.
 - **128 GB of RAM.** 93 GB of it is page-locked for the experts, so 96 GB is not enough. The engine
   checks this first and stops with a message.
+- **Look at `CmaFree` in `/proc/meminfo` if RAM is short.** That memory counts as free, but it cannot be page-locked. On Ubuntu's kernel `7.3.0-1003-nvidia` it was about 18 GB, held for Kexec
+  HandOver. The kernel parameter `kho=off`, and no memory set aside for `kdump`, gave 22.5 GB back on a machine with 128 GB (sbendhiba, [#101](https://github.com/Megla123/Scream-P100/issues/101)).
 - Linux, CUDA 12.x (the last with Pascal), g++-13 (or `CXX=g++-14`), cmake, Python 3 with `jinja2`, 101 GB of disk.
-- **A CPU with AVX-512 and VNNI** for the CPU's share. On an older one the engine leaves everything to the cards: the same quality, but slower, and
-  not timed with this version (an early build wrote 19 tok/s without the CPU).
+- **A CPU with AVX-512 and VNNI** for the CPU's share. Without them the engine leaves everything to the cards: the same quality, but slower
+  (an early build wrote 19 tok/s that way on two P100). `build.sh` looks at the processor it runs on and leaves the CPU's code out if it cannot run there; to build for another
+  machine, `VNNI=1` or `VNNI=0` says which it is.
+
+### Other machines
+We have run the real models on two P100 only. One report from another machine, V4.1 Flash on two different cards:
+
+- **RTX 4070 12 GB + RTX 3060 12 GB** (dexmac221, [#93](https://github.com/Megla123/Scream-P100/issues/93)): `MODEL=v41 ARCH=sm_86 bash build.sh`, no source changes. A Xeon E5-2673 v3 (AVX2, no AVX-512, so the
+  cards compute every expert), 128 GB of DDR3, PCIe 3.0 x16 without P2P. With `DS4_RAM_PROBE=0 DS4_LOAD_THREADS=1 DS4_ENGRAM_READERS=8`, 64k of context and chunks of 4,096 it
+  page-locked 115 GB and kept 10.9 % of the experts in VRAM: **28.1 tok/s** writing (median of five replies of 250 tokens), 26.9 after a prompt of 3,829 tokens. That prompt was read
+  at **423 tok/s** with DSpark loaded. On 12 GB cards the drafter did not pay: it takes slots from the experts (8.6 % left), and writing fell to 25.9. The logits were not compared with
+  llama.cpp's there. With the windows' sums exchanged through page-locked RAM (`DS4_XWORDS`, the default since) writing gained 11 %: 27.8 -> 30.8 tok/s in one run.
+
+Until 25 Dec the CPU's files were always compiled for AVX-512: on this Xeon the program ended with SIGILL before its first line.
 
 ## Try it
 ```bash
 git clone https://github.com/Megla123/Scream-P100.git && cd Scream-P100/engine-ds4
-ARCH=sm_60 bash build.sh                                   # the engine: ./ds4 (nvcc on the PATH)
+ARCH=sm_60 bash build.sh                                   # the engine: ./ds4 (nvcc on the PATH; build it on the machine that runs it)
 
 # the tokenizer, with llama.cpp as a library (tested with commit 18e1bd7, 20 Dec 2026; no CUDA needed)
 git clone https://github.com/ggml-org/llama.cpp ~/llama.cpp && L=~/llama.cpp
@@ -191,9 +207,11 @@ beside the experts, the engine halves them by itself and says so at the start. I
 | Variable | Default | |
 |---|---|---|
 | `DS4_MTP` / `DS4_SPEC` | none / 1, V4.1: 2 | the draft head's or the drafter's file; its drafts a window (server) |
-| `DS4_ENGRAM` / `DS4_ENGRAM_READERS` | none / 96 | V4.1: the Engram table's file; threads that read it for a chunk |
+| `DS4_ENGRAM` / `DS4_ENGRAM_READERS` | none / 96 | V4.1: the Engram table's file; threads that read it for a chunk (at least one) |
+| `DS4_EG_AHEAD` | 1 | V4.1: a window's Engram rows are read by a thread while the cards work, each layer waits for its own only; 0: before the window |
 | `DS4_LOOKUP` | 3 | drafts from the conversation itself (server; 0: none) |
 | `DS4_CHUNK` / `DS4_CHUNK_MIN` | 16384 / 32 | a prompt's chunks; shorter reads go in windows of 4 |
+| `DS4_PARK_MIB` / `DS4_PARK_FREE` / `DS4_PARK_MIN` | 4096 / 6144 / 512 | RAM for conversations that another one interrupted (0: none); RAM that this leaves free, in MiB; the shortest prompt worth keeping |
 | `DS4_HEAT` / `DS4_HEAT_KEEP` | `~/.cache/ds4/heat.bin` (server) / 0 | how often each expert was missed; 1: only read |
 | `DS4_RAM_PROBE` / `DS4_RAM_KEEP_GB` | 1 / 10 | the experts in RAM by its speed; what the probing leaves free |
 | `DS4_RAM_LEAVE_GB` | 6 | the engine does not start when less than this would stay free beside its experts |
@@ -206,7 +224,9 @@ beside the experts, the engine halves them by itself and says so at the start. I
 | `DS4_PF_CPU` / `DS4_PF_SPEC` | 1.3 / 768 | a pick's cost on the CPU in a chunk shorter than `DS4_PF_SPEC` (0: no CPU there) |
 | `DS4_GUESS` / `DS4_FILL` | 1 / 0 | copies ahead a layer; copies behind for experts the CPU computed |
 | `DS4_SLOTS` / `DS4_VRAM_KEEP_MIB` | what fits / 150 | expert slots a card; VRAM left free |
+| `DS4_Q5` | 1, `sm_60` builds: 0 | matrices that are Q5_K in the file stay at 6 bits a weight instead of Q8_0's 8.5; the memory goes to expert slots |
 | `DS4_P2P`, `DS4_OUT4`, `DS4_FUSE` | 1 | 0: through host memory; the output in 8 bits; separate join kernels |
+| `DS4_XWORDS` | 1 | how two cards exchange a window's sums: words that the kernels themselves store and wait for, card to card or, without P2P, through page-locked RAM; 0: copies by the driver |
 | `DS4_EFFORT`, `DS4_TEMP`, `DS4_TOP_P` | high, 0.6, 0.95 | the server's defaults (ours, not DeepSeek's recommendation) |
 
 ## What was tried, and what it brought
@@ -259,13 +279,13 @@ instead of 12 to 13. The exchange packs two 24-bit floats a word so that 4 token
 `nvidia-smi` meanwhile takes that for a fault. The engine works in 256 MB blocks with pauses, on every way out.
 
 ## Not there yet
-- One conversation at a time. Another chat in between throws the first one's state out, and it is read again.
-- No pictures. Only `UD-Q2_K_XL` (V4) and `IQ1_M` (V4.1) have been run. No other cards than the P100 on the real models.
+- One conversation at a time: the others wait in RAM, or are read again.
+- No pictures. Only `UD-Q2_K_XL` (V4) and `IQ1_M` (V4.1) have been run, V4 on two P100 only.
 - Right after a long prompt writing starts ~10 % slower: its buffers took the place of 1,300 experts, which come back as they are used.
 
 ## Tests
 - `ref/ref_dump.cpp` (llama.cpp's logits) and `tools/cmp.cpp`: the table above. `tools/make_tiny.cpp`: a small synthetic model with every tensor type.
-- `serve/test_engine.py`: replies, going on, going back, right and wrong drafts, sampling, STOP. `serve/test_parts.py`: templates, tokens, tool calls.
+- `serve/test_engine.py`: replies, going on, going back, a conversation interrupted by others, right and wrong drafts, sampling, STOP. `serve/test_parts.py`: templates, tokens, tool calls.
 - `serve/test_http.py`: the server on the real model: arithmetic, a reply in another language, code that runs, a second turn, thinking, a tool call and its result,
   streaming, a client that leaves, a fact in 19,806 tokens (read at 913 tok/s). All passed on 23 Dec 2026 with the draft head on, and with V4.1 Flash and its drafter.
 - `bench/mb_*.cu`, `bench/cpu_*.cpp`: the parts one by one, each with its build line or `-Isrc`.

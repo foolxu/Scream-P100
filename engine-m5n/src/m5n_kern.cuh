@@ -386,7 +386,7 @@ __global__ void k_topk_flags(const float* __restrict__ score, int n, int k, uint
 // the k largest keys, ties at the threshold to the earlier positions). A radix select over the order-preserving key in 3 digits
 // (bits 31..21, 20..10, 9..0): each digit's histogram over the keys that match the prefix so far (global atomics), then one block
 // picks the digit; then the flags, and (only when the ties at the threshold outnumber the quota) one block ranks the ties as
-// k_topk_flags does. TopkSt is zeroed before each use.
+// k_topk_flags does. TopkSt is zeroed once; k_topk_sel clears the bins it has read.
 struct TopkSt {
     unsigned hist[3][2048];
     unsigned pre;      // the threshold's bits found so far
@@ -401,7 +401,7 @@ __global__ void __launch_bounds__(256) k_topk_hist(const float* __restrict__ sco
     for (unsigned i = threadIdx.x; i < nb; i += blockDim.x) h[i] = 0;
     __syncthreads();
     const int s = tk_shift(j);
-    const unsigned hi = j == 0 ? 0u : (0xffffffffu << (s + (j == 1 ? 11 : 10))), pre = st->pre;
+    const unsigned hi = j == 0 ? 0u : (0xffffffffu << (s + (j == 1 ? 11 : 10))), pre = j == 0 ? 0u : st->pre;
     for (int p = blockIdx.x * blockDim.x + threadIdx.x; p < n; p += gridDim.x * blockDim.x) {
         const unsigned key = fkey(score[p]);
         if ((key & hi) == pre) atomicAdd(&h[(key >> s) & (nb - 1)], 1u);
@@ -419,7 +419,10 @@ __global__ void __launch_bounds__(1024) k_topk_sel(TopkSt* __restrict__ st, int 
     // bins from the top: thread t takes bins nb-1-2t and nb-2-2t (2048 bins) or nb-1-t (1024)
     const int per = (int) nb / 1024;
     unsigned c[2] = {0u, 0u};
-    for (int i = 0; i < per; ++i) c[i] = st->hist[j][nb - 1 - (unsigned) (per * t + i)];
+    for (int i = 0; i < per; ++i) {
+        unsigned& b = st->hist[j][nb - 1 - (unsigned) (per * t + i)];
+        c[i] = b, b = 0;
+    }
     unsigned mine = c[0] + c[1];
     unsigned incl = mine;   // inclusive scan over threads in order (the top bins first)
     for (int o = 1; o < 32; o <<= 1) {
@@ -435,7 +438,7 @@ __global__ void __launch_bounds__(1024) k_topk_sel(TopkSt* __restrict__ st, int 
     for (int i = 0; i < per; ++i) {
         if (run < (unsigned) krem && run + c[i] >= (unsigned) krem) {   // the k-th largest falls in this bin
             const unsigned d = nb - 1 - (unsigned) (per * t + i);
-            st->pre |= d << tk_shift(j);
+            st->pre = j == 0 ? d << tk_shift(j) : st->pre | d << tk_shift(j);
             st->krem = krem - (int) run;
             if (j == 2) st->ties = c[i];
         }

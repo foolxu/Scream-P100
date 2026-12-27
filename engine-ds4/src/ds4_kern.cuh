@@ -99,6 +99,21 @@ __device__ __forceinline__ void x_wait(volatile unsigned long long* o, unsigned 
     *o = 0;
     a = __uint_as_float((unsigned) w << 8), b = __uint_as_float((unsigned) (w >> 24) << 8);
 }
+// the check of an inbox in the host's RAM at the start: one card waits for n words while the other one stores them, as the exchanges do
+__device__ __forceinline__ unsigned long long probe(unsigned long long base, int i) { return base + (unsigned long long) i * 2654435761ull; }
+__global__ void k_probe_put(unsigned long long* in, int n, unsigned long long base) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) in[i] = probe(base, i);
+}
+__global__ void k_probe_get(volatile unsigned long long* in, int n, unsigned long long base, int* bad) {
+    const long long t0 = clock64();
+    int b = 0;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        bool ok;
+        while (!(ok = in[i] == probe(base, i)) && clock64() - t0 < 3000000000LL) {}   // 2 s
+        b += !ok;
+    }
+    if (b) atomicAdd(bad, b);
+}
 
 __device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + expf(-x)); }
 __device__ __forceinline__ float swiglu(float g, float u) { return silu(fminf(g, SWLIM)) * fminf(fmaxf(u, -SWLIM), SWLIM); }
@@ -268,6 +283,84 @@ __device__ __forceinline__ void mvs_body(int blk, const int8_t* __restrict__ Q, 
                 *o = acc ? *o + v : v;
             }
         }
+}
+// four weights of a block at 6 bits (ds4_quant.hpp's q5_row), a byte each: group g = i / 4, v its word of nibbles, h the block's fifth bits
+__device__ __forceinline__ uint32_t q5g(uint32_t v, uint32_t h, int g) {
+    return ((g & 1 ? v >> 4 : v) & 0x0f0f0f0fu) | ((g < 4 ? h << (4 - g) : h >> (g - 4)) & 0x10101010u);
+}
+// mvs_body with rows at 6 bits a weight: 32 columns a lane, a weight from its byte in one fmaf as in k_mvk
+template <int T, int RPW, bool GLU, int P = 1>
+__device__ __forceinline__ void mvs5_body(int blk, const uint4* __restrict__ Q, const uint32_t* __restrict__ H, const uint32_t* __restrict__ S, int ncols, int nrows,
+                                          const float* __restrict__ x, int ldx, int gr, float* __restrict__ y, int ldy, int acc) {
+    const int lane = threadIdx.x & 31, b0 = blk * (blockDim.x >> 5) * RPW, r0 = b0 + (threadIdx.x >> 5) * RPW;
+    const int nb = ncols >> 5, np = nb / P;
+    const float* xb = x + (gr ? (size_t) (b0 / gr) * ncols : 0);
+    const bool some = r0 < nrows;
+    const uint4* w = Q + (size_t) r0 * nb;
+    const uint32_t *hh = H + (size_t) r0 * nb, *sc = S + (size_t) r0 * nb;
+    float s[RPW][T];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r)
+#pragma unroll
+        for (int t = 0; t < T; ++t) s[r][t] = 0.f;
+#pragma unroll
+    for (int part = 0; part < P; ++part) {
+        if (part) __syncthreads();
+        for (int j = threadIdx.x; j < 8 * np; j += blockDim.x)   // j = 8 b + i -> [i][b]
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                float4 v = __ldg((const float4*) (xb + (size_t) t * ldx) + part * 8 * np + j);
+                if (GLU) {
+                    const float4 u = __ldg((const float4*) (xb + (size_t) t * ldx + ncols) + part * 8 * np + j);
+                    v = make_float4(swiglu(v.x, u.x), swiglu(v.y, u.y), swiglu(v.z, u.z), swiglu(v.w, u.w));
+                }
+                xs4[(t * 8 + (j & 7)) * np + (j >> 3)] = v;
+            }
+        __syncthreads();
+        if (some) for (int b = part * np + lane; b < (part + 1) * np; b += 32) {
+            uint4 q[RPW];
+            uint32_t h[RPW];
+            float e[RPW], f[RPW];
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) q[r] = __ldg(w + (size_t) r * nb + b), h[r] = __ldg(hh + (size_t) r * nb + b);
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                const float2 sm = __half22float2(as_h2(__ldg(sc + (size_t) r * nb + b)));
+                e[r] = sm.x * (1.f / 65536.f), f[r] = fmaf(sm.x, -128.f, -sm.y);
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {   // 4 weights
+                float4 xx[T];
+#pragma unroll
+                for (int t = 0; t < T; ++t) xx[t] = xs4[(t * 8 + i) * np + b - part * np];
+#pragma unroll
+                for (int r = 0; r < RPW; ++r) {
+                    const uint32_t a = q5g(i < 2 ? q[r].x : i < 4 ? q[r].y : i < 6 ? q[r].z : q[r].w, h[r], i);
+#define DS4_Q5W(k) fmaf(__int_as_float((int) __byte_perm(a, 0x4B000000u, 0x7055u | ((k) << 8))), e[r], f[r])
+                    const float w0 = DS4_Q5W(0), w1 = DS4_Q5W(1), w2 = DS4_Q5W(2), w3 = DS4_Q5W(3);
+#undef DS4_Q5W
+#pragma unroll
+                    for (int t = 0; t < T; ++t) s[r][t] = fmaf(w3, xx[t].w, fmaf(w2, xx[t].z, fmaf(w1, xx[t].y, fmaf(w0, xx[t].x, s[r][t]))));
+                }
+            }
+        }
+    }
+    if (!some) return;
+#pragma unroll
+    for (int r = 0; r < RPW; ++r)
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float v = wsum(s[r][t]);
+            if (lane == 0 && r0 + r < nrows) {
+                float* o = y + (size_t) t * ldy + r0 + r;
+                *o = acc ? *o + v : v;
+            }
+        }
+}
+template <int T, int RPW, bool GLU, int P = 1>
+__global__ void k_mvs5(const uint4* __restrict__ Q, const uint32_t* __restrict__ H, const uint32_t* __restrict__ S, int ncols, int nrows, const float* __restrict__ x, int ldx,
+                       int gr, float* __restrict__ y, int ldy, int acc) {
+    mvs5_body<T, RPW, GLU, P>(blockIdx.x, Q, H, S, ncols, nrows, x, ldx, gr, y, ldy, acc);
 }
 // nc: comb blocks in front (a token each)
 template <int T, int RPW, bool GLU, int P = 1>
@@ -518,6 +611,7 @@ struct HcIn {
     unsigned tag = 0;
     int c = 0;
     Send X{};
+    bool far = false;                           // the inbox lies in the host's RAM
 };
 __device__ __forceinline__ float g_wait(volatile unsigned long long* o, unsigned tag) {
     unsigned long long w = *o;
@@ -1664,6 +1758,16 @@ __global__ void __launch_bounds__(NEMAX) k_router_gu(const float* __restrict__ l
     __shared__ int ci[NEMAX / 32 * TK + 16];
     if (blockIdx.x < T) router2_body(blockIdx.x, logit, ne, bias, fix, scale, sel, wsel, xs, H, cv, ci);
     else mvs_body<T, 2, false>(blockIdx.x - T, Q, S, ncols, nrows, x, ncols, 0, y, nrows, 0);
+}
+template <int T>
+__global__ void __launch_bounds__(NEMAX) k_router_gu5(const float* __restrict__ logit, int ne, const float* __restrict__ bias, const uint8_t* __restrict__ fix,
+                                                      float scale, int* __restrict__ sel, float* __restrict__ wsel, const float* xs, Host H,
+                                                      const uint4* __restrict__ Q, const uint32_t* __restrict__ Q5, const uint32_t* __restrict__ S, int ncols, int nrows,
+                                                      const float* __restrict__ x, float* __restrict__ y) {
+    __shared__ float cv[NEMAX / 32 * TK + 16];
+    __shared__ int ci[NEMAX / 32 * TK + 16];
+    if (blockIdx.x < T) router2_body(blockIdx.x, logit, ne, bias, fix, scale, sel, wsel, xs, H, cv, ci);
+    else mvs5_body<T, 2, false>(blockIdx.x - T, Q, Q5, S, ncols, nrows, x, ncols, 0, y, nrows, 0);
 }
 // the shared expert's hidden half: ay[t] = gate 1024 | up 1024
 __global__ void k_swiglu(const float* __restrict__ gu, int T, float* __restrict__ h) {

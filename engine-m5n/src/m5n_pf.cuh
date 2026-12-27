@@ -480,9 +480,10 @@ __global__ void k_layernorm_T(const float* __restrict__ x, const float* __restri
 // ------------------------------------------------------------------ MQA over a chunk
 // K / V rows of every token (k_kv_store), the indexer's k (k_layernorm over 128 + k_idx_store): grid T, 256 threads
 __global__ void k_kv_T(const float* __restrict__ ay, __half* __restrict__ K, __half* __restrict__ V, __half* __restrict__ Ki,
-                       const float* __restrict__ ikw, const float* __restrict__ ikb, float eps, int p0) {
+                       const float* __restrict__ ikw, const float* __restrict__ ikb, float eps, int p0, int* __restrict__ tab) {
     __shared__ float red[32];
     const int tok = blockIdx.x, i = threadIdx.x;
+    if (tab && i == 0) tab[p0 + tok] = -1;   // (M5N_KVRAM: the position's slot in the ring forgotten)
     const float* a = ay + (size_t) tok * AROWS_C;
     const size_t pos = (size_t) p0 + tok;
     K[pos * HD + i] = __float2half(a[QHC * HD + i]);

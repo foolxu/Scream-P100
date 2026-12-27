@@ -103,6 +103,13 @@ public:
         if (!images.empty()) throw std::runtime_error("images are not supported by this engine");
     }
 
+    // a line that is not the protocol's, between requests: the engine's one-line answer (ERR ... included); "": it has no such command.
+    // 24 Dec 2026 (engine-m5n): VIS, a picture's rows
+    virtual std::string own_command(const std::string& line) {
+        (void) line;
+        return "";
+    }
+
     // ---- batch slots (--batch N, BGEN): conversations that decode together, one token each a window. 0: none
     virtual int batch_slots() const { return 0; }
     // the engine's own conversation (tokens(), the one GEN reads and decodes) free of the slots' (a decoding slot's moves out)

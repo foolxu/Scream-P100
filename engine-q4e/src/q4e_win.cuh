@@ -4034,9 +4034,9 @@ __global__ void __launch_bounds__(256) k_w_moe_gu3(const uint8_t* __restrict__ G
     const int t = blockIdx.x;
     __shared__ __align__(16) float xs[(N / 64) * 68];
     __shared__ float sx[N / 32];
-    __shared__ uint32_t gsm[G3 ? 512 : 1];
+    __shared__ uint32_t gsm[G3 ? 768 : 1];
     if constexpr (G3)
-        for (int i = threadIdx.x; i < 512; i += blockDim.x) gsm[i] = g_iq3s_grid[i];
+        for (int i = threadIdx.x; i < 768; i += blockDim.x) gsm[i] = g_iq3s_grid[i];
     constexpr bool nosx = q6t(TY) || TY == T_IQ3_S || TY == T_IQ4_XS;   // the K-quant mins' sums only for Q4_K / Q5_K
     stage68<q6t(TY)>(x + t * N, xs, nosx ? nullptr : sx, N);   // Q6_K gate/up (UD-Q5_K_XL): kq_dot's order, as down's
     __syncthreads();

@@ -27,6 +27,24 @@ __global__ void __launch_bounds__(BN) k_step41(HcIn I, float* __restrict__ st, c
             if (I.X.to)
 #pragma unroll
                 for (int j = 0; j < PN / 2; ++j) I.X.put(t, tid + BN * j, mine[j], mine[j + PN / 2]);
+            if (I.far) {   // over PCIe: all of a thread's words at once; while they are not there only the last one is asked for
+                volatile unsigned long long* o = I.in + t * (N / 2) + tid;
+                unsigned long long w[PN / 2];
+                const long long t0 = clock64();
+                for (;;) {
+                    bool ok = true;
+#pragma unroll
+                    for (int j = 0; j < PN / 2; ++j) w[j] = o[BN * j];
+#pragma unroll
+                    for (int j = 0; j < PN / 2; ++j) ok = ok & ((unsigned) (w[j] >> 48) == I.tag);
+                    if (ok) break;
+                    do {
+                        if (clock64() - t0 > 40000000000LL) __trap();   // 30 s, as in x_wait
+                    } while ((unsigned) (o[BN * (PN / 2 - 1)] >> 48) != I.tag);
+                }
+#pragma unroll
+                for (int j = 0; j < PN / 2; ++j) o[BN * j] = 0, full[j] = __uint_as_float((unsigned) w[j] << 8), full[j + PN / 2] = __uint_as_float((unsigned) (w[j] >> 24) << 8);
+            } else
 #pragma unroll
             for (int j = 0; j < PN / 2; ++j) x_wait(I.in + t * (N / 2) + tid + BN * j, I.tag, full[j], full[j + PN / 2]);
 #pragma unroll
