@@ -33,7 +33,11 @@
 # instead of 8 experts a token in the loop's first two passes (long prompts 9-15 % faster); the prompt's last 2048 tokens
 # (INK2_READ_EXACT) and every written token stay full. Both cards only: the one-card and INK2_MULTI builds ignore it.
 set -euo pipefail
-H=$(cd "$(dirname "$0")" && pwd); B=$H/build
+H=$(cd "$(dirname "$0")" && pwd)
+if [ -n "${INK2_BUILD_DIR:-}" ]; then B=$INK2_BUILD_DIR
+elif [ -x "$H/build-p5000/ink2_v1" ] || [ -x "$H/build-p5000/ink2_1c" ]; then B=$H/build-p5000
+else B=$H/build
+fi
 D=${1:?usage: run.sh DATA [CTX|256k|512k] [PORT] [--vision-device cpu|GPU-UUID] [--vision-residency auto|resident|on-demand]}
 shift
 CTX=32768; CTX_SET=; PORT=8080

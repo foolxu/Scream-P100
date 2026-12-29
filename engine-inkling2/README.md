@@ -1,6 +1,6 @@
 # engine-inkling2: `ink2`, Inkling 2 Mini on two Tesla P100
 
-**Not a Strata fork:** an engine written from scratch for Thinking Machines' Inkling 2 Mini (no Strata code; llama.cpp only as a library for the tokenizer and the picture encoder). The Strata-derived engine of Scream P100 is the Flash-Next one, `engine/` on `main`. `ink2` runs Inkling 2 Mini (26.4B looped MoE, NVFP4 experts) on two Tesla P100 16 GB: both
+Our own engine, written from scratch for Thinking Machines' Inkling 2 Mini (llama.cpp is linked as a library for the tokenizer and the picture encoder). The idea of both cards working on every layer comes from [Strata](https://github.com/Niko1221/Strata)'s split engine, where Scream P100 started; our port of that engine is in [`engine/`](../engine/). `ink2` runs Inkling 2 Mini (26.4B looped MoE, NVFP4 experts) on two Tesla P100 16 GB: both
 cards on every layer at once, the whole model in VRAM, two drafters (DFlash 2 by default since 27 Nov, 8 % faster writing than DSpark, 15 % in English; DSpark) and prompt-lookup drafts, an OpenAI-compatible server
 with tool calls, pictures and a reasoning budget by effort (27 Nov). Fresh writing 72 tok/s (97 with drafts), edits ~170,
 reading ~1,030 tok/s at 4k and ~800-825 at 35-38k, writing at a depth of 240k 42 tok/s with drafts, 43.5 without (27 Nov, 185 W a

@@ -2661,4 +2661,349 @@ __global__ void __launch_bounds__(256) k_moe_dnr(PfExp E, const PfTile* __restri
     }
 }
 
+#if M5N_P5000
+// ================================================================== P5000 (sm_61) prompt DP4A (M5N_PF_DP4A=1, default 0, lossy)
+// The dense Q8_0 GEMMs keep their Q8_0 weights and quantize each call's f32 activations once per 32 values to int8
+// (q8, f32 scale) in P.w32, then run native DP4A.  The MXFP4 expert kernels quantize each 32-value activation block in
+// shared memory and multiply it with the int8 e2m1 codes of the MXFP4 block, folding each block's int32 dot product
+// into f32 with the product of the activation and E8M0 scales.  Both are lossy against the exact f32 path.
+__device__ __forceinline__ int m5n_dp4a_i8(float v, float inv) {
+    int q = __float_as_int(fmaf(v, inv, 12582912.0f)) - 0x4B400000;
+    return q < -127 ? -127 : q > 127 ? 127 : q;
+}
+__device__ __forceinline__ uint32_t m5n_dp4a_dec(uint32_t w, const uint32_t* __restrict__ lut) {
+    return lut[w & 255u] | (lut[(w >> 8) & 255u] << 8) | (lut[(w >> 16) & 255u] << 16) | (lut[w >> 24] << 24);
+}
+
+// rows f32 rows of cols values (stride ldx) quantized to int8 per 32 values (q rows stride cols, scales rows stride cols/32).
+// Rows [C, rows) are zeroed (the dense GEMM's padded token tiles).
+__global__ void k_m5n_q8_quant(const float* __restrict__ x, int rows, int C, int cols, int ldx, int8_t* __restrict__ xq,
+                               float* __restrict__ xs) {
+    const int nb = cols >> 5;
+    const size_t total = (size_t) rows * nb, step = (size_t) gridDim.x * blockDim.x;
+    for (size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += step) {
+        const int token = (int) (idx / nb), kb = (int) (idx - (size_t) token * nb);
+        uint4* const dst = (uint4*) (xq + (size_t) token * cols + (size_t) kb * 32);
+        if (token >= C) {
+            dst[0] = make_uint4(0u, 0u, 0u, 0u), dst[1] = make_uint4(0u, 0u, 0u, 0u);
+            xs[idx] = 0.f;
+            continue;
+        }
+        const float* const xp = x + (size_t) token * ldx + (size_t) kb * 32;
+        float f[32];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float4 v = __ldg((const float4*) xp + i);
+            f[4 * i + 0] = v.x, f[4 * i + 1] = v.y, f[4 * i + 2] = v.z, f[4 * i + 3] = v.w;
+        }
+        float amax = 0.f;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) amax = fmaxf(amax, fabsf(f[i]));
+        float inv;
+        asm("rcp.approx.f32 %0, %1;" : "=f"(inv) : "f"(amax));
+        if (amax <= 0.f) inv = 0.f;
+        inv *= 127.f;
+        uint32_t w[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t q0 = (uint32_t) m5n_dp4a_i8(f[4 * j + 0], inv) & 255u;
+            const uint32_t q1 = (uint32_t) m5n_dp4a_i8(f[4 * j + 1], inv) & 255u;
+            const uint32_t q2 = (uint32_t) m5n_dp4a_i8(f[4 * j + 2], inv) & 255u;
+            const uint32_t q3 = (uint32_t) m5n_dp4a_i8(f[4 * j + 3], inv) & 255u;
+            w[j] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+        }
+        dst[0] = make_uint4(w[0], w[1], w[2], w[3]);
+        dst[1] = make_uint4(w[4], w[5], w[6], w[7]);
+        xs[idx] = amax * (1.f / 127.f);
+    }
+}
+
+template <int TM, int BN, int MINB, int NT = 256>
+__global__ void __launch_bounds__(NT, MINB)
+k_m5n_q8_dp4a(const int8_t* __restrict__ q, const uint16_t* __restrict__ d, int rows, int cols,
+              const int8_t* __restrict__ xq, const float* __restrict__ xs, int C, float* __restrict__ out, int ldy,
+              float beta) {
+    constexpr int RG = 16, TG = 16;
+    constexpr int RL = TM / RG, TL = BN / TG;
+    constexpr int NCH = RL / 4;
+    constexpr int AWS = TM + 4;
+    constexpr int NW = TM * 8 / NT;
+    constexpr int WPR = NT / TM;
+    static_assert(NT == 256 && RG * TG == NT && TM % (4 * RG) == 0 && BN % (4 * TG) == 0, "m5n dense dp4a tile");
+    static_assert(RL % 4 == 0 && (BN == 128 || BN == 256) && TM % 4 == 0 && (NW == 2 || NW == 4), "m5n dense dp4a tile");
+    static_assert(NT % TM == 0 && NT / TM == WPR, "m5n dense dp4a load");
+    const int tid = threadIdx.x, ni = tid & 15, ti = tid >> 4;
+    const int r0 = blockIdx.x * TM, t0 = blockIdx.y * BN;
+    const int nb = cols >> 5;
+
+    __shared__ __align__(16) uint32_t Aw[8][AWS];
+    __shared__ __align__(16) float Ws[TM];
+    __shared__ __align__(16) uint32_t Bq[BN][12];
+
+    float acc[RL][TL];
+#pragma unroll
+    for (int r = 0; r < RL; ++r)
+#pragma unroll
+        for (int t = 0; t < TL; ++t) acc[r][t] = 0.f;
+
+    const int row_local = tid / WPR, wbase = (tid % WPR) * NW;
+    const int grow_raw = r0 + row_local;
+    const uint32_t woff = (uint32_t) ((size_t) (grow_raw < rows ? grow_raw : 0) * cols) + wbase * 4;
+    const bool scale_thr = tid < TM;
+    const int srow_raw = r0 + tid;
+    const bool srow_ok = srow_raw < rows;
+    const uint32_t doff = (uint32_t) ((size_t) (srow_ok ? srow_raw : 0) * nb);
+    const int act_tok = BN == NT ? t0 + tid : t0 + (tid >> 1);
+    const uint32_t xoff = (uint32_t) ((size_t) act_tok * cols);
+    const uint32_t soff = (uint32_t) ((size_t) (BN == NT ? t0 + tid : t0 + (tid < BN ? tid : 0)) * nb);
+
+    for (int k0 = 0, kb = 0; k0 < cols; k0 += 32, ++kb) {
+        {
+            const int8_t* const wp = q + woff + k0;
+            if constexpr (NW == 4) {
+                const uint4 v = __ldg((const uint4*) wp);
+                Aw[wbase + 0][row_local] = v.x, Aw[wbase + 1][row_local] = v.y;
+                Aw[wbase + 2][row_local] = v.z, Aw[wbase + 3][row_local] = v.w;
+            } else {
+                const uint2 v = __ldg((const uint2*) wp);
+                Aw[wbase + 0][row_local] = v.x, Aw[wbase + 1][row_local] = v.y;
+            }
+        }
+        if (scale_thr) {
+            const float sc = __half2float(__ushort_as_half(__ldg(d + doff + kb)));
+            Ws[tid] = srow_ok ? sc : 0.f;
+        }
+        {
+            const uint4* const xp = (const uint4*) (xq + xoff + k0);
+            if constexpr (BN == NT) {
+                const uint4 v0 = __ldg(xp + 0), v1 = __ldg(xp + 1);
+                *(uint4*) &Bq[tid][0] = v0, *(uint4*) &Bq[tid][4] = v1;
+                Bq[tid][8] = __float_as_uint(__ldg(xs + soff + kb));
+            } else {
+                const int t = tid >> 1, half = tid & 1;
+                *(uint4*) &Bq[t][half * 4] = __ldg(xp + half);
+                if (tid < BN) Bq[tid][8] = __float_as_uint(__ldg(xs + soff + kb));
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int c = 0; c < NCH; ++c) {
+            const int rbase = 64 * c + 4 * ni;
+            const float4 wsv = *(const float4*) &Ws[rbase];
+            const float ws[4] = {wsv.x, wsv.y, wsv.z, wsv.w};
+            uint32_t ww[8][4];
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const uint4 v = *(const uint4*) &Aw[w][rbase];
+                ww[w][0] = v.x, ww[w][1] = v.y, ww[w][2] = v.z, ww[w][3] = v.w;
+            }
+#pragma unroll
+            for (int i = 0; i < TL; ++i) {
+                const int t = 16 * i + ti;
+                const uint4 xa = *(const uint4*) &Bq[t][0], xb = *(const uint4*) &Bq[t][4];
+                const float dx = __uint_as_float(Bq[t][8]);
+                const uint32_t xw[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    int a = __dp4a((int) ww[0][r], (int) xw[0], 0);
+                    a = __dp4a((int) ww[1][r], (int) xw[1], a);
+                    a = __dp4a((int) ww[2][r], (int) xw[2], a);
+                    a = __dp4a((int) ww[3][r], (int) xw[3], a);
+                    a = __dp4a((int) ww[4][r], (int) xw[4], a);
+                    a = __dp4a((int) ww[5][r], (int) xw[5], a);
+                    a = __dp4a((int) ww[6][r], (int) xw[6], a);
+                    a = __dp4a((int) ww[7][r], (int) xw[7], a);
+                    acc[4 * c + r][i] = fmaf(ws[r] * dx, (float) a, acc[4 * c + r][i]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int i = 0; i < TL; ++i) {
+        const int token = t0 + 16 * i + ti;
+        if (token >= C) continue;
+#pragma unroll
+        for (int c = 0; c < NCH; ++c) {
+            const int grow_e = r0 + 64 * c + 4 * ni;
+            float* dst = out + (size_t) token * ldy + grow_e;
+            if (grow_e + 4 <= rows && ((uintptr_t) dst & 15) == 0) {
+                if (beta == 0.f) {
+                    *(float4*) dst = make_float4(acc[4 * c + 0][i], acc[4 * c + 1][i], acc[4 * c + 2][i], acc[4 * c + 3][i]);
+                } else {
+                    const float4 o = *(float4*) dst;
+                    *(float4*) dst = make_float4(fmaf(beta, o.x, acc[4 * c + 0][i]), fmaf(beta, o.y, acc[4 * c + 1][i]),
+                                                 fmaf(beta, o.z, acc[4 * c + 2][i]), fmaf(beta, o.w, acc[4 * c + 3][i]));
+                }
+            } else {
+                for (int r = 0; r < 4 && grow_e + r < rows; ++r) {
+                    float& o = out[(size_t) token * ldy + grow_e + r];
+                    o = beta == 0.f ? acc[4 * c + r][i] : fmaf(beta, o, acc[4 * c + r][i]);
+                }
+            }
+        }
+    }
+}
+
+struct M5nDp4aPlan {
+    int tm, bn, minb;
+};
+inline bool m5n_dp4a_plan(int rows, int cols, int C, M5nDp4aPlan& plan) {
+    if (cols <= 0 || cols % 32 != 0 || rows <= 0 || C < 64) return false;
+    if ((long long) rows * cols >= (1LL << 32) || (long long) (C + 255) * cols >= (1LL << 32)) return false;
+    auto blocks = [&](int tm, int bn) { return (long) ((rows + tm - 1) / tm) * ((C + bn - 1) / bn); };
+    if (C <= 128) {
+        if (blocks(64, 128) < 20) return false;
+        plan = {64, 128, 2};
+        return true;
+    }
+    if (blocks(64, 256) >= 20) {
+        plan = {64, 256, 2};
+        return true;
+    }
+    if (blocks(64, 128) >= 20) {
+        plan = {64, 128, 2};
+        return true;
+    }
+    return false;
+}
+template <int TM, int BN, int MINB>
+inline void m5n_launch_dp4a(const int8_t* q, const uint16_t* d, int rows, int cols, const int8_t* xq, const float* xs,
+                            int C, float* out, int ldy, float beta, cudaStream_t s) {
+    const dim3 grid((unsigned) ((rows + TM - 1) / TM), (unsigned) ((C + BN - 1) / BN));
+    k_m5n_q8_dp4a<TM, BN, MINB><<<grid, 256, 0, s>>>(q, d, rows, cols, xq, xs, C, out, ldy, beta);
+}
+inline void m5n_launch_dp4a_plan(const M5nDp4aPlan& p, const int8_t* q, const uint16_t* d, int rows, int cols,
+                                 const int8_t* xq, const float* xs, int C, float* out, int ldy, float beta, cudaStream_t s) {
+    if (p.bn == 256) m5n_launch_dp4a<64, 256, 2>(q, d, rows, cols, xq, xs, C, out, ldy, beta, s);
+    else m5n_launch_dp4a<64, 128, 2>(q, d, rows, cols, xq, xs, C, out, ldy, beta, s);
+}
+
+// MXFP4 experts on DP4A: a tile = up to 32 picks x 256 output rows, one K block of 32 values a step.  The weight's
+// e2m1 codes (int8) are decoded into shared word-major [word][row], the picks' activation block is quantized in shared,
+// and each thread computes 8 picks x 4 rows (32 dp4a a pick and row over the block) into f32 with the block scales.
+template <bool UP, bool DNCOL>
+__global__ void __launch_bounds__(256, 2) k_m5n_moe_dp4a(PfExp E, const PfTile* __restrict__ tiles, int t0,
+                                                         const float* __restrict__ xin, const float* __restrict__ wsel,
+                                                         float* __restrict__ out) {
+    constexpr int K = UP ? LAT : FEC, NB = K / 32, NOUT = UP ? FEC : LAT;
+    __shared__ __align__(16) uint32_t wsq[8][G2N + 4];
+    __shared__ __align__(16) float wss[G2N];
+    __shared__ __align__(16) int8_t xsq[G2M][32];
+    __shared__ float xss[G2M];
+    __shared__ uint32_t lutLo[256], lutHi[256];
+    const PfTile tl = tiles[t0 + blockIdx.x];
+    const int n0 = blockIdx.y * G2N;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int pg = warp & 3, rc = (warp >> 2) * 128 + lane * 4;
+    const bool act = pg * 8 < tl.n;
+    if (tid < 256) {
+        lutLo[tid] = (uint32_t) (uint8_t) (int8_t) kMx[tid & 15];
+        lutHi[tid] = (uint32_t) (uint8_t) (int8_t) kMx[tid >> 4];
+    }
+    __syncthreads();
+    const uint8_t* const base = E.base[tl.u] + (UP ? 0 : UP_QS + UP_SC);
+    const uint8_t* const sbase = base + (UP ? UP_QS : DN_QS);
+    const int* const rows = E.rows + tl.o0;
+    float acc[8][4] = {};
+    for (int kb = 0; kb < NB; ++kb) {
+        if constexpr (UP || !DNCOL) {
+            const size_t r = (size_t) (n0 + tid);
+            const uint4 q = __ldg((const uint4*) (base + (r * NB + kb) * 16));
+            const uint32_t w[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                wsq[j][tid] = m5n_dp4a_dec(w[j], lutLo);
+                wsq[4 + j][tid] = m5n_dp4a_dec(w[j], lutHi);
+            }
+            wss[tid] = e8m0_half(__ldg(sbase + r * NB + kb));
+        } else {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int kl = warp * 4 + j;
+                const uint32_t w = __ldg((const uint32_t*) (base + (size_t) (kb * 32 + kl) * (LAT / 2) + n0 / 2) + lane);
+                const int word = kl >> 2, bp = kl & 3, r0 = lane * 8;
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const uint32_t byte = (w >> (8 * b)) & 255u;
+                    const int8_t c0 = (int8_t) kMx[byte & 15], c1 = (int8_t) kMx[byte >> 4];
+                    *((int8_t*) &wsq[word][r0 + 2 * b] + bp) = c0;
+                    *((int8_t*) &wsq[word][r0 + 2 * b + 1] + bp) = c1;
+                }
+            }
+            wss[tid] = e8m0_half(__ldg(sbase + (size_t) kb * LAT + n0 + tid));
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int p = warp * 4 + i;
+            if (p < tl.n) {
+                const int row = UP ? rows[p] / TK : rows[p];
+                const float v = __ldg(xin + (size_t) row * K + kb * 32 + lane);
+                float amax = fabsf(v);
+#pragma unroll
+                for (int o = 16; o; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+                float inv;
+                asm("rcp.approx.f32 %0, %1;" : "=f"(inv) : "f"(amax));
+                if (amax <= 0.f) inv = 0.f;
+                inv *= 127.f;
+                xsq[p][lane] = (int8_t) m5n_dp4a_i8(v, inv);
+                if (lane == 0) xss[p] = amax * (1.f / 127.f);
+            } else {
+                xsq[p][lane] = 0;
+                if (lane == 0) xss[p] = 0.f;
+            }
+        }
+        __syncthreads();
+        if (act) {
+            uint32_t ww[8][4];
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const uint4 v = *(const uint4*) &wsq[w][rc];
+                ww[w][0] = v.x, ww[w][1] = v.y, ww[w][2] = v.z, ww[w][3] = v.w;
+            }
+            const float4 sw = *(const float4*) &wss[rc];
+            const float swv[4] = {sw.x, sw.y, sw.z, sw.w};
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int p = pg * 8 + i;
+                if (p >= tl.n) break;
+                const uint4 xa = *(const uint4*) &xsq[p][0], xb = *(const uint4*) &xsq[p][16];
+                const uint32_t xw[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+                int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    d0 = __dp4a((int) ww[w][0], (int) xw[w], d0);
+                    d1 = __dp4a((int) ww[w][1], (int) xw[w], d1);
+                    d2 = __dp4a((int) ww[w][2], (int) xw[w], d2);
+                    d3 = __dp4a((int) ww[w][3], (int) xw[w], d3);
+                }
+                const float sx = xss[p];
+                acc[i][0] = fmaf(swv[0] * sx, (float) d0, acc[i][0]);
+                acc[i][1] = fmaf(swv[1] * sx, (float) d1, acc[i][1]);
+                acc[i][2] = fmaf(swv[2] * sx, (float) d2, acc[i][2]);
+                acc[i][3] = fmaf(swv[3] * sx, (float) d3, acc[i][3]);
+            }
+        }
+        __syncthreads();
+    }
+    if (!act) return;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int p = pg * 8 + i;
+        if (p >= tl.n) break;
+        const int pick = rows[p];
+        float4 o;
+        if constexpr (UP) {
+            o = make_float4(relu2c(acc[i][0]), relu2c(acc[i][1]), relu2c(acc[i][2]), relu2c(acc[i][3]));
+        } else {
+            const float w = wsel[pick];
+            o = make_float4(acc[i][0] * w, acc[i][1] * w, acc[i][2] * w, acc[i][3] * w);
+        }
+        *(float4*) (out + (size_t) pick * NOUT + n0 + rc) = o;
+    }
+}
+#endif
+
 }  // namespace m5n

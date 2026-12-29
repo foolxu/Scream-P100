@@ -24,6 +24,7 @@ struct Park {
     struct Snap {
         int pos;
         Ram r;
+        int kind = 0, hits = 0;   // (M5nServe's)
     };
     struct Conv {
         std::vector<int> toks;

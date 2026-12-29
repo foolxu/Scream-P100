@@ -79,8 +79,13 @@ __global__ void __launch_bounds__(256) k_d_gu(const uint32_t* wg, const uint16_t
         }
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
+#if HY41_P5000
+            const float d = word_dot_f(q[r].w, v[3], word_dot_f(q[r].z, v[2], word_dot_f(q[r].y, v[1], word_dot_f(q[r].x, v[0], 0.f))));
+            acc[r] = fmaf(d, k[r], acc[r]);
+#else
             const float2 f = __half22float2(word_dot(q[r].w, v[3], word_dot(q[r].z, v[2], word_dot(q[r].y, v[1], word_dot(q[r].x, v[0], __half2(), true), false), false), false));
             acc[r] = fmaf(f.x + f.y, k[r], acc[r]);
+#endif
         }
     }
 #pragma unroll
@@ -103,8 +108,12 @@ __global__ void __launch_bounds__(256) k_d_out(const uint32_t* w, const uint16_t
         const int r = r0 + 8 * j;
         if (r >= rows) break;
         const uint4 q = __ldg((const uint4*) w + (size_t) r * 4 + part);
+#if HY41_P5000
+        float a = word_dot_f(q.w, v[3], word_dot_f(q.z, v[2], word_dot_f(q.y, v[1], word_dot_f(q.x, v[0], 0.f))));
+#else
         const float2 f = __half22float2(word_dot(q.w, v[3], word_dot(q.z, v[2], word_dot(q.y, v[1], word_dot(q.x, v[0], __half2(), true), false), false), false));
         float a = f.x + f.y;
+#endif
         a += __shfl_xor_sync(0xffffffffu, a, 1), a += __shfl_xor_sync(0xffffffffu, a, 2);
         if (part == 0) y[r] += a * bf2f(__ldg(sc + r));
     }

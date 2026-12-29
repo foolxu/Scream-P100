@@ -1787,10 +1787,36 @@ struct MTab {
     int slot[TMAX], o[TMAX], r[TMAX], b[TMAX], pos[TMAX];   // entry e: its slot, first row, rows, first snapshot row, first position
     int re[TMAX];          // row t's entry
 };
+// ---- K/V in two tiers (5 Dec, long contexts): every position's K and V (f16, this card's head) in mapped host memory, and on the card
+// a cache of blocks of 4 positions. bt [(npos + 3) / 4]: a block's slot in the cache (-1: host memory only, -2: being filled), own
+// [cb]: a slot's block, hand: the slot looked at next, ref [cb]: a window's attention read the slot since the hand passed it (a
+// clock: such a slot is passed over once; 5 Dec: first in first out evicted the blocks every token picks, and the windows deep in a
+// conversation read them from host memory again and again). Without bt the card holds every position at its own row.
+// npos: the tier's positions (MAXPOS for slot 0's main layers, MAXPOS + 1 for its MTP layer; an extra slot's context, its MTP
+// layer's one position past). idn (formerly one int a card for
+// all its layers): 1 while the cache is the identity, block b in slot b for every b < cb, with the card's rows the same as host
+// memory's (k_kv_ident, Engine::kv_reident): the windows read the card's rows as in one tier (k_w_attn3 had been 2.4x slower through
+// bt at pos 200), k_kv_claim and k_kv_fill do nothing until a window needs a slot past the cache (k_kv_claim sets 0 then; the
+// clock's hand at slot 0 evicts the oldest blocks first). Slot 0 shares kc.kv_idn across its layers; a host-tiered extra slot has
+// its own idn shared across that slot's layers.
+struct KvTier {
+    __half *Kh = nullptr, *Vh = nullptr;
+    int *bt = nullptr, *own = nullptr;
+    unsigned* hand = nullptr;
+    unsigned char* ref = nullptr;
+    int* fl = nullptr;   // k_kv_fill's list for k_kv_copy: the count, then KV_MISS blocks and their slots (nullptr: k_kv_fill copies)
+    int* idn = nullptr;
+    int cb = 0;
+    int npos = 0;        // positions K / V exist for (bt has (npos + 3) / 4 ints)
+    // Q4E_ON=kvrows (6 Dec; a window's own copy of the tier, never the layer's): [TMAX][plstride], k_kv_fill leaves every entry of the
+    // window's lists resolved for k_w_attn3, r >= 0: row r of the card's, else position ~r in host memory
+    int* rl = nullptr;
+};
 // a slot's state in a layer (slot 0's: the Layer's fields)
 struct SPtr {
     float *S = nullptr, *conv = nullptr, *ple = nullptr;
     __half *Kc = nullptr, *Vc = nullptr, *Kraw = nullptr, *Kpool = nullptr;
+    KvTier kt;                   // the slot's K/V tier (bt null: Kc / Vc hold every position)
     const int* rtab = nullptr;   // the slot's rotary table while its conversation holds a picture (else null: a cell's position)
 };
 __device__ __forceinline__ int mt_pos(const MTab* mt, int t) {
@@ -3135,27 +3161,6 @@ __global__ void __launch_bounds__(1024) k_sel_fin(const float* __restrict__ sc, 
     if (threadIdx.x < 4) sb.cnt[t * 4 + threadIdx.x] = 0;
 }
 
-// ---- K/V in two tiers (5 Dec, long contexts): every position's K and V (f16, this card's head) in mapped host memory, and on the card
-// a cache of blocks of 4 positions. bt [MAXPOS / 4]: a block's slot in the cache (-1: host memory only, -2: being filled), own [cb]: a
-// slot's block, hand: the slot looked at next, ref [cb]: a window's attention read the slot since the hand passed it (a clock: such
-// a slot is passed over once; 5 Dec: first in first out evicted the blocks every token picks, and the windows deep in a
-// conversation read them from host memory again and again). Without bt the card holds every position at its own row.
-// idn (6 Dec, one int a card for all its layers): 1 while the cache is the identity, block b in slot b for every b < cb, with the
-// card's rows the same as host memory's (k_kv_ident, Engine::kv_reident): the windows read the card's rows as in one tier (k_w_attn3
-// had been 2.4x slower through bt at pos 200), k_kv_claim and k_kv_fill do nothing until a window needs a slot past the cache
-// (k_kv_claim sets 0 then; the clock's hand at slot 0 evicts the oldest blocks first)
-struct KvTier {
-    __half *Kh = nullptr, *Vh = nullptr;
-    int *bt = nullptr, *own = nullptr;
-    unsigned* hand = nullptr;
-    unsigned char* ref = nullptr;
-    int* fl = nullptr;   // k_kv_fill's list for k_kv_copy: the count, then KV_MISS blocks and their slots (nullptr: k_kv_fill copies)
-    int* idn = nullptr;
-    int cb = 0;
-    // Q4E_ON=kvrows (6 Dec; a window's own copy of the tier, never the layer's): [TMAX][plstride], k_kv_fill leaves every entry of the
-    // window's lists resolved for k_w_attn3, r >= 0: row r of the card's, else position ~r in host memory
-    int* rl = nullptr;
-};
 // the cache as the identity: block b in slot b for b < cb, the rest in host memory, every slot unreferenced, the hand at slot 0, idn 1
 // (the rows of the slots must be host memory's already, or be written before they are read)
 __global__ void k_kv_ident(KvTier kt, int nb) {
@@ -3240,13 +3245,13 @@ __device__ void kv_take_warp(const KvTier& kt, const int* blk, int* slot, int n,
 }
 // the window's blocks (positions pos0 .. pos0 + T - 1) get slots where they have none (kv_take_warp, the window's blocks passed
 // over); such a block begun before pos0 gets its earlier positions from host memory. One warp, before k_w_attn_prep writes the
-// window's K and V
-__global__ void k_kv_claim(__half* __restrict__ K, __half* __restrict__ V, KvTier kt, const int* __restrict__ ppos, const int* __restrict__ pT) {
-    const int pos0 = ppos[0], T = pT[0], lane = threadIdx.x;
-    if (T <= 0) return;   // a window of several conversations without slot 0's
+// window's K and V. nb / sl: the warp's shared work lists (at least the window's blocks)
+__device__ __forceinline__ void kv_claim_range(__half* __restrict__ K, __half* __restrict__ V, const KvTier& kt, int pos0, int T, int* nb,
+                                               int* sl) {
+    if (T <= 0 || !kt.bt) return;
+    const int lane = threadIdx.x;
     const int b0 = pos0 >> 2, b1 = (pos0 + T - 1) >> 2;
     if (*(volatile int*) kt.idn && b1 < kt.cb) return;   // the identity holds the window's blocks
-    __shared__ int nb[1100], sl[1100];   // the blocks without a slot (a read's half: up to 1,026), their new slots
     int n = 0;
     for (int base = b0; base <= b1; base += 32) {   // in block order
         const int b = base + lane;
@@ -3270,6 +3275,23 @@ __global__ void k_kv_claim(__half* __restrict__ K, __half* __restrict__ V, KvTie
                 *(uint2*) (V + o) = *(const uint2*) (kt.Vh + h);
             }
     }
+}
+// the window's blocks (positions pos0 .. pos0 + T - 1) get slots where they have none (kv_take_warp, the window's blocks passed
+// over); such a block begun before pos0 gets its earlier positions from host memory. One warp, before k_w_attn_prep writes the
+// window's K and V
+__global__ void k_kv_claim(__half* __restrict__ K, __half* __restrict__ V, KvTier kt, const int* __restrict__ ppos, const int* __restrict__ pT) {
+    __shared__ int nb[1100], sl[1100];   // the blocks without a slot (a read's half: up to 1,026), their new slots
+    kv_claim_range(K, V, kt, ppos[0], pT[0], nb, sl);
+}
+// the window's blocks for every entry of a multi window: each entry's slot has its own tier (slot 0's or a host-tiered extra slot's)
+__global__ void k_kv_claim_mt(const MTab* __restrict__ mt, const SPtr* __restrict__ sp) {
+    const int e = blockIdx.x;
+    if (e >= mt->n) return;
+    const int s = mt->slot[e];
+    const KvTier kt = sp[s].kt;
+    if (!kt.bt) return;
+    __shared__ int nb[1100], sl[1100];
+    kv_claim_range(sp[s].Kc, sp[s].Vc, kt, mt->pos[e], mt->r[e], nb, sl);
 }
 // the window's selected blocks that were read from host memory are copied into the cache (at most maxmiss a launch, the rest stay in
 // host memory): blocks marked -2 once (atomicCAS), slots taken in order by one thread, then a warp a block copies its 4 positions'
@@ -3357,6 +3379,100 @@ __global__ void __launch_bounds__(256) k_kv_copy(__half* __restrict__ K, __half*
         if (lane == 0) kt.bt[b] = s;
     }
 }
+// k_kv_fill for a multi window: every entry's rows go to its own slot's tier. One block a layout entry (its slot's rows are
+// contiguous); each slot's fill table is cleared first, so a slot with no selected block this window copies nothing
+__global__ void __launch_bounds__(1024) k_kv_fill_mt(const MTab* __restrict__ mt, const SPtr* __restrict__ sp, const int* __restrict__ pl,
+                                                     const int* __restrict__ pln, int plstride, int maxmiss) {
+    const int e = blockIdx.x;
+    if (e >= mt->n) return;
+    const int s = mt->slot[e];
+    const KvTier kt = sp[s].kt;
+    if (!kt.bt) return;
+    __shared__ int miss[KV_MISS], slot[KV_MISS], nmiss;
+    if (*(volatile int*) kt.idn) {   // the identity: every picked block is on the card
+        if (kt.fl && threadIdx.x == 0) kt.fl[0] = 0;
+        return;
+    }
+    if (threadIdx.x == 0) nmiss = 0;
+    __syncthreads();
+    __half* K = sp[s].Kc;
+    __half* V = sp[s].Vc;
+    const int T = mt->r[e], o = mt->o[e];
+    for (int j = 0; j < T; ++j) {
+        const int t = o + j;
+        if (pln[t] <= 0) continue;
+        for (int k = threadIdx.x; k < QSA_TOP; k += blockDim.x) {
+            const int b = pl[(size_t) t * plstride + 4 * k] >> 2;
+            const int sb = ((volatile int*) kt.bt)[b];
+            if (sb >= 0 && kt.ref) kt.ref[sb] = 1;   // picked and on the card: the clock passes it over
+            if (sb != -1 || atomicCAS(kt.bt + b, -1, -2) != -1) continue;
+            const int i = atomicAdd(&nmiss, 1);
+            if (i < maxmiss) miss[i] = b;
+            else kt.bt[b] = -1;
+        }
+    }
+    __syncthreads();
+    const int n = min(nmiss, maxmiss);
+    if (threadIdx.x < 32) kv_take_warp(kt, miss, slot, n, 1, 0, true);
+    __syncthreads();
+    if (kt.fl) {   // k_kv_copy copies them
+        for (int i = threadIdx.x; i < n; i += blockDim.x) kt.fl[1 + i] = miss[i], kt.fl[1 + KV_MISS + i] = slot[i];
+        if (threadIdx.x == 0) kt.fl[0] = n;
+        if (!kt.rl) return;
+    } else {
+        const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+        for (int i = warp; i < n; i += 32) {
+            const int b = miss[i], sl = slot[i];
+            for (int q = lane; q < 4 * 64; q += 32) {   // 4 positions x 64 groups of 4 values
+                const size_t d = (size_t) sl * 4 * 256 + 4 * q, h = (size_t) b * 4 * 256 + 4 * q;
+                *(uint2*) (K + d) = *(const uint2*) (kt.Kh + h);
+                *(uint2*) (V + d) = *(const uint2*) (kt.Vh + h);
+            }
+        }
+        __threadfence();
+        __syncthreads();
+    }
+    for (int i = threadIdx.x; i < n; i += blockDim.x) kt.bt[miss[i]] = slot[i];
+    if (!kt.rl) return;
+    __syncthreads();
+    for (int j = 0; j < T; ++j) {
+        const int t = o + j, nt = pln[t];
+        if (nt <= 0) continue;
+        const int* pt = pl + (size_t) t * plstride;
+        int* rt = kt.rl + (size_t) t * plstride;
+        for (int k = threadIdx.x; k < nt; k += blockDim.x) {
+            const int p = pt[k], sb = ((volatile int*) kt.bt)[p >> 2];
+            rt[k] = sb >= 0 ? 4 * sb + (p & 3) : ~p;
+            if (sb >= 0 && kt.ref) kt.ref[sb] = 1;
+        }
+    }
+}
+// k_kv_copy for a multi window: every entry's slot's fill table, a warp a block (grid (16, TMAX): one entry a blockIdx.y)
+__global__ void __launch_bounds__(256) k_kv_copy_mt(const MTab* __restrict__ mt, const SPtr* __restrict__ sp) {
+    const int e = blockIdx.y;
+    if (e >= mt->n) return;
+    const int s = mt->slot[e];
+    const KvTier kt = sp[s].kt;
+    if (!kt.fl) return;
+    const int n = kt.fl[0], lane = threadIdx.x & 31;
+    __half* K = sp[s].Kc;
+    __half* V = sp[s].Vc;
+    for (int i = (blockIdx.x * blockDim.x + threadIdx.x) >> 5; i < n; i += (gridDim.x * blockDim.x) >> 5) {
+        const int b = kt.fl[1 + i], sl = kt.fl[1 + KV_MISS + i];
+        const uint4* kh = (const uint4*) (kt.Kh + (size_t) b * 4 * 256);
+        const uint4* vh = (const uint4*) (kt.Vh + (size_t) b * 4 * 256);
+        uint4* kc = (uint4*) (K + (size_t) sl * 4 * 256);
+        uint4* vc = (uint4*) (V + (size_t) sl * 4 * 256);
+        uint4 a[4], c[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) a[u] = kh[lane + 32 * u], c[u] = vh[lane + 32 * u];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) kc[lane + 32 * u] = a[u], vc[lane + 32 * u] = c[u];
+        __threadfence();
+        __syncwarp();
+        if (lane == 0) kt.bt[b] = sl;
+    }
+}
 
 // attention over the window by tiles of 32 positions (the 8 q heads together): blocks (ATT_G, T); a tile's K rows staged in shared
 // memory (stride 257: no bank conflicts), thread (head, position) makes a score, the tile's softmax per head merged into the block's
@@ -3372,11 +3488,11 @@ __global__ void __launch_bounds__(256, KH ? 2 : 1) k_w_attn3(const float* __rest
     const int t = blockIdx.y;
     if (t >= pT[0]) return;
     int pos;
-    if constexpr (MS) {   // the row's slot's K / V (slot 0's in two tiers when it has them)
+    if constexpr (MS) {   // the row's slot's K / V and tier (slot 0's in two tiers when it has them)
         const int e = mt->re[t], s = mt->slot[e];
         pos = mt->pos[e] + t - mt->o[e];
         K = sp[s].Kc, V = sp[s].Vc;
-        if (s != 0) kt = KvTier{};
+        kt = sp[s].kt;
     } else {
         pos = ppos[0] + t;
     }
@@ -3509,7 +3625,7 @@ __global__ void __launch_bounds__(256, F ? 1 : 2) k_w_attn3p(const float* __rest
         const int e = mt->re[t], s = mt->slot[e];
         pos = mt->pos[e] + t - mt->o[e];
         K = sp[s].Kc, V = sp[s].Vc;
-        if (s != 0) kt = KvTier{};
+        kt = sp[s].kt;
     } else {
         pos = ppos[0] + t;
     }
@@ -3713,11 +3829,11 @@ __global__ void k_w_attn_prep(float* __restrict__ qkv, const float* __restrict__
     if (t >= pT[0]) return;
     int pos;
     const int* rt;
-    if constexpr (MS) {   // the row's slot's K / V (slot 0's in two tiers when it has them)
+    if constexpr (MS) {   // the row's slot's K / V and tier (slot 0's in two tiers when it has them)
         const int e = mt->re[t], s = mt->slot[e];
         pos = mt->pos[e] + t - mt->o[e];
         K = sp[s].Kc, V = sp[s].Vc;
-        if (s != 0) kt = KvTier{};
+        kt = sp[s].kt;
         rt = sp[s].rtab;
     } else {
         pos = ppos[0] + t;

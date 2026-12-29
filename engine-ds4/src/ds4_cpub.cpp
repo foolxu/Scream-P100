@@ -11,7 +11,7 @@
 #include <cstdlib>
 namespace ds4 {
 namespace {
-constexpr int FEh = EH, Nn = EN, NR = 32, SB = 256, CB = 512, HB = EN == 4096 ? 512 : 384;   // HB: the hidden units of a task, and the columns of down's packs
+constexpr int FEh = EH, Nn = EN, NR = 32, SB = 256, CB = 512, HB = EN == 4096 ? 512 : ((EH % 384 == 0) ? 384 : 192);   // HB: the hidden units of a task, and the columns of down's packs
 // 32 rows x 512 (HB) columns as int8: [column / 4][row][4], the rows' steps and -128 times their sums
 struct Pack {
     alignas(64) int8_t q[CB / 4][NR][4];
@@ -399,7 +399,7 @@ void CpuBatch::gu(Slot& s, int e, int part, Work& w) {
             for (int i = 0; i < R / NR; ++i)
                 for (int j = 0; j < n; ++j) swiglu(g + S * 2 * i + (size_t) j * NR, g + S * (2 * i + 1) + (size_t) j * NR, h + (size_t) j * CB + r + i * NR);
         }
-        for (int j = 0; j < n; ++j) s.hs[(a + j) * GU + part] = bytes(h + (size_t) j * CB, s.h8 + (a + j) * 2 * FEh + u0);
+        for (int j = 0; j < n; ++j) s.hs[(a + j) * GU + part] = bytes(h + (size_t) j * CB, s.h8 + (a + j) * NCARD * FEh + u0);
     }
     s.left[(size_t) e].fetch_sub(1, std::memory_order_acq_rel);
 }
@@ -416,7 +416,7 @@ void CpuBatch::down(Slot& s, int e, int part, Work& w) {
         float* xs = (float*) (x + (size_t) n * CB);
         std::memset(o, 0, S * (SB / NR) * 4);
         for (int b = 0; b < GU; ++b) {
-            for (int j = 0; j < n; ++j) copy<HB>(x + (size_t) j * CB, s.h8 + (a + j) * 2 * FEh + b * HB), xs[j] = s.hs[(a + j) * GU + b];
+            for (int j = 0; j < n; ++j) copy<HB>(x + (size_t) j * CB, s.h8 + (a + j) * NCARD * FEh + b * HB), xs[j] = s.hs[(a + j) * GU + b];
             for (int r = 0; r < SB; r += NR) unpack<HB>(E.f[b / (FEh / HB)]->down, E.half[b / (FEh / HB)], r0 + r, b % (FEh / HB), w.P), mul<HB>(w.P, x, xs, n, o + (size_t) (r / NR) * S);
         }
         // one thread at a time adds to these 256 columns of the sums
@@ -479,8 +479,8 @@ long CpuBatch::submit(BatchJob&& j) {
     s.at.assign((size_t) ne + 1, 0);
     for (int e = 0; e < ne; ++e) s.at[(size_t) e + 1] = s.at[(size_t) e] + (size_t) s.j.e[(size_t) e].n;
     const size_t np = s.at[(size_t) ne];
-    if (s.h8_.size() < np * (2 * FEh + GU * 4) + 128) s.h8_.resize(np * (2 * FEh + GU * 4) * 5 / 4 + 128);
-    s.h8 = al64(s.h8_.data()), s.hs = (float*) (s.h8 + np * 2 * FEh);
+    if (s.h8_.size() < np * (NCARD * FEh + GU * 4) + 128) s.h8_.resize(np * (NCARD * FEh + GU * 4) * 5 / 4 + 128);
+    s.h8 = al64(s.h8_.data()), s.hs = (float*) (s.h8 + np * NCARD * FEh);
     if (s.nleft < (size_t) ne) s.left.reset(new std::atomic<int>[(size_t) ne]), s.nleft = (size_t) ne;
     for (int e = 0; e < ne; ++e) s.left[(size_t) e].store(GU, std::memory_order_relaxed);
     s.seen.assign((size_t) s.j.nrow * DN, 0);
@@ -493,7 +493,7 @@ long CpuBatch::submit(BatchJob&& j) {
         if (e >= LAG) for (int p = 0; p < DN; ++p) s.task.push_back((e - LAG) * 32 + GU + p);
     }
     s.left_all.store((int) s.task.size(), std::memory_order_relaxed), s.next.store(0, std::memory_order_relaxed);
-    macs_.fetch_add((long) np * 3 * 2 * FEh * Nn, std::memory_order_relaxed), experts_.fetch_add(ne, std::memory_order_relaxed);
+    macs_.fetch_add((long) np * 3 * NCARD * FEh * Nn, std::memory_order_relaxed), experts_.fetch_add(ne, std::memory_order_relaxed);
     { std::lock_guard<std::mutex> l(mu_); n_.store(id + 1, std::memory_order_release); }
     cv_.notify_all();
     return id;

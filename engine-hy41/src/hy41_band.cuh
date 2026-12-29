@@ -113,8 +113,13 @@ __global__ void __launch_bounds__(256) k_band_q(const float* __restrict__ q, int
 // Token i of a block (its position is SWA + i of the block's BKW) sees the positions i + 1 .. i + SWA. Grid (BKN, H, n / 128)
 __global__ void __launch_bounds__(128, 3) k_band_s(const Band B) {
     constexpr int CS = 32, NS = HD / CS;
+#if HY41_P5000
+    __shared__ __align__(16) float ws[CS][BR8 + 4];
+    __shared__ __align__(16) float xw[CS][128 + 4];
+#else
     __shared__ __align__(16) uint32_t ws[CS / 2][BR8 + 4];
     __shared__ __align__(16) uint32_t xw[CS / 2][128 + 4];
+#endif
     const int tid = threadIdx.x, kt = blockIdx.x, h = blockIdx.y, t0 = blockIdx.z * 128, tg = (tid >> 3) * 8, rg = (tid & 7) * 8;
     const int first = B.p0 + t0 - SWA + kt * BKT, at = first - B.b0;   // the tile's first position, its place in K
     float* M = B.M + ((size_t) (t0 + tg) * B.H + h) * BKN + kt;
@@ -142,10 +147,32 @@ __global__ void __launch_bounds__(128, 3) k_band_s(const Band B) {
                 for (int j = 0; j < 4; ++j) x[j] = __ldg(xp + s * 4 + j);
         },
         [&](int) {
+#if HY41_P5000
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int u = tid + 128 * j, r = u & 63, g = u >> 6;
+                const uint32_t qv[4] = {q[j].x, q[j].y, q[j].z, q[j].w};
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 ff = h2f(qv[i]);
+                    ws[8 * g + 2 * i][r] = ff.x, ws[8 * g + 2 * i + 1][r] = ff.y;
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t xv[4] = {x[j].x, x[j].y, x[j].z, x[j].w};
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 ff = h2f(xv[i]);
+                    xw[8 * j + 2 * i][tid] = ff.x, xw[8 * j + 2 * i + 1][tid] = ff.y;
+                }
+            }
+#else
 #pragma unroll
             for (int j = 0; j < 2; ++j) { const int u = tid + 128 * j, r = u & 63, g = u >> 6; ws[4 * g][r] = q[j].x, ws[4 * g + 1][r] = q[j].y, ws[4 * g + 2][r] = q[j].z, ws[4 * g + 3][r] = q[j].w; }
 #pragma unroll
             for (int j = 0; j < 4; ++j) xw[4 * j][tid] = x[j].x, xw[4 * j + 1][tid] = x[j].y, xw[4 * j + 2][tid] = x[j].z, xw[4 * j + 3][tid] = x[j].w;
+#endif
         }, sum);
     if (!act) return;
     const float4 ka = __ldg((const float4*) (B.ks + at + rg)), kb = __ldg((const float4*) (B.ks + at + rg + 4));   // (unaligned: see the caller)
@@ -199,8 +226,13 @@ __global__ void __launch_bounds__(256) k_band_w(const Band B) {
 // grid (HD / 64, H, n / 128)
 __global__ void __launch_bounds__(128, 3) k_band_v(const Band B) {
     constexpr int CS = 32;
+#if HY41_P5000
+    __shared__ __align__(16) float ws[CS][BR8 + 4];
+    __shared__ __align__(16) float xw[CS][128 + 4];
+#else
     __shared__ __align__(16) uint32_t ws[CS / 2][BR8 + 4];
     __shared__ __align__(16) uint32_t xw[CS / 2][128 + 4];
+#endif
     const int tid = threadIdx.x, d0 = blockIdx.x * BR8, h = blockIdx.y, t0 = blockIdx.z * 128, tg = (tid >> 3) * 8, rg = (tid & 7) * 8, kp = tid >> 3;
     const int at = B.p0 + t0 - SWA - B.b0;
     const uint4* vp = (const uint4*) (B.V + ((size_t) h * B.ldk + at + 2 * kp) * HD + d0 + rg);   // a pair of positions, 8 dimensions
@@ -219,11 +251,30 @@ __global__ void __launch_bounds__(128, 3) k_band_v(const Band B) {
                 for (int j = 0; j < 4; ++j) x[j] = __ldg(xp + s * 4 + j);
         },
         [&](int) {
+#if HY41_P5000
+            const uint32_t av[4] = {a.x, a.y, a.z, a.w}, bv[4] = {b.x, b.y, b.z, b.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float2 fa = h2f(av[i]), fb = h2f(bv[i]);
+                ws[2 * kp][rg + 2 * i] = fa.x, ws[2 * kp][rg + 2 * i + 1] = fa.y;
+                ws[2 * kp + 1][rg + 2 * i] = fb.x, ws[2 * kp + 1][rg + 2 * i + 1] = fb.y;
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t xv[4] = {x[j].x, x[j].y, x[j].z, x[j].w};
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float2 ff = h2f(xv[i]);
+                    xw[8 * j + 2 * i][tid] = ff.x, xw[8 * j + 2 * i + 1][tid] = ff.y;
+                }
+            }
+#else
             uint4* o = (uint4*) &ws[kp][rg];
             o[0] = make_uint4(__byte_perm(a.x, b.x, 0x5410u), __byte_perm(a.x, b.x, 0x7632u), __byte_perm(a.y, b.y, 0x5410u), __byte_perm(a.y, b.y, 0x7632u));
             o[1] = make_uint4(__byte_perm(a.z, b.z, 0x5410u), __byte_perm(a.z, b.z, 0x7632u), __byte_perm(a.w, b.w, 0x5410u), __byte_perm(a.w, b.w, 0x7632u));
 #pragma unroll
             for (int j = 0; j < 4; ++j) xw[4 * j][tid] = x[j].x, xw[4 * j + 1][tid] = x[j].y, xw[4 * j + 2][tid] = x[j].z, xw[4 * j + 3][tid] = x[j].w;
+#endif
         }, sum);
     if (!act) return;
 #pragma unroll

@@ -122,6 +122,10 @@ struct PFB {
     std::vector<int> h_cnt, h_offs;
     FTile* tiles = nullptr;   // p19b: k_fp4_gemm5's tile list
     std::vector<FTile> h_tiles;
+#if INK2_P5000
+    int8_t* dq8 = nullptr;    // P5000 prompt DP4A (INK2_PF_DP4A): quantized activations [Cpad][N] and their scales [Cpad][N / 32]
+    float* ds8 = nullptr;
+#endif
     unsigned seq = 1;
 };
 
@@ -220,6 +224,12 @@ struct Engine {
     bool mix3 = getenv("INK2_MIX3") ? atoi(getenv("INK2_MIX3")) != 0 : true;   // p51: the depth mixes of few rows in two launches
     bool xll = getenv("INK2_XLL") ? atoi(getenv("INK2_XLL")) != 0 : true;   // p52: T = 1 exchanges as 8-byte words (value | sequence)
     int g1w = getenv("INK2_G1W") ? atoi(getenv("INK2_G1W")) : 4;   // p53: dense Q8S T = 1 by k_gemv8_t1w, rows a warp (1 / 2 / 4; 0 off)
+#if INK2_P5000
+    bool dp4a = getenv("INK2_DP4A") ? atoi(getenv("INK2_DP4A")) != 0 : false;   // INK2_DP4A=1 (lossy, sm_61): dense Q8S GEMVs with int8 activations and DP4A
+    // INK2_PF_DP4A=1 (default off, lossy, P5000 only): prompt dense Q8S GEMMs (L.cat, L.wo) and Q8 / NVFP4 expert tiles with
+    // int8 activations and native DP4A. The writing path's GEMVs and the exact f32 prompt kernels are unchanged.
+    bool pf_dp4a = getenv("INK2_PF_DP4A") ? atoi(getenv("INK2_PF_DP4A")) != 0 : false;
+#endif
     bool ckspare = getenv("INK2_CKSPARE") ? atoi(getenv("INK2_CKSPARE")) != 0 : true;   // p55: a spare checkpoint buffer made between requests
     const int att_w = getenv("INK2_ATT_W") ? atoi(getenv("INK2_ATT_W")) : 1;   // p61: a window's rows in one block of k_attn_decw (full layers)
     const int att_w_min = getenv("INK2_ATT_W_MIN") ? atoi(getenv("INK2_ATT_W_MIN")) : 64;   // p61: from so many parts (64 = 4k; kodachat -0.3 % below)
@@ -1241,6 +1251,31 @@ struct Engine {
     void gemv8_t1(Card& K, const Mat& m, const float* x, const Segs& sg) {
         const int blocks = (m.rows + G1_BR - 1) / G1_BR, nch = (m.cols + 511) / 512;
         const int S = blocks >= 112 ? 1 : std::min(nch, (112 + blocks - 1) / blocks);
+#if INK2_P5000
+        if (g1w == 1 || g1w == 2 || g1w == 4) {   // p53: a warp's rows with all S parts
+            const int rpb = 8 * g1w;
+            if (g1w == 1) {
+                if (dp4a) k_gemv8_t1w<1, 1><<<(m.rows + rpb - 1) / rpb, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+                else k_gemv8_t1w<1><<<(m.rows + rpb - 1) / rpb, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+            } else if (g1w == 2) {
+                if (dp4a) k_gemv8_t1w<2, 1><<<(m.rows + rpb - 1) / rpb, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+                else k_gemv8_t1w<2><<<(m.rows + rpb - 1) / rpb, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+            } else {
+                if (dp4a) k_gemv8_t1w<4, 1><<<(m.rows + rpb - 1) / rpb, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+                else k_gemv8_t1w<4><<<(m.rows + rpb - 1) / rpb, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+            }
+        } else
+        if (g1wpb == 4) {
+            if (dp4a) k_gemv8_t1<4, 1><<<dim3((m.rows + 15) / 16, S), 128, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+            else k_gemv8_t1<4><<<dim3((m.rows + 15) / 16, S), 128, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+        } else if (g1wpb == 2) {
+            if (dp4a) k_gemv8_t1<2, 1><<<dim3((m.rows + 7) / 8, S), 64, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+            else k_gemv8_t1<2><<<dim3((m.rows + 7) / 8, S), 64, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+        } else {
+            if (dp4a) k_gemv8_t1<8, 1><<<dim3(blocks, S), 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+            else k_gemv8_t1<8><<<dim3(blocks, S), 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+        }
+#else
         if (g1w == 1 || g1w == 2 || g1w == 4) {   // p53: a warp's rows with all S parts
             const int rpb = 8 * g1w;
             if (g1w == 1) k_gemv8_t1w<1><<<(m.rows + rpb - 1) / rpb, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
@@ -1250,11 +1285,17 @@ struct Engine {
         if (g1wpb == 4) k_gemv8_t1<4><<<dim3((m.rows + 15) / 16, S), 128, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
         else if (g1wpb == 2) k_gemv8_t1<2><<<dim3((m.rows + 7) / 8, S), 64, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
         else k_gemv8_t1<8><<<dim3(blocks, S), 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, sg, S);
+#endif
     }
     // p6c: T rows with k_gemv8_t1's sums (the same parts S as at T = 1)
     template <int TT>
     void t1tt(Card& K, const Mat& m, const float* x, int ldx, const SegsT& sg, dim3 g, int S) {
+#if INK2_P5000
+        if (dp4a) k_gemv8_t1TT<TT, 1><<<g, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, ldx, sg, S);
+        else k_gemv8_t1TT<TT><<<g, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, ldx, sg, S);
+#else
         k_gemv8_t1TT<TT><<<g, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, ldx, sg, S);
+#endif
     }
     void gemv8_t1T(Card& K, const Mat& m, const float* x, int ldx, const SegsT& sg, int T) {
         const int blocks = (m.rows + G1_BR - 1) / G1_BR, nch = (m.cols + 511) / 512;
@@ -1278,7 +1319,12 @@ struct Engine {
             case 16: return t1tt<16>(K, m, x, ldx, sg, g, S);
             default: break;
         }
+#if INK2_P5000
+        if (dp4a) k_gemv8_t1T<1><<<g, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, ldx, sg, S, T);
+        else k_gemv8_t1T<0><<<g, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, ldx, sg, S, T);
+#else
         k_gemv8_t1T<<<g, 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, x, ldx, sg, S, T);
+#endif
     }
     // p9: the drafter's matrices (DBLK = 8 rows, ingest windows) by the window GEMV instead of k_gemv8 (~85-186 GB/s)
     void dsgemv(Card& K, const Mat& m, const float* x, int ldx, float* y, int ldy, int T) {
@@ -1471,6 +1517,43 @@ struct Engine {
             }
             A1.n = AT.n = 3;
             if (p0 > GM_PART || c0 > 4096) throw std::runtime_error("k_gemv8_p: parts too big");
+#if INK2_P5000
+            if (dp4a) switch (T) {
+                case 1: k_gemv8_p1<1><<<b0, 256, 0, K.st>>>(A1); break;
+                case 2: k_gemv8_pT<2, 1><<<b0, 256, 0, K.st>>>(AT); break;
+                case 3: k_gemv8_pT<3, 1><<<b0, 256, 0, K.st>>>(AT); break;
+                case 4: k_gemv8_pT<4, 1><<<b0, 256, 0, K.st>>>(AT); break;
+                case 5: k_gemv8_pT<5, 1><<<b0, 256, 0, K.st>>>(AT); break;
+                case 6: k_gemv8_pT<6, 1><<<b0, 256, 0, K.st>>>(AT); break;
+                case 7: k_gemv8_pT<7, 1><<<b0, 256, 0, K.st>>>(AT); break;
+                case 8: k_gemv8_pT<8, 1><<<b0, 256, 0, K.st>>>(AT); break;
+                case 9: k_gemv8_pT<9, 1><<<b0, 256, 0, K.st>>>(AT); break;
+                case 10: k_gemv8_pT<10, 1><<<b0, 256, 0, K.st>>>(AT); break;
+                case 11: k_gemv8_pT<11, 1><<<b0, 256, 0, K.st>>>(AT); break;
+                case 12: k_gemv8_pT<12, 1><<<b0, 256, 0, K.st>>>(AT); break;
+                case 13: k_gemv8_pT<13, 1><<<b0, 256, 0, K.st>>>(AT); break;
+                case 14: k_gemv8_pT<14, 1><<<b0, 256, 0, K.st>>>(AT); break;
+                case 15: k_gemv8_pT<15, 1><<<b0, 256, 0, K.st>>>(AT); break;
+                default: k_gemv8_pT<16, 1><<<b0, 256, 0, K.st>>>(AT); break;
+            } else switch (T) {
+                case 1: k_gemv8_p1<0><<<b0, 256, 0, K.st>>>(A1); break;
+                case 2: k_gemv8_pT<2><<<b0, 256, 0, K.st>>>(AT); break;
+                case 3: k_gemv8_pT<3><<<b0, 256, 0, K.st>>>(AT); break;
+                case 4: k_gemv8_pT<4><<<b0, 256, 0, K.st>>>(AT); break;
+                case 5: k_gemv8_pT<5><<<b0, 256, 0, K.st>>>(AT); break;
+                case 6: k_gemv8_pT<6><<<b0, 256, 0, K.st>>>(AT); break;
+                case 7: k_gemv8_pT<7><<<b0, 256, 0, K.st>>>(AT); break;
+                case 8: k_gemv8_pT<8><<<b0, 256, 0, K.st>>>(AT); break;
+                case 9: k_gemv8_pT<9><<<b0, 256, 0, K.st>>>(AT); break;
+                case 10: k_gemv8_pT<10><<<b0, 256, 0, K.st>>>(AT); break;
+                case 11: k_gemv8_pT<11><<<b0, 256, 0, K.st>>>(AT); break;
+                case 12: k_gemv8_pT<12><<<b0, 256, 0, K.st>>>(AT); break;
+                case 13: k_gemv8_pT<13><<<b0, 256, 0, K.st>>>(AT); break;
+                case 14: k_gemv8_pT<14><<<b0, 256, 0, K.st>>>(AT); break;
+                case 15: k_gemv8_pT<15><<<b0, 256, 0, K.st>>>(AT); break;
+                default: k_gemv8_pT<16><<<b0, 256, 0, K.st>>>(AT); break;
+            }
+#else
             switch (T) {
                 case 1: k_gemv8_p1<<<b0, 256, 0, K.st>>>(A1); break;
                 case 2: k_gemv8_pT<2><<<b0, 256, 0, K.st>>>(AT); break;
@@ -1489,6 +1572,7 @@ struct Engine {
                 case 15: k_gemv8_pT<15><<<b0, 256, 0, K.st>>>(AT); break;
                 default: k_gemv8_pT<16><<<b0, 256, 0, K.st>>>(AT); break;
             }
+#endif
         } else if (T > 1 && fzT) {   // p6b: the matrices of one input in one launch, T rows
             const int nqr = 2 * QC + NH_C * NREL + NH_C, nkr = KVC + (L.full ? NKV_C * NCONV : 0);
             auto st = [&](std::initializer_list<std::pair<int, float*>> l) {
@@ -2439,6 +2523,13 @@ struct Engine {
         P.offs = (int*) alloc(K, (NE + 1) * 4);
         P.h_tiles.resize((size_t) C * TOPK / 16 + 3 * NE);   // p19b: every tile holds >= 16 rows but an expert's last one (3 sizes)
         P.tiles = (FTile*) alloc(K, P.h_tiles.size() * sizeof(FTile));
+#if INK2_P5000
+        if (pf_dp4a) {
+            const size_t Cpad = ((size_t) C + 255) & ~(size_t) 255;
+            P.dq8 = (int8_t*) alloc(K, Cpad * N);
+            P.ds8 = (float*) alloc(K, Cpad * (N / 32) * 4);
+        }
+#endif
         P.cursor = (int*) alloc(K, NE * 4);
         P.slotrow = (int*) alloc(K, C * TOPK * 4);
         P.rowtok = (int*) alloc(K, C * TOPK * 4);
@@ -2484,6 +2575,17 @@ struct Engine {
         const size_t n16 = (size_t) m.rows * m.cols / 16;
         k_q8s_f32<<<(unsigned) ((n16 + 255) / 256), 256, 0, K.st>>>(m.q, (const __half*) m.d, m.rows, m.cols, out);
     }
+#if INK2_P5000
+    // P5000 prompt DP4A: quantize C token rows of cols values (padded to Cpad rows, the padding zeroed) into P.dq8/P.ds8
+    void dp4_quant(Card& K, const float* x, int ldx, int cols, int C, int Cpad) {
+        ink2_q8_quant_launch(x, C, Cpad, cols, ldx, K.P.dq8, K.P.ds8, K.st);
+    }
+    // y[C][ldy] = x . m^T for m's rows [row0, row0 + rows) with x's rows starting at workspace row xr0
+    void dp4_q8(Card& K, const Mat& m, int row0, int rows, int xr0, int C, int Cpad, float* y, int ldy) {
+        ink2_dense_dp4a_launch(m.q + (size_t) row0 * m.cols, (const uint16_t*) m.d + (size_t) row0 * (m.cols / 32), rows, m.cols,
+                               K.P.dq8 + (size_t) xr0 * m.cols, K.P.ds8 + (size_t) xr0 * (m.cols / 32), C, Cpad, y, ldy, K.st);
+    }
+#endif
     void xch_pf(Card& K, float* y, size_t n) {   // through page-locked RAM by the copy engines; host-side order by pf_rec
         if (NC == 1) return;   // p30
         PFB& P = K.P;
@@ -2805,6 +2907,12 @@ struct Engine {
     template <typename WT, typename ETT>
     void fp4_gemm_pf(Card& K, int nt, WT W, size_t es, int rows, int cols, const float* x, int ldx, float* y, int ldy, ETT ET) {
         PFB& P = K.P;
+#if INK2_P5000
+        if (pf_dp4a) {   // P5000: NVFP4 weights decoded straight to int8 words, activations quantized per tile
+            ink2_launch_fp4_gemm5_dp4a(W, es, rows, cols, P.tiles, x, ldx, y, ldy, tile_s, ET, dim3(rows / F4M, nt), K.st);
+            return;
+        }
+#endif
         int n64 = 0;
         if (g6 == 32 || g6 == 16)
             while (n64 < nt && P.h_tiles[n64].nk > 32) ++n64;
@@ -2848,11 +2956,22 @@ struct Engine {
         if (!L.fp4 && q8g) {   // p25: the Q8 experts by the same tiles, straight from int8 rows and half scales
             const int nt = fp4_tiles(P.h_offs.data(), P.h_tiles.data());
             CK(cudaMemcpyAsync(P.tiles, P.h_tiles.data(), (size_t) nt * sizeof(FTile), cudaMemcpyHostToDevice, K.st));
-            k_q8_gemm5<<<dim3(gu_rows / F4M, nt), 256, 0, K.st>>>((const int8_t*) L.gu, L.gu_d, gu_e, gu_rows * (N / 32), N, P.tiles, P.Xg, N,
-                                                                   P.GU, (int) gu_rows, tile_s, L.gu_t);
-            k_situ_s<<<(nk * FF_C + 255) / 256, 256, 0, K.st>>>(P.GU, P.HH, nk, P.rowexp, nullptr, situ_b, situ_lb);
-            k_q8_gemm5<<<dim3(N / F4M, nt), 256, 0, K.st>>>((const int8_t*) L.dn, L.dn_d, dn_e, (size_t) N * (FF_C / 32), FF_C, P.tiles, P.HH,
-                                                             FF_C, P.EY, N, tile_s, L.dn_t);
+#if INK2_P5000
+            if (pf_dp4a) {
+                ink2_launch_q8_gemm5_dp4a((const int8_t*) L.gu, L.gu_d, gu_e, gu_rows * (N / 32), N, P.tiles, P.Xg, N, P.GU, (int) gu_rows,
+                                          tile_s, L.gu_t, dim3(gu_rows / F4M, nt), K.st);
+                k_situ_s<<<(nk * FF_C + 255) / 256, 256, 0, K.st>>>(P.GU, P.HH, nk, P.rowexp, nullptr, situ_b, situ_lb);
+                ink2_launch_q8_gemm5_dp4a((const int8_t*) L.dn, L.dn_d, dn_e, (size_t) N * (FF_C / 32), FF_C, P.tiles, P.HH, FF_C, P.EY, N,
+                                          tile_s, L.dn_t, dim3(N / F4M, nt), K.st);
+            } else
+#endif
+            {
+                k_q8_gemm5<<<dim3(gu_rows / F4M, nt), 256, 0, K.st>>>((const int8_t*) L.gu, L.gu_d, gu_e, gu_rows * (N / 32), N, P.tiles, P.Xg, N,
+                                                                       P.GU, (int) gu_rows, tile_s, L.gu_t);
+                k_situ_s<<<(nk * FF_C + 255) / 256, 256, 0, K.st>>>(P.GU, P.HH, nk, P.rowexp, nullptr, situ_b, situ_lb);
+                k_q8_gemm5<<<dim3(N / F4M, nt), 256, 0, K.st>>>((const int8_t*) L.dn, L.dn_d, dn_e, (size_t) N * (FF_C / 32), FF_C, P.tiles, P.HH,
+                                                                 FF_C, P.EY, N, tile_s, L.dn_t);
+            }
             if (comb) moe_comb(K, L, 0, C);
             return;
         }
@@ -2957,11 +3076,27 @@ struct Engine {
             if (t1 <= t0) return;
             const dim3 grid(down ? N / F4M : (unsigned) (gu_rows / F4M), t1 - t0);
             if (L.fp4) {
-                if (down) k_fp4_gemm5<<<grid, 256, 0, K.st>>>(nullptr, 0, N, FF_C, P.tiles + t0, P.HH, FF_C, P.EY, N, tile_s, ET);
-                else k_fp4_gemm5<<<grid, 256, 0, K.st>>>(nullptr, 0, (int) gu_rows, N, P.tiles + t0, P.Xg, N, P.GU, (int) gu_rows, tile_s, ET);
+#if INK2_P5000
+                if (pf_dp4a) {
+                    if (down) ink2_launch_fp4_gemm5_dp4a(nullptr, 0, N, FF_C, P.tiles + t0, P.HH, FF_C, P.EY, N, tile_s, ET, grid, K.st);
+                    else ink2_launch_fp4_gemm5_dp4a(nullptr, 0, (int) gu_rows, N, P.tiles + t0, P.Xg, N, P.GU, (int) gu_rows, tile_s, ET, grid, K.st);
+                } else
+#endif
+                {
+                    if (down) k_fp4_gemm5<<<grid, 256, 0, K.st>>>(nullptr, 0, N, FF_C, P.tiles + t0, P.HH, FF_C, P.EY, N, tile_s, ET);
+                    else k_fp4_gemm5<<<grid, 256, 0, K.st>>>(nullptr, 0, (int) gu_rows, N, P.tiles + t0, P.Xg, N, P.GU, (int) gu_rows, tile_s, ET);
+                }
             } else {
-                if (down) k_q8_gemm5<<<grid, 256, 0, K.st>>>(nullptr, nullptr, dn_e, 0, FF_C, P.tiles + t0, P.HH, FF_C, P.EY, N, tile_s, ET);
-                else k_q8_gemm5<<<grid, 256, 0, K.st>>>(nullptr, nullptr, gu_e, 0, N, P.tiles + t0, P.Xg, N, P.GU, (int) gu_rows, tile_s, ET);
+#if INK2_P5000
+                if (pf_dp4a) {
+                    if (down) ink2_launch_q8_gemm5_dp4a(nullptr, nullptr, dn_e, 0, FF_C, P.tiles + t0, P.HH, FF_C, P.EY, N, tile_s, ET, grid, K.st);
+                    else ink2_launch_q8_gemm5_dp4a(nullptr, nullptr, gu_e, 0, N, P.tiles + t0, P.Xg, N, P.GU, (int) gu_rows, tile_s, ET, grid, K.st);
+                } else
+#endif
+                {
+                    if (down) k_q8_gemm5<<<grid, 256, 0, K.st>>>(nullptr, nullptr, dn_e, 0, FF_C, P.tiles + t0, P.HH, FF_C, P.EY, N, tile_s, ET);
+                    else k_q8_gemm5<<<grid, 256, 0, K.st>>>(nullptr, nullptr, gu_e, 0, N, P.tiles + t0, P.Xg, N, P.GU, (int) gu_rows, tile_s, ET);
+                }
             }
         };
         for (int ph = 0; ph < 2; ++ph) {
@@ -3018,8 +3153,14 @@ struct Engine {
             nk = P.NK;
             nv = P.NV;
         }
-        deq8(K, L.cat, P.Wf);
         const int nqr = 2 * QC + NH_C * NREL + NH_C, nkr = KVC + (L.full ? NKV_C * NCONV : 0);
+#if INK2_P5000
+        const bool dp4 = pf_dp4a && !catm;
+        const int Cpad = (C + 255) & ~255;
+        if (!dp4) deq8(K, L.cat, P.Wf);
+#else
+        deq8(K, L.cat, P.Wf);
+#endif
         if (catm) {   // p27: a call a group of rows with the same input, into P.Egu, then each part to its buffer
             CatSegs s{};
             int r0 = 0, nr = 0;
@@ -3043,6 +3184,20 @@ struct Engine {
             part(P.v, KVC);
             if (L.full) part(P.dv, NKV_C * NCONV);
             flush(nv);
+#if INK2_P5000
+        } else if (dp4) {   // P5000: quantized activations once per input, int8 weights straight with DP4A
+            dp4_quant(K, nq, N, N, C, Cpad);
+            dp4_q8(K, L.cat, 0, QC, 0, C, Cpad, P.q, QC);
+            dp4_q8(K, L.cat, QC, QC, 0, C, Cpad, P.gate, QC);
+            dp4_q8(K, L.cat, 2 * QC, NH_C * NREL, 0, C, Cpad, P.r, NH_C * NREL);
+            dp4_q8(K, L.cat, 2 * QC + NH_C * NREL, NH_C, 0, C, Cpad, P.sink, NH_C);
+            dp4_quant(K, nk, N, N, C, Cpad);
+            dp4_q8(K, L.cat, nqr, KVC, 0, C, Cpad, P.k, KVC);
+            if (L.full) dp4_q8(K, L.cat, nqr + KVC, NKV_C * NCONV, 0, C, Cpad, P.dk, NKV_C * NCONV);
+            dp4_quant(K, nv, N, N, C, Cpad);
+            dp4_q8(K, L.cat, nqr + nkr, KVC, 0, C, Cpad, P.v, KVC);
+            if (L.full) dp4_q8(K, L.cat, nqr + nkr + KVC, NKV_C * NCONV, 0, C, Cpad, P.dv, NKV_C * NCONV);
+#endif
         } else {
         sgemm(K, P.Wf, QC, N, nq, N, P.q, QC, C);
         sgemm(K, P.Wf + (size_t) QC * N, QC, N, nq, N, P.gate, QC, C);
@@ -3050,11 +3205,19 @@ struct Engine {
         sgemm(K, P.Wf + (size_t) (2 * QC + NH_C * NREL) * N, NH_C, N, nq, N, P.sink, NH_C, C);
         sgemm(K, P.Wf + (size_t) nqr * N, KVC, N, nk, N, P.k, KVC, C);
         sgemm(K, P.Wf + (size_t) (nqr + nkr) * N, KVC, N, nv, N, P.v, KVC, C);
+#if INK2_P5000
+        if (L.full) {
+            sgemm(K, P.Wf + (size_t) (nqr + KVC) * N, NKV_C * NCONV, N, nk, N, P.dk, NKV_C * NCONV, C);
+            sgemm(K, P.Wf + (size_t) (nqr + nkr + KVC) * N, NKV_C * NCONV, N, nv, N, P.dv, NKV_C * NCONV, C);
         }
+#endif
+        }
+#if !INK2_P5000
         if (L.full && !catm) {
             sgemm(K, P.Wf + (size_t) (nqr + KVC) * N, NKV_C * NCONV, N, nk, N, P.dk, NKV_C * NCONV, C);
             sgemm(K, P.Wf + (size_t) (nqr + nkr + KVC) * N, NKV_C * NCONV, N, nv, N, P.dv, NKV_C * NCONV, C);
         }
+#endif
         const float kconv = 1.0f / sqrtf((float) ((L.full ? 2 : 1) * NCONV + 1));
         conv_pf(K, P.k, KVC, K.sk[slot], L.k_conv, L.full ? P.dk : nullptr, HD, kconv, P.kcv, C);
         conv_pf(K, P.v, KVC, K.sv[slot], L.v_conv, L.full ? P.dv : nullptr, HD, kconv, P.vcv, C);
@@ -3068,6 +3231,30 @@ struct Engine {
         else
             k_kv_store<<<(C * KVC + 255) / 256, 256, 0, K.st>>>(P.kcv, P.vcv, P.pos, !L.full, K.kc[slot], K.vc[slot], C, K.q8[slot]);
         attn_pf(K, L, slot, p0, C);
+#if INK2_P5000
+        const bool dp4w = pf_dp4a;
+        const int Cpadw = (C + 255) & ~255;
+        if (dp4w) dp4_quant(K, P.ao, QC, QC, C, Cpadw);
+        else deq8(K, L.wo, P.Wo);
+        auto wo = [&](int r0, int r1) {
+            if (dp4w) {
+                const int cs = r1 - r0, cps = (cs + 255) & ~255;
+                dp4_q8(K, L.wo, 0, N, r0, cs, cps, P.ab + (size_t) r0 * N, N);
+            } else {
+                sgemm(K, P.Wo, N, QC, P.ao + (size_t) r0 * QC, QC, P.ab + (size_t) r0 * N, N, r1 - r0);
+            }
+        };
+        if (part == 0) {   // zip: xch_pf2's slices, the sum at the chunk's next step
+            zx_start(K, P.ab, C, wo);
+            return;
+        }
+        if (xsplit > 1) {   // p19d
+            xch_pf2(K, P.ab, C, wo);
+        } else {
+            wo(0, C);
+            xch_pf(K, P.ab, CN);
+        }
+#else
         deq8(K, L.wo, P.Wo);
         if (part == 0) {   // zip: xch_pf2's slices, the sum at the chunk's next step
             zx_start(K, P.ab, C, [&](int r0, int r1) { sgemm(K, P.Wo, N, QC, P.ao + (size_t) r0 * QC, QC, P.ab + (size_t) r0 * N, N, r1 - r0); });
@@ -3079,6 +3266,7 @@ struct Engine {
             sgemm(K, P.Wo, N, QC, P.ao, QC, P.ab, N, C);
             xch_pf(K, P.ab, CN);
         }
+#endif
         }   // part <= 0
         if (part == 1) zx_add(K);
         if (part < 0 || part == 1) {

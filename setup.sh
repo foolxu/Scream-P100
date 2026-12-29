@@ -82,6 +82,8 @@
 #                    'bash build.sh --p5000'); with --model qwen4_35b --engine q4e it names engine-q4e/build-p5000/q4e (run
 #                    'bash engine-q4e/build.sh --p5000'). Default RAM mode, no pictures on a card
 #                    (docs/GUIDE.md#two-quadro-p5000-16-gb, docs/Q4E.md#two-quadro-p5000-16-gb)
+#   --q4e-pf-dp4a N  with --model qwen4_35b --engine q4e --p5000: Q4E_PF_DP4A (0 off, 1, or 2 = experts only, the
+#                    recommended first step; lossy against the f32 prompt path)
 #   --check          only check and report
 # Environment: HF_TOKEN (sent to Hugging Face if set), CUDA, HOSTCXX (as for build.sh), JOBS (encoder build, default 6).
 set -euo pipefail
@@ -143,10 +145,10 @@ declare -A SHA=([${IQ3_S[0]}]=4c1eb2ceb4915e1192f4f386021897bde56a97f40a0bb78bb8
                 [$MMPROJ]=b1a82259702816a5330d7bd7607cd9676b11780e79ff7348c21103ff3ce49bd0
                 [$QWEN4_MMPROJ]=3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6)
 
-[ $# -ge 1 ] && [ "${1#-}" = "$1" ] || die "usage: bash setup.sh DATA [--model iq3_s|q4_k_xl|edge0|qwen4_35b] [--engine split|q4e] [--quant q4_k_xl|q5_k_xl|q3_k_xl|abliterated] [--models DIR] [--strata DIR] [--no-pictures] [--pictures-gpu] [--cpu-experts] [--route-prior X] [--ram 96|64|32] [--coder] [--fast] [--gpu A,B] [--p5000] [--check]"
+[ $# -ge 1 ] && [ "${1#-}" = "$1" ] || die "usage: bash setup.sh DATA [--model iq3_s|q4_k_xl|edge0|qwen4_35b] [--engine split|q4e] [--quant q4_k_xl|q5_k_xl|q3_k_xl|abliterated] [--models DIR] [--strata DIR] [--no-pictures] [--pictures-gpu] [--cpu-experts] [--route-prior X] [--ram 96|64|32] [--coder] [--fast] [--gpu A,B] [--p5000] [--q4e-pf-dp4a 0|1|2] [--check]"
 DATA=$1
 shift
-MODEL=iq3_s ENGINE= QUANT=q4_k_xl MODELS='' STRATA='' PICTURES=1 PICTURES_GPU=0 CPU_EXPERTS=0 PRIOR=0 RAM=96 RAM_SET=0 CODER=0 FAST=0 CHECK=0 GPU='' P5000=0
+MODEL=iq3_s ENGINE= QUANT=q4_k_xl MODELS='' STRATA='' PICTURES=1 PICTURES_GPU=0 CPU_EXPERTS=0 PRIOR=0 RAM=96 RAM_SET=0 CODER=0 FAST=0 CHECK=0 GPU='' P5000=0 Q4E_PF_DP4A=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --model) MODEL=${2:?--model iq3_s, q4_k_xl, edge0 or qwen4_35b}
@@ -166,6 +168,8 @@ while [ $# -gt 0 ]; do
     --gpu) GPU=${2:?--gpu A,B}; echo "$GPU" | grep -Eq '^[0-9]+,[0-9]+$' && [ "${GPU%,*}" != "${GPU#*,}" ] ||
              die "--gpu: two different card numbers as nvidia-smi shows them, e.g. 1,2"; shift 2 ;;
     --p5000) P5000=1; shift ;;
+    --q4e-pf-dp4a) Q4E_PF_DP4A=${2:?--q4e-pf-dp4a 0, 1 or 2}
+             case "$Q4E_PF_DP4A" in 0|1|2) ;; *) die "--q4e-pf-dp4a: 0 (off), 1 or 2 (experts only, recommended first)" ;; esac; shift 2 ;;
     --check) CHECK=1; shift ;;
     *) die "unknown option $1" ;;
   esac
@@ -189,6 +193,8 @@ fi
 [ "$P5000" = 0 ] || { [ "$RAM" = 96 ] && [ "$PICTURES_GPU" = 0 ] && [ "$CODER$FAST$CPU_EXPERTS" = 000 ] &&
   { { [ "$MODEL" = iq3_s ] && [ "$ENGINE" = split ]; } || { [ "$MODEL" = qwen4_35b ] && [ "$ENGINE" = q4e ]; }; }; } ||
   die "--p5000: two Quadro P5000 run the IQ3_S model with strata-split-2 or Qwen4-35B-A3B with q4e, in the default 96 GB mode (no --ram, --coder, --fast, --cpu-experts or --pictures-gpu; docs/GUIDE.md#two-quadro-p5000-16-gb, docs/Q4E.md#two-quadro-p5000-16-gb)"
+[ "$Q4E_PF_DP4A" = 0 ] || { [ "$P5000" = 1 ] && [ "$ENGINE" = q4e ]; } ||
+  die "--q4e-pf-dp4a: with --model qwen4_35b --engine q4e --p5000 only (Q4E_PF_DP4A on the q4e P5000 build)"
 if [ "$MODEL" = qwen4_35b ]; then   # one profile, measured as it is (docs/QWEN4-35B.md)
   [ "$RAM_SET$PICTURES_GPU$CPU_EXPERTS$CODER$FAST" = 00000 ] && [ "$PRIOR" = 0 ] ||
     die "--model qwen4_35b: one profile only (no --ram, --pictures-gpu, --cpu-experts, --coder, --fast, --route-prior)"
@@ -554,6 +560,7 @@ else
   [ "$PICTURES" = 1 ] && vis=(--vision-exe "$VISION")
   p5=()
   [ "$P5000" = 1 ] && p5=(--p5000)
+  [ "$Q4E_PF_DP4A" != 0 ] && p5+=(--q4e-pf-dp4a "$Q4E_PF_DP4A")
   [ "$PICTURES_GPU" = 1 ] && vis+=(--pictures-gpu)
   [ "$CPU_EXPERTS" = 1 ] && vis+=(--cpu-experts)
   coder=()

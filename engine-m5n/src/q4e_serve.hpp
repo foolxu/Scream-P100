@@ -228,8 +228,9 @@ struct GenRequest {
     }
 };
 // GEN <max_new> [key=value ...] <ids csv>, or BGEN <slot> <max_new> ...; GENI <max_new> [key=value ...] <embeddings file> <ids
-// csv> with pictures (img_pad: the image-pad token, width: the rows' width; -1 / 0: the engine takes none). Throws
-// std::runtime_error with the reason
+// csv> with pictures (img_pad: the engine's default image-pad token, width: the rows' width; -1 / 0: the engine takes none).
+// A request may override that default with img_pad=N; the server uses an unused id when the default occurs in ordinary text.
+// Throws std::runtime_error with the reason
 GenRequest parse_gen(const std::string& line, int vocab, int img_pad = -1, int width = 0);
 
 // prompt lookup: the longest n-gram (nmax .. nmin tokens) that ends ctx and occurs earlier in it, at its latest place; up to

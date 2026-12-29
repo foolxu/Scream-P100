@@ -164,6 +164,10 @@ def main():
     ap.add_argument("--p5000", action="store_true",
                     help="two Quadro P5000 (sm_61): FNX_PF_F16ACC=0 (GP104's FP16 runs at 1/64 of its FP32 rate), --lookup 3 and "
                          "FNX_READ_WINDOWS=32 (windows over four rows cost more than they pay)")
+    ap.add_argument("--q4e-pf-dp4a", type=int, choices=[0, 1, 2], default=0,
+                    help="with --engine q4e --p5000: Q4E_PF_DP4A (default 0, off, lossy against the f32 prompt path). 2: the "
+                         "experts' 32-token prompt products on int8 activations and native DP4A, Dense8/HcUp stay f32 "
+                         "(recommended first: less lossy); 1: Dense8 and HcUp on DP4A too (faster, larger loss)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
 
@@ -197,6 +201,8 @@ def main():
         a.engine = "q4e" if a.model == "qwen4_35b" else "split"
     if a.one_chat and a.engine != "q4e":
         sys.exit("--one-chat: with --engine q4e only")
+    if a.q4e_pf_dp4a and not (a.engine == "q4e" and a.p5000):
+        sys.exit("--q4e-pf-dp4a: with --engine q4e and --p5000 only (the sm_61 P5000 build's Q4E_PF_DP4A)")
     if a.engine == "q4e":   # Qwen4-35B-A3B on q4e: its own template and build (pictures: the same encoder, --vision)
         if a.model != "qwen4_35b":
             sys.exit("--engine q4e: only with --model qwen4_35b")
@@ -263,6 +269,8 @@ def main():
         # headless machine keeps 1500 and the extra slots (docs/Q4E.md, "Two Quadro P5000 16 GB").
         if display_cards([c.strip() for c in cards]):
             cfg["env"]["Q4E_KV_KEEP_TIER_MIB"] = "900"
+        # lossy opt-in (default 0): 2 is the recommended first step (experts only, Dense8/HcUp stay f32)
+        cfg["env"]["Q4E_PF_DP4A"] = str(a.q4e_pf_dp4a)
     elif a.p5000:
         # GP104 (Quadro P5000): f16 products run at 1/64 of f32, so the P100 profile's f16-accumulating dense path is poison
         # there; the engine's sm_61 dense path dequantizes to f32 and uses SGEMM whichever way this is set (docs/GUIDE.md)

@@ -79,6 +79,85 @@ __global__ void __launch_bounds__(256) k_sum16(const float* __restrict__ x, cons
 // one register bank. F: load(ks) this thread's weights of step ks, dec(o) into WO uint4s, at(j) where they go, end(ks, s, acc) sums into FP32
 __device__ __forceinline__ uint4 turn4(uint32_t a, uint32_t b, uint32_t c, uint32_t d) { return make_uint4(d, a, b, c); }
 __device__ __forceinline__ int sw_at(int row, int g) { return row * 8 + (g ^ (row & 7)); }
+#if HY41_P5000
+// P5000 (GP104): HFMA2 runs at 1/64 of f32, so the tile product runs in f32: the 64 columns of a step go through shared memory as two 32-column
+// The weight uint4s are stored rotated (component order w, x, y, z); these undo that rotation into 8 floats in the order the inputs use.
+// halves of floats, and a lane accumulates TL x 8 sums in f32. F::get_f(j) decodes output uint4 j to 8 floats in column order, with the group's
+// scale already applied; weights are swizzled by row group to keep the 16 lanes of a row apart.
+template <int NT, int TL, class F, int BT>
+__device__ __forceinline__ void tile(F& f, float (&sw)[128][32], float (&sx)[BT][33], int KN, bool idle, float (&s)[TL][8]) {
+    constexpr int XU = TL / 2, WO = F::WO;
+    const int tid = threadIdx.x, ni = tid & 15, ti = tid >> 4;
+    float a[TL][8];
+#pragma unroll
+    for (int i = 0; i < TL; ++i)
+#pragma unroll
+        for (int r = 0; r < 8; ++r) s[i][r] = 0.f, a[i][r] = 0.f;
+    uint4 xv[XU];
+    auto fetch = [&](int ks) {
+        f.load(ks);
+#pragma unroll
+        for (int j = 0; j < XU; ++j) xv[j] = __ldg(f.xp[j] + 8 * ks);
+    };
+    auto store_half = [&](int h) {
+#pragma unroll
+        for (int j = 0; j < WO; ++j) {
+            const int idx = f.at(j), row = idx >> 3, g = (idx & 7) ^ (row & 7);
+            if ((g >> 2) != h) continue;
+            float v[8];
+            f.get_f(j, v);
+            const int fsw = (row >> 3) ^ (row & 3), base = 8 * (g & 3);
+#pragma unroll
+            for (int t = 0; t < 8; ++t) sw[row][(base + t) ^ fsw] = v[t];
+        }
+#pragma unroll
+        for (int j = 0; j < XU; ++j) {
+            const int v = tid + j * NT, tl = v >> 3, g = v & 7;
+            if ((g >> 2) != h) continue;
+            const float2 a0 = h2f(xv[j].x), b0 = h2f(xv[j].y), c0 = h2f(xv[j].z), d0 = h2f(xv[j].w);
+            const float xf[8] = {a0.x, a0.y, b0.x, b0.y, c0.x, c0.y, d0.x, d0.y};
+            const int base = 8 * (g & 3);
+#pragma unroll
+            for (int t = 0; t < 8; ++t) sx[tl][base + t] = xf[t];
+        }
+    };
+    auto compute_half = [&]() {
+#pragma unroll 4
+        for (int c = 0; c < 32; ++c) {
+            float xv2[TL];
+#pragma unroll
+            for (int i = 0; i < TL; ++i) xv2[i] = sx[ti * TL + i][c];
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                const float w = sw[ni * 8 + r][c ^ (ni ^ (r & 3))];
+#pragma unroll
+                for (int i = 0; i < TL; ++i) a[i][r] = fmaf(w, xv2[i], a[i][r]);
+            }
+        }
+    };
+    fetch(0);
+    for (int ks = 0; ks < KN; ++ks) {
+        __syncthreads();
+        store_half(0);
+        __syncthreads();
+        if (!idle) compute_half();
+        __syncthreads();
+        store_half(1);
+        if (ks + 1 < KN) fetch(ks + 1);
+        __syncthreads();
+        if (!idle) compute_half();
+        if ((ks & 1) || ks + 1 == KN) {
+#pragma unroll
+            for (int i = 0; i < TL; ++i)
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    s[i][r] = fmaf(a[i][r], f.scale(r), s[i][r]);
+                    a[i][r] = 0.f;
+                }
+        }
+    }
+}
+#else
 template <int NT, int TL, class F>
 __device__ __forceinline__ void tile(F& f, uint4* sw, uint4* sx, int KN, bool idle, float (&s)[TL][8]) {
     constexpr int BT = NT / 16 * TL, XU = BT * 8 / NT;
@@ -120,7 +199,7 @@ __device__ __forceinline__ void tile(F& f, uint4* sw, uint4* sx, int KN, bool id
 #pragma unroll
             for (int i = 0; i < TL; ++i) xr[i] = xa[st ^ i][i * 8];
 #define HY41_MAC(A, B) \
-    _Pragma("unroll") for (int i = 0; i < TL; ++i) _Pragma("unroll") for (int r = 0; r < 8; ++r) a[i][r] = __hfma2(as_h2(wr[r].A), as_h2(xr[i].B), a[i][r]);
+    _Pragma("unroll") for (int i = 0; i < TL; ++i) _Pragma("unroll") for (int r = 0; r < 8; ++r) a[i][r] = p5_hfma2(as_h2(wr[r].A), as_h2(xr[i].B), a[i][r]);
             HY41_MAC(y, x) HY41_MAC(z, y) HY41_MAC(w, z) HY41_MAC(x, w)
 #undef HY41_MAC
         }
@@ -129,11 +208,12 @@ __device__ __forceinline__ void tile(F& f, uint4* sw, uint4* sx, int KN, bool id
             for (int i = 0; i < TL; ++i)
 #pragma unroll
                 for (int r = 0; r < 8; ++r) {
-                    s[i][r] = fmaf(__half2float(__hadd(__low2half(a[i][r]), __high2half(a[i][r]))), f.scale(r), s[i][r]);
+                    s[i][r] = fmaf(__half2float(p5_hadd(__low2half(a[i][r]), __high2half(a[i][r]))), f.scale(r), s[i][r]);
                     a[i][r] = as_h2(0u);
                 }
     }
 }
+#endif
 // Y[t][r] = xs[t] W[r] . X[t] (+ Y): a Mat's rows (FP16 with a power of two a row, FP8 E4M3 with a scale a 128 x 128 block). Row group r / rg reads
 // its inputs xg further on. Grid (T / BT, rows / 128); cols a multiple of 64 (E4M3: of 128)
 struct Gm {
@@ -187,12 +267,32 @@ struct GmF {
         if constexpr (TY == W_F16) { const int v = threadIdx.x + j * NT; return sw_at(v >> 3, v & 7); }
         else { const int v = threadIdx.x + (j >> 1) * NT; return sw_at(v >> 2, (v & 3) * 2 + (j & 1)); }
     }
+#if HY41_P5000
+    __device__ __forceinline__ void get_f(int j, float (&v)[8]) const {
+        uint4 o;
+        if constexpr (TY == W_F16) {
+            const uint4 q = raw[j];
+            o = turn4(q.x, q.y, q.z, q.w);
+        } else {
+            const uint4 q = raw[j >> 1];
+            if ((j & 1) == 0) o = turn4(e2(__byte_perm(q.x, 0u, 0x1404u)), e2(__byte_perm(q.x, 0u, 0x3424u)), e2(__byte_perm(q.y, 0u, 0x1404u)), e2(__byte_perm(q.y, 0u, 0x3424u)));
+            else o = turn4(e2(__byte_perm(q.z, 0u, 0x1404u)), e2(__byte_perm(q.z, 0u, 0x3424u)), e2(__byte_perm(q.w, 0u, 0x1404u)), e2(__byte_perm(q.w, 0u, 0x3424u)));
+        }
+        const float2 a = h2f(o.y), b = h2f(o.z), c = h2f(o.w), d = h2f(o.x);
+        v[0] = a.x, v[1] = a.y, v[2] = b.x, v[3] = b.y, v[4] = c.x, v[5] = c.y, v[6] = d.x, v[7] = d.y;
+    }
+#endif
     __device__ __forceinline__ float scale(int) const { return k; }
 };
 template <int TY, int NT, int TL>
 __global__ void __launch_bounds__(NT) k_gm(const Gm M) {
     constexpr int BT = NT / 16 * TL;
+#if HY41_P5000
+    __shared__ __align__(16) float sw[128][32];
+    __shared__ __align__(16) float sx[BT][33];
+#else
     __shared__ uint4 sw[1024], sx[BT * 8];
+#endif
     const int t0 = blockIdx.x * BT, r0 = blockIdx.y * 128, tl = (threadIdx.x >> 4) * TL, rl = (threadIdx.x & 15) * 8;
     GmF<TY, NT, TL> f(M, t0, r0);
     float s[TL][8];
@@ -264,14 +364,26 @@ struct ExF {
     __device__ static __forceinline__ uint4 word(uint32_t w) {   // 8 nibbles as pairs (c, c + 4) of q - 8
         const uint32_t v = w >> 8;
         const __half2 k0 = as_h2(0xE408E408u), k1 = as_h2(0xD480D480u);   // -1032, -72
-        return turn4(h2_bits(__hadd2(as_h2((w & 0x000F000Fu) | 0x64006400u), k0)), h2_bits(__hadd2(as_h2((w & 0x00F000F0u) | 0x54005400u), k1)),
-                     h2_bits(__hadd2(as_h2((v & 0x000F000Fu) | 0x64006400u), k0)), h2_bits(__hadd2(as_h2((v & 0x00F000F0u) | 0x54005400u), k1)));
+        return turn4(h2_bits(p5_hadd2(as_h2((w & 0x000F000Fu) | 0x64006400u), k0)), h2_bits(p5_hadd2(as_h2((w & 0x00F000F0u) | 0x54005400u), k1)),
+                     h2_bits(p5_hadd2(as_h2((v & 0x000F000Fu) | 0x64006400u), k0)), h2_bits(p5_hadd2(as_h2((v & 0x00F000F0u) | 0x54005400u), k1)));
     }
     __device__ __forceinline__ void dec(uint4 (&o)[WO]) const {
 #pragma unroll
         for (int j = 0; j < RU; ++j) o[4 * j] = word(raw[j].x), o[4 * j + 1] = word(raw[j].y), o[4 * j + 2] = word(raw[j].z), o[4 * j + 3] = word(raw[j].w);
     }
     __device__ __forceinline__ int at(int j) const { const int v = threadIdx.x + (j >> 2) * NT; return sw_at((v >> 3) * 4 + (j & 3), v & 7); }
+#if HY41_P5000
+    __device__ __forceinline__ void get_f(int j, float (&v)[8]) const {
+        const uint4 q = raw[j >> 2];
+        const int sub = j & 3;
+        const uint32_t w = sub == 0 ? q.x : sub == 1 ? q.y : sub == 2 ? q.z : q.w;
+        // x_at order: columns (0, 4, 1, 5, 2, 6, 3, 7), each minus 8
+        v[0] = (float) (int) (w & 15) - 8.f, v[1] = (float) (int) ((w >> 16) & 15) - 8.f;
+        v[2] = (float) (int) ((w >> 4) & 15) - 8.f, v[3] = (float) (int) ((w >> 20) & 15) - 8.f;
+        v[4] = (float) (int) ((w >> 8) & 15) - 8.f, v[5] = (float) (int) ((w >> 24) & 15) - 8.f;
+        v[6] = (float) (int) ((w >> 12) & 15) - 8.f, v[7] = (float) (int) ((w >> 28) & 15) - 8.f;
+    }
+#endif
     __device__ __forceinline__ float scale(int r) const {
         const uint32_t u = r < 2 ? a.x : r < 4 ? a.y : r < 6 ? b.x : b.y;
         return r & 1 ? __uint_as_float(u & 0xffff0000u) : bf2f(u);
@@ -279,7 +391,12 @@ struct ExF {
 };
 template <bool GU, int NT, int TL>
 __global__ void __launch_bounds__(NT) k_ex(const ExTile* __restrict__ tiles, const ExW P) {   // grid (12 blocks of rows, tiles)
+#if HY41_P5000
+    __shared__ __align__(16) float sw[128][32];
+    __shared__ __align__(16) float sx[NT / 16 * TL][33];
+#else
     __shared__ uint4 sw[1024], sx[NT / 16 * TL * 8];
+#endif
     const ExTile T = tiles[blockIdx.y];
     const int tl = (threadIdx.x >> 4) * TL, ni = threadIdx.x & 15, r0 = blockIdx.x * (GU ? 64 : 128);
     ExF<GU, NT, TL> f(P, T, r0);
@@ -333,8 +450,8 @@ struct Keys {
     __device__ __forceinline__ int count(int t, int p) const { return window ? min(p + 1, SWA) : n && n[t] >= 0 ? n[t] : p + 1; }
     __device__ __forceinline__ bool listed(int t) const { return !window && n && n[t] >= 0; }
 };
-__device__ __forceinline__ __half2 add_h(uint32_t a, uint32_t b, __half2 c) { return __hfma2(as_h2(a), as_h2(b), c); }
-__device__ __forceinline__ float h2_sum(__half2 a) { return __half2float(__hadd(__low2half(a), __high2half(a))); }
+__device__ __forceinline__ __half2 add_h(uint32_t a, uint32_t b, __half2 c) { return p5_hfma2(as_h2(a), as_h2(b), c); }
+__device__ __forceinline__ float h2_sum(__half2 a) { return __half2float(p5_hadd(__low2half(a), __high2half(a))); }
 // [ q_nope . K_b (512) | q_pe roped (64) ] / 16 as FP16 rows, a power of two a head in qs. A warp a head; grid (H / 8, T)
 __global__ void __launch_bounds__(256) k_qrow(const float* __restrict__ qa, const float* __restrict__ q, int H, int p0, float base, __half* __restrict__ out, float* __restrict__ qs) {
     const int t = blockIdx.y, h = blockIdx.x * 8 + (threadIdx.x >> 5), l = threadIdx.x & 31;
@@ -365,8 +482,13 @@ __global__ void __launch_bounds__(256) k_qrow(const float* __restrict__ qa, cons
 template <int HG, int WK>
 __global__ void __launch_bounds__(32 * HG * WK) k_att_s(const __half* __restrict__ q, const float* __restrict__ qs, Keys K, int p0, float* __restrict__ S, int ldS, float* __restrict__ M, int MS) {
     constexpr int LK = 4, KB = 128 * WK, TH = 32 * HG * WK, H = 8 * HG, LU = KB * 4 / TH;
+#if HY41_P5000
+    __shared__ __align__(16) float ks[32 * KB];
+    __shared__ __align__(16) float qk[32 * H];
+#else
     __shared__ __align__(16) uint32_t ks[16 * KB];
     __shared__ __align__(16) uint32_t qk[16 * H];
+#endif
     __shared__ float mxs[WK][H];
     const int t = blockIdx.y, p = p0 + t, k0 = blockIdx.x * KB, tid = threadIdx.x, lane = tid & 31, wp = tid >> 5, hg = wp % HG, wk = wp / HG;
     const int nk = K.count(t, p);
@@ -382,12 +504,20 @@ __global__ void __launch_bounds__(32 * HG * WK) k_att_s(const __half* __restrict
         r[i] = (const uint4*) (K.rows + (size_t) (at - K.base) * KROW) + (u & 3);
     }
     const uint4* qt = (const uint4*) (q + (size_t) t * H * KROW);
+#if HY41_P5000
+    float sum[8][LK];
+#pragma unroll
+    for (int h = 0; h < 8; ++h)
+#pragma unroll
+        for (int j = 0; j < LK; ++j) sum[h][j] = 0.f;
+#else
     __half2 acc[8][LK];
     float sum[8][LK];
 #pragma unroll
     for (int h = 0; h < 8; ++h)
 #pragma unroll
         for (int j = 0; j < LK; ++j) acc[h][j] = as_h2(0u), sum[h][j] = 0.f;
+#endif
     const int kc = (wk * 32 + lane) * LK;
     uint4 v[LU], qw = make_uint4(0, 0, 0, 0);
     auto fetch = [&](int s) {
@@ -398,6 +528,27 @@ __global__ void __launch_bounds__(32 * HG * WK) k_att_s(const __half* __restrict
     fetch(0);
     for (int s = 0; s < KROW / 32; ++s) {
         __syncthreads();
+#if HY41_P5000
+#pragma unroll
+        for (int i = 0; i < LU; ++i) {
+            const int u = tid + TH * i, k = u >> 2, c = (u & 3) * 4;
+            const uint32_t wv[4] = {v[i].x, v[i].y, v[i].z, v[i].w};
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const float2 f = h2f(wv[w]);
+                ks[(2 * (c + w)) * KB + k] = f.x, ks[(2 * (c + w) + 1) * KB + k] = f.y;
+            }
+        }
+        if (tid < 4 * H) {
+            const int c = (tid & 3) * 4, h = tid >> 2;
+            const uint32_t wv[4] = {qw.x, qw.y, qw.z, qw.w};
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const float2 f = h2f(wv[w]);
+                qk[(2 * (c + w)) * H + h] = f.x, qk[(2 * (c + w) + 1) * H + h] = f.y;
+            }
+        }
+#else
 #pragma unroll
         for (int i = 0; i < LU; ++i) {
             const int u = tid + TH * i, k = u >> 2, c = (u & 3) * 4;
@@ -407,8 +558,23 @@ __global__ void __launch_bounds__(32 * HG * WK) k_att_s(const __half* __restrict
             const int c = (tid & 3) * 4, h = tid >> 2;
             qk[c * H + h] = qw.x, qk[(c + 1) * H + h] = qw.y, qk[(c + 2) * H + h] = qw.z, qk[(c + 3) * H + h] = qw.w;
         }
+#endif
         __syncthreads();
         if (s + 1 < KROW / 32) fetch(s + 1);
+#if HY41_P5000
+#pragma unroll
+        for (int d = 0; d < 16; ++d) {
+            const float4 q0 = *(const float4*) &qk[(2 * d) * H + hg * 8], q1 = *(const float4*) &qk[(2 * d) * H + hg * 8 + 4];
+            const float4 q2 = *(const float4*) &qk[(2 * d + 1) * H + hg * 8], q3 = *(const float4*) &qk[(2 * d + 1) * H + hg * 8 + 4];
+            const float4 k0 = *(const float4*) &ks[(2 * d) * KB + kc], k1 = *(const float4*) &ks[(2 * d + 1) * KB + kc];
+            const float qa[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w}, qb[8] = {q2.x, q2.y, q2.z, q2.w, q3.x, q3.y, q3.z, q3.w};
+            const float ka[4] = {k0.x, k0.y, k0.z, k0.w}, kb[4] = {k1.x, k1.y, k1.z, k1.w};
+#pragma unroll
+            for (int h = 0; h < 8; ++h)
+#pragma unroll
+                for (int j = 0; j < LK; ++j) sum[h][j] = fmaf(qa[h], ka[j], fmaf(qb[h], kb[j], sum[h][j]));
+        }
+#else
 #pragma unroll
         for (int d = 0; d < 16; ++d) {
             const uint4 a = *(const uint4*) &qk[d * H + hg * 8], b = *(const uint4*) &qk[d * H + hg * 8 + 4], c = *(const uint4*) &ks[d * KB + kc];
@@ -423,6 +589,7 @@ __global__ void __launch_bounds__(32 * HG * WK) k_att_s(const __half* __restrict
             for (int h = 0; h < 8; ++h)
 #pragma unroll
                 for (int j = 0; j < LK; ++j) sum[h][j] += h2_sum(acc[h][j]), acc[h][j] = as_h2(0u);
+#endif
     }
     float* o = S + ((size_t) t * H + hg * 8) * ldS + k0 + kc;
 #pragma unroll
@@ -451,7 +618,11 @@ __global__ void __launch_bounds__(128 * HG) k_att_v(const float* __restrict__ S,
                                                     __half* __restrict__ out, float* __restrict__ xs) {
     constexpr int KP = KS / 2, UP = KVL / 8, TH = 128 * HG, UT = KP * UP / TH, H = 8 * HG;   // UT: units (a pair of keys, 8 dimensions) a thread
     __shared__ __align__(16) uint32_t vs[KP * KVL];
+#if HY41_P5000
+    __shared__ __align__(16) float2 ws2[KP * H];
+#else
     __shared__ __align__(16) uint32_t ws[KP * H];
+#endif
     __shared__ float red[32];
     const int t = blockIdx.x, p = p0 + t, tid = threadIdx.x, lane = tid & 31, wp = tid >> 5, hg = wp % HG, dl = ((wp / HG) * 32 + lane) * 4;
     const int nk = K.count(t, p), hd = HG == 4 ? lane : lane & 15, kp = HG == 4 ? wp : wp * 2 + (lane >> 4);   // this thread's head and pair of the softmax
@@ -463,12 +634,20 @@ __global__ void __launch_bounds__(128 * HG) k_att_v(const float* __restrict__ S,
     for (int i = 0; i < nm; ++i) mx = fmaxf(mx, M[((size_t) t * MS + i) * H + hd]);
     const bool on = kp < KP;   // (steps of 16 keys: half of the threads have none of the softmax)
     float es = kp ? 0.f : __expf(sk - mx);
+#if HY41_P5000
+    float sum[8][4];
+#pragma unroll
+    for (int h = 0; h < 8; ++h)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) sum[h][j] = 0.f;
+#else
     __half2 acc[8][4];
     float sum[8][4];
 #pragma unroll
     for (int h = 0; h < 8; ++h)
 #pragma unroll
         for (int j = 0; j < 4; ++j) sum[h][j] = 0.f, acc[h][j] = as_h2(0u);
+#endif
     const int pr = tid / UP, d8 = (tid % UP) * 8, PS = TH / UP;   // this thread's first pair of keys (the next one PS further), its 8 dimensions
     uint4 a[UT], b[UT];
     int l0[UT], l1[UT];
@@ -498,6 +677,34 @@ __global__ void __launch_bounds__(128 * HG) k_att_v(const float* __restrict__ S,
     for (int k0 = 0; k0 < nk; k0 += KS) {
         const float e0 = __expf(sc.x - mx), e1 = __expf(sc.y - mx);   // (behind the last key: -inf)
         es += e0 + e1;
+#if HY41_P5000
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < UT; ++i) {
+            uint32_t* o = vs + (pr + PS * i) * KVL + d8;
+            const uint4 u = a[i], v = b[i];
+            *(uint4*) o = make_uint4((u.x & 0xffffu) | (v.x << 16), (u.x >> 16) | (v.x & 0xffff0000u), (u.y & 0xffffu) | (v.y << 16), (u.y >> 16) | (v.y & 0xffff0000u));
+            *(uint4*) (o + 4) = make_uint4((u.z & 0xffffu) | (v.z << 16), (u.z >> 16) | (v.z & 0xffff0000u), (u.w & 0xffffu) | (v.w << 16), (u.w >> 16) | (v.w & 0xffff0000u));
+        }
+        if (on) ws2[kp * H + hd] = make_float2(e0, e1);
+        __syncthreads();
+        if (k0 + KS < nk) fetch(k0 + KS);
+#pragma unroll
+        for (int i = 0; i < KP; ++i) {
+            float2 wv[8];
+#pragma unroll
+            for (int h = 0; h < 8; ++h) wv[h] = ws2[i * H + hg * 8 + h];
+            const uint4 c = *(const uint4*) &vs[i * KVL + dl];
+            const uint32_t vv[4] = {c.x, c.y, c.z, c.w};
+            float2 vf[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) vf[j] = h2f(vv[j]);
+#pragma unroll
+            for (int h = 0; h < 8; ++h)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) sum[h][j] = fmaf(wv[h].x, vf[j].x, fmaf(wv[h].y, vf[j].y, sum[h][j]));
+        }
+#else
         const uint32_t w = h2_of(e0 * ESC, e1 * ESC);
         __syncthreads();
 #pragma unroll
@@ -524,16 +731,25 @@ __global__ void __launch_bounds__(128 * HG) k_att_v(const float* __restrict__ S,
             for (int h = 0; h < 8; ++h)
 #pragma unroll
                 for (int j = 0; j < 4; ++j) sum[h][j] += h2_sum(acc[h][j]), acc[h][j] = as_h2(0u);
+#endif
     }
     __syncthreads();
+#if HY41_P5000
+    float* fs = (float*) vs;
+#else
     float* fs = (float*) ws;
+#endif
     if (on) fs[kp * H + hd] = es;
     __syncthreads();
     if (kp == 0) {
         float s = 0.f;
 #pragma unroll
         for (int i = 0; i < KP; ++i) s += fs[i * H + hd];
+#if HY41_P5000
+        fs[hd] = 1.f / s;
+#else
         fs[hd] = 1.f / (ESC * s);
+#endif
     }
     __syncthreads();
     float mg = 0.f;
@@ -621,19 +837,32 @@ __global__ void __launch_bounds__(512) k_ix_rope(float* iq, int p0, float base) 
 // x 256 groups, 8 x 8 a lane, 16 dimensions a step. Grid (groups / 256, T)
 __global__ void __launch_bounds__(64) k_ix_score(const __half* __restrict__ q, const float* __restrict__ qs, const float* __restrict__ w, const __half* __restrict__ pooled, int p0, int ld,
                                                  float* __restrict__ acc) {
+#if HY41_P5000
+    __shared__ __align__(16) float ks[16][256];
+    __shared__ __align__(16) float hs[16][16];
+#else
     __shared__ __align__(16) uint32_t ks[8][256];
     __shared__ __align__(16) uint32_t hs[8][16];
+#endif
     __shared__ float part[2][256];
     const int t = blockIdx.y, n = (p0 + t) / KPOOL, tid = threadIdx.x, hg = tid >> 5, kg = (tid & 31) * 8, b0 = blockIdx.x * 256;
     if (b0 >= n) return;
     float wt[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) wt[i] = w[(size_t) t * IXH + hg * 8 + i] * qs[t] * 0.022097087f;
+#if HY41_P5000
+    float ac[8][8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) ac[i][j] = 0.f;
+#else
     __half2 ac[8][8];
 #pragma unroll
     for (int i = 0; i < 8; ++i)
 #pragma unroll
         for (int j = 0; j < 8; ++j) ac[i][j] = as_h2(0u);
+#endif
     const uint4* qp = (const uint4*) (q + (size_t) t * IXH * IXD);
     uint4 k[8], x = make_uint4(0, 0, 0, 0);   // units: a group, 8 dimensions
     auto fetch = [&](int s) {
@@ -645,14 +874,50 @@ __global__ void __launch_bounds__(64) k_ix_score(const __half* __restrict__ q, c
     for (int s = 0; s < IXD / 16; ++s) {
         __syncthreads();
         const int d = (tid & 1) * 4;
+#if HY41_P5000
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int g = (tid + 64 * i) >> 1;
+            const uint32_t wv[4] = {k[i].x, k[i].y, k[i].z, k[i].w};
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const float2 f = h2f(wv[w]);
+                ks[2 * d + 2 * w][g] = f.x, ks[2 * d + 2 * w + 1][g] = f.y;
+            }
+        }
+        if (tid < 32) {
+            const uint32_t wv[4] = {x.x, x.y, x.z, x.w};
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const float2 f = h2f(wv[w]);
+                hs[2 * d + 2 * w][tid >> 1] = f.x, hs[2 * d + 2 * w + 1][tid >> 1] = f.y;
+            }
+        }
+#else
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int g = (tid + 64 * i) >> 1;
             ks[d][g] = k[i].x, ks[d + 1][g] = k[i].y, ks[d + 2][g] = k[i].z, ks[d + 3][g] = k[i].w;
         }
         if (tid < 32) hs[d][tid >> 1] = x.x, hs[d + 1][tid >> 1] = x.y, hs[d + 2][tid >> 1] = x.z, hs[d + 3][tid >> 1] = x.w;
+#endif
         __syncthreads();
         if (s + 1 < IXD / 16) fetch(s + 1);
+#if HY41_P5000
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            const float4 a0 = *(const float4*) &hs[2 * e][hg * 8], a1 = *(const float4*) &hs[2 * e][hg * 8 + 4];
+            const float4 a2 = *(const float4*) &hs[2 * e + 1][hg * 8], a3 = *(const float4*) &hs[2 * e + 1][hg * 8 + 4];
+            const float4 c0 = *(const float4*) &ks[2 * e][kg], c1 = *(const float4*) &ks[2 * e][kg + 4];
+            const float4 c2 = *(const float4*) &ks[2 * e + 1][kg], c3 = *(const float4*) &ks[2 * e + 1][kg + 4];
+            const float qa[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w}, qb[8] = {a2.x, a2.y, a2.z, a2.w, a3.x, a3.y, a3.z, a3.w};
+            const float ka[8] = {c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w}, kb[8] = {c2.x, c2.y, c2.z, c2.w, c3.x, c3.y, c3.z, c3.w};
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) ac[i][j] = fmaf(qa[i], ka[j], fmaf(qb[i], kb[j], ac[i][j]));
+        }
+#else
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
             const uint4 a0 = *(const uint4*) &hs[e][hg * 8], a1 = *(const uint4*) &hs[e][hg * 8 + 4], c0 = *(const uint4*) &ks[e][kg], c1 = *(const uint4*) &ks[e][kg + 4];
@@ -662,12 +927,20 @@ __global__ void __launch_bounds__(64) k_ix_score(const __half* __restrict__ q, c
 #pragma unroll
                 for (int j = 0; j < 8; ++j) ac[i][j] = add_h(qv[i], kv[j], ac[i][j]);
         }
+#endif
     }
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         float v = 0.f;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) v = fmaf(fmaxf(h2_sum(ac[i][j]), 0.f), wt[i], v);
+        for (int i = 0; i < 8; ++i) {
+#if HY41_P5000
+            const float a = ac[i][j];
+#else
+            const float a = h2_sum(ac[i][j]);
+#endif
+            v = fmaf(fmaxf(a, 0.f), wt[i], v);
+        }
         part[hg][kg + j] = v;
     }
     __syncthreads();

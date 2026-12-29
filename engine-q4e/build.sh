@@ -59,7 +59,9 @@ if [ "$ARCH" = sm_52 ]; then TITAN=(-DQ4E_TITAN -Wno-deprecated-gpu-targets); fi
 # ARCH=sm_35: Quadro K6000 (Kepler): the same f32 prompt path as sm_52 (Q4E_TITAN);
 # CUDA 11.8 emulates no f16 arithmetic on sm_35, so src/q4e_sm52.cuh supplies all four ops.
 if [ "$ARCH" = sm_35 ]; then TITAN=(-DQ4E_TITAN -Wno-deprecated-gpu-targets); fi
-NV=("$NVCC" -O3 -std=c++17 -arch=$ARCH -DQ4E_ARCH=$QARCH -ccbin "$HOSTCXX" -diag-suppress 177 "${TITAN[@]}" ${Q4E_NVFLAGS:-})
+NV=("$NVCC" -O3 -std=c++17 -arch=$ARCH -DQ4E_ARCH=$QARCH -ccbin "$HOSTCXX" -diag-suppress 177 "${TITAN[@]}")
+# explicit P5000 guard for code added for the Quadro P5000 only (sm_61 without Q4E_TITAN is not enough: ARCH=sm_61 alone is Titan Xp)
+[ "$P5000" = 1 ] && NV+=(-DQ4E_P5000=1)
 # CUBLAS=1 (off unless set): src/q4e_pf_read.cuh's Q4E_PF_CUBLAS path, linked with cuBLAS; the Q4E_TITAN f32 builds only
 LIBS=()
 if [ "${CUBLAS:-0}" = 1 ]; then
@@ -69,6 +71,66 @@ if [ "${CUBLAS:-0}" = 1 ]; then
   say "CUBLAS=1: the read's dense products through cuBLAS when Q4E_PF_CUBLAS=1 is set at run time"
 fi
 if [ "$F16" = 1 ]; then NV+=(-DQ4E_F16=1); say "the P100's f16 prompt path (comparison only)"; fi
+# The CUDA translation units get a toolchain probe first (Q4E_NVFLAGS are optional extra CUDA-side flags):
+#   - glibc 2.41 declares C23 cospi/sinpi/cospif/sinpif, whose noexcept specification conflicts with CUDA 12.8's
+#     declarations; -U_GNU_SOURCE keeps glibc's declarations out of the CUDA compile, but also hides the GNU pthread
+#     declarations libstdc++'s <mutex>/<condition_variable> use, hence the repo-local compatibility header;
+#   - the default flags are tried first so that, once a CUDA toolkit guards its declarations against glibc's C23
+#     ones, the workaround stops being applied automatically (no glibc/CUDA version table here).
+# Host files (gguf_min.cpp, q4e_serve.cpp) always keep the plain NV flags; they need normal GNU declarations.
+NV_PROBE=("${NV[@]}" ${Q4E_NVFLAGS:-})
+probe_src="$B/.q4e_toolchain_probe.cu"
+probe_obj="$B/.q4e_toolchain_probe.o"
+probe_log="$B/.q4e_toolchain_probe.log"
+probe_cleanup() { rm -f -- "$probe_src" "$probe_obj"; }
+trap probe_cleanup EXIT
+cat > "$probe_src" <<'EOF'
+// build.sh toolchain probe: CUDA headers must coexist with glibc's C23 math declarations and with libstdc++'s
+// pthread clock functions (the two sides of the glibc/CUDA flag split). Keep the includes representative of
+// q4e.cu/q4e_d2.cu so the probe catches the same hidden GNU declarations as the real CUDA translation units.
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <math.h>
+#include <cmath>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+__global__ void q4e_probe_kernel(float* p) { p[0] = 1.f; }
+int main() {
+    std::atomic<int> a{0};
+    (void)a.load();
+    std::thread t([]{});
+    t.join();
+    std::timed_mutex tm;
+    std::recursive_timed_mutex rtm;
+    (void)tm.try_lock_for(std::chrono::milliseconds(1));
+    (void)rtm.try_lock_for(std::chrono::milliseconds(1));
+    std::mutex m;
+    std::condition_variable cv;
+    std::unique_lock<std::mutex> l(m);
+    cv.wait_for(l, std::chrono::milliseconds(1));
+    cv.wait_until(l, std::chrono::steady_clock::now());
+    return 0;
+}
+EOF
+: > "$probe_log"
+if "${NV_PROBE[@]}" -c -o "$probe_obj" "$probe_src" >> "$probe_log" 2>&1; then
+  NVC=("${NV_PROBE[@]}")
+  say "CUDA toolchain probe: default CUDA flags${Q4E_NVFLAGS:+ + Q4E_NVFLAGS} work"
+else
+  printf '\n--- retrying with the glibc/CUDA compatibility flags ---\n' >> "$probe_log"
+  NVC=("${NV_PROBE[@]}" -U_GNU_SOURCE -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -include "$HERE/src/q4e_glibc_compat.h")
+  if "${NVC[@]}" -c -o "$probe_obj" "$probe_src" >> "$probe_log" 2>&1; then
+    say "CUDA toolchain probe: using -U_GNU_SOURCE + src/q4e_glibc_compat.h${Q4E_NVFLAGS:+ + Q4E_NVFLAGS} (glibc C23 math vs CUDA headers)"
+  else
+    cat "$probe_log" >&2
+    die "CUDA toolchain probe failed with default flags and with the glibc compatibility flags (log: $probe_log)"
+  fi
+fi
+rm -f -- "$probe_src" "$probe_obj" "$probe_log"
+trap - EXIT
 # the host files beside the long CUDA compile
 "${NV[@]}" -c -o "$B/gguf_min.o" "$HERE/src/gguf_min.cpp" &
 P1=$!
@@ -76,14 +138,14 @@ P1=$!
 P2=$!
 NOD2=()   # the DFlash 2 drafter (Q4E_DFLASH2) multiplies in f16: the P100 build only
 [ "$ARCH" = sm_60 ] || NOD2=(-DQ4E_NO_D2)
-"${NV[@]}" "${NOD2[@]}" -c -o "$B/q4e_d2.o" "$HERE/src/q4e_d2.cu" &
+"${NVC[@]}" "${NOD2[@]}" -c -o "$B/q4e_d2.o" "$HERE/src/q4e_d2.cu" &
 P3=$!
 FIX="$ROOT/engine-mg/tools/sassfix.py"
 if [ "$ARCH" = sm_60 ] && [ "${Q4E_SASSFIX:-1}" != 0 ] && [ -f "$FIX" ] && command -v python3 > /dev/null; then
   say "compiling src/q4e.cu, then its registers (12-20 minutes the first time)"
   K="$B/keep"; rm -rf "${K:?}"; mkdir -p "$K"
   # nvcc's own steps with one more behind ptxas
-  (cd "$K" && "${NV[@]}" --keep --keep-dir "$K" --dryrun -c -o "$B/q4e.o" "$HERE/src/q4e.cu" 2>&1 | sed -n 's/^#\$ //p' > steps.sh)
+  (cd "$K" && "${NVC[@]}" --keep --keep-dir "$K" --dryrun -c -o "$B/q4e.o" "$HERE/src/q4e.cu" 2>&1 | sed -n 's/^#\$ //p' > steps.sh)
   awk -v fix="$FIX" -v names="${Q4E_SASSFIX_KERNELS:-k_gemm3}" '
     /^[A-Za-z_][A-Za-z_0-9]*=/ { p = index($0, "="); v = substr($0, p + 1); gsub(/"/, "\\\"", v); print "export " substr($0, 1, p) "\"" v "\""; next }
     { print $0 " || exit 1" }
@@ -96,16 +158,16 @@ if [ "$ARCH" = sm_60 ] && [ "${Q4E_SASSFIX:-1}" != 0 ] && [ -f "$FIX" ] && comma
   rm -rf "${K:?}"
 else
   say "compiling src/q4e.cu (6-10 minutes)"
-  nice -n 5 "${NV[@]}" -c -o "$B/q4e.o" "$HERE/src/q4e.cu"
+  nice -n 5 "${NVC[@]}" -c -o "$B/q4e.o" "$HERE/src/q4e.cu"
 fi
 wait "$P1" || die "src/gguf_min.cpp did not compile"
 wait "$P2" || die "src/q4e_serve.cpp did not compile"
 wait "$P3" || die "src/q4e_d2.cu did not compile"
-"${NV[@]}" -o "$B/q4e" "$B/q4e.o" "$B/gguf_min.o" "$B/q4e_serve.o" "$B/q4e_d2.o" "${LIBS[@]}"
+"${NVC[@]}" -o "$B/q4e" "$B/q4e.o" "$B/gguf_min.o" "$B/q4e_serve.o" "$B/q4e_d2.o" "${LIBS[@]}"
 say "done: $B/q4e"
 
 if [ "${BENCH:-0}" = 1 ]; then
   say "compiling bench/pf_bench.cu (the chunked read against the windows; MAXPOS 40960 for its 36k read)"
-  nice -n 5 "${NV[@]}" -DQ4E_MAXPOS=40960 -o "$B/pf_bench" "$HERE/bench/pf_bench.cu" "$B/gguf_min.o" "$B/q4e_serve.o" "$B/q4e_d2.o" "${LIBS[@]}"
+  nice -n 5 "${NVC[@]}" -DQ4E_MAXPOS=40960 -o "$B/pf_bench" "$HERE/bench/pf_bench.cu" "$B/gguf_min.o" "$B/q4e_serve.o" "$B/q4e_d2.o" "${LIBS[@]}"
   say "done: $B/pf_bench"
 fi

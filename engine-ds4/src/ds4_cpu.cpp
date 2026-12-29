@@ -272,14 +272,14 @@ void CpuExperts::start(const CpuExpert* e, int n, int Tn, float* y) {
     e_.assign(e, e + n), first_.assign((size_t) Tn + 1, n);
     for (int i = n - 1; i >= 0; --i) first_[(size_t) e[i].t] = i;
     for (int t = Tn - 1; t >= 0; --t) first_[(size_t) t] = std::min(first_[(size_t) t], first_[(size_t) t + 1]);
-    if (h_.size() < (size_t) n * 2 * FEh) h_.resize((size_t) n * 2 * FEh);
+    if (h_.size() < (size_t) n * NCARD * FEh) h_.resize((size_t) n * NCARD * FEh);
     if (x_.size() < (size_t) (Tn + n) * 2 * Nn + 64) x_.resize((size_t) (Tn + n) * 2 * Nn + 64), xb_ = (uint8_t*) (((uintptr_t) x_.data() + 63) & ~(uintptr_t) 63);   // the tokens' x (hi | lo), then the experts' h
     st_.assign((size_t) (Tn + n), 1.f);
     for (int t = 0; t < Tn; ++t)
         if (first_[(size_t) t] < first_[(size_t) t + 1]) split(e[first_[(size_t) t]].x, Nn, t);
     y_ = y, n_ = n, T_ = Tn;
-    for (int i = 0; i < n; ++i) left_[(size_t) i].store(2 * FEh / CG + 1, std::memory_order_relaxed);
-    ngu_ = n * 2 * FEh / CG, ntot_ = ngu_ + Tn * Nn / CD;
+    for (int i = 0; i < n; ++i) left_[(size_t) i].store(NCARD * FEh / CG + 1, std::memory_order_relaxed);
+    ngu_ = n * NCARD * FEh / CG, ntot_ = ngu_ + Tn * Nn / CD;
     done_.store(0, std::memory_order_relaxed), next_.store(0, std::memory_order_release);
     job_.fetch_add(1, std::memory_order_acq_rel);
     if (asleep_.load(std::memory_order_acquire)) {
@@ -292,9 +292,9 @@ void CpuExperts::split(const float* x, int n, int i) {
     else st_[(size_t) i] = split16(x, n, xhi(i), xlo(i));
 }
 template <bool B8> void CpuExperts::gu(int c) {
-    const int i = c / (2 * FEh / CG), r0 = c % (2 * FEh / CG) * CG, k = r0 / FEh;
+    const int i = c / (NCARD * FEh / CG), r0 = c % (NCARD * FEh / CG) * CG, k = r0 / FEh;
     const CpuExpert& e = e_[(size_t) i];
-    float *he = h_.data() + (size_t) i * 2 * FEh, *h = he + r0;
+    float *he = h_.data() + (size_t) i * NCARD * FEh, *h = he + r0;
     // (all a row's loop reads is this thread's own: a line shared with a counter other threads write costs an expert 0.42 ms instead of 0.28)
     const float st = st_[(size_t) e.t];
     const MatFmt fg = e.f[k]->gate, fu = e.f[k]->up;
@@ -310,7 +310,7 @@ template <bool B8> void CpuExperts::gu(int c) {
     std::memcpy(h, hv, sizeof hv);
     // the expert's last chunk splits its hidden units for the down rows
     if (left_[(size_t) i].fetch_sub(1, std::memory_order_acq_rel) == 2) {
-        split(he, 2 * FEh, T_ + i);
+        split(he, NCARD * FEh, T_ + i);
         left_[(size_t) i].store(0, std::memory_order_release);
     }
 }
@@ -324,9 +324,11 @@ template <bool B8> void CpuExperts::down(int c) {
         const uint8_t* lo = xlo(T_ + i);
         const float* bs = xst(T_ + i);
         const float w = e.w * st_[(size_t) (T_ + i)];
-        const MatFmt f0 = e.f[0]->down, f1 = e.f[1]->down;
-        const uint8_t *h0 = e.half[0], *h1 = e.half[1];
-        for (int r = 0; r < CD; ++r) y[r] += w * (dot<B8>(f0, h0, r0 + r, hi, lo, bs) + dot<B8>(f1, h1, r0 + r, hi + FEh, lo + FEh, bs + FEh / 256));
+        for (int r = 0; r < CD; ++r) {
+            float acc = 0.f;
+            for (int k = 0; k < NCARD; ++k) acc += dot<B8>(e.f[k]->down, e.half[k], r0 + r, hi + k * FEh, lo + k * FEh, bs + k * (FEh / 256));
+            y[r] += w * acc;
+        }
     }
     std::memcpy(y_ + (size_t) t * Nn + r0, y, sizeof y);
 }

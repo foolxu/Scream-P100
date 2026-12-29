@@ -1153,8 +1153,33 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
         const std::string cmd = line.substr(0, line.find(' '));
         if (cmd == "QUIT") return 0;
         if (cmd == "VRAM") {
-            o.say("ERR VRAM: q4e has no elastic expert cache");
+            long mib = 0;
+            int gpu = 0;
+            bool bad = false;
+            std::istringstream is(line.substr(4));
+            for (std::string t; is >> t;) {
+                if (t.rfind("gpu=", 0) == 0) bad = bad || !(std::istringstream(t.substr(4)) >> gpu);
+                else bad = bad || !(std::istringstream(t) >> mib);
+            }
+            if (bad) {
+                o.say("ERR VRAM: VRAM <mib> [gpu=N]");
+                continue;
+            }
+            try {
+                o.say(e.vram(mib, gpu));
+            } catch (const std::exception& ex) {
+                o.say(std::string("ERR ") + ex.what());
+            }
             continue;
+        }
+        if (e.vram_lent()) {   // a request while VRAM is lent (the server sends VRAM 0 first): it all comes back before anything runs
+            try {
+                std::fprintf(stderr, "q4e serve: a request while VRAM is lent; taking it back: %s\n", e.vram(0, 0).c_str());
+            } catch (const std::exception& ex) {
+                o.say(std::string("ERR ") + ex.what());
+                std::fprintf(stderr, "q4e serve: taking VRAM back failed: %s\n", ex.what());
+                return 1;
+            }
         }
         if (cmd != "GEN" && cmd != "BGEN" && cmd != "GENI" && cmd != "BGENI") {
             o.say("ERR " + cmd + ": not supported by q4e");

@@ -1,11 +1,14 @@
-# engine-mg: Muse Glimmer 1.5 30B on two Tesla P100
+# engine-mg: Muse Glimmer 1.5 30B on two Tesla P100 (and Quadro P5000)
 
 Our own CUDA engine for Meta's Muse Glimmer 1.5 on two P100 16 GB cards (sm_60), written from scratch on 20 Dec 2026.
+`--p5000` builds the same sources for two **Quadro P5000 16 GB** (sm_61): see [Quadro P5000](#quadro-p5000-16-gb-sm_61);
+the P100 build and its bits are unchanged.
 
 - The model is a dense 30B in the `muse-glimmer` GGUF, with INT4 weights stored losslessly as Q4_K.
 - The math follows llama.cpp's `src/models/muse-glimmer.cpp`.
 - Meta's DFlash 2 drafter for the model runs on the cards too. A reply is the same with it and without it, only faster.
-- It comes with an OpenAI-compatible server that keeps conversations and reads only what a new turn adds.
+- It comes with an OpenAI-compatible server that keeps conversations and reads only what a new turn adds. It talks to the engine over
+  [Strata](https://github.com/Niko1221/Strata)'s line protocol, and the speed graphs on its monitor page come from Strata too.
 
 ## Speed (22 Dec 2026)
 
@@ -93,7 +96,8 @@ model's own GGUF repository. It has 5 layers of the model's width, and drafts a 
 
 ### `mg_kern.cuh`
 
-- **`k_mv16`**: the one-token mat-vec of the 20 Dec build (DT 2). `MG_LR=0` brings it back; `k_lr` below took its place.
+- **`k_mv16`**: the one-token mat-vec of the 20 Dec build (DT 2, the default on sm_60; on sm_61 the f32 `k_mv2` DT 1 tiles
+  are the default). `MG_LR=0` brings it back; `k_lr` below took its place.
   - The products are f16 (HFMA2). A nibble pair masked out of a qs word (`w & 0x000F000F`, `>> 8`, `>> 4`, `>> 12`) is already a
     half2 of subnormals q 2^-24, exactly, so there is no permute and no subtraction.
   - x is scaled by 2^S (|x 2^S| < 2^14), rounded to f16, and staged in the pairs the masks give. An f16 sum keeps 8 products
@@ -110,7 +114,8 @@ model's own GGUF repository. It has 5 layers of the model's width, and drafts a 
 - **`k_attn_part` / `k_attn_comb`**: split attention for writing, with an online softmax (`k_wattn` below took the first one's place). Splits are 128 positions, and the card's
   16 query heads run in 4 groups of 4, a group a block (a split's K rows are read once a group). Below ~14k positions a token has
   only a few splits, so the groups put 4x the blocks to work; each query's operations and their order stay the same.
-- **`k_fa`**: causal attention for reading, FlashAttention style in HFMA2.
+- **`k_fa`**: causal attention for reading, FlashAttention style in HFMA2 (on sm_61 the f32 `k_attn_part<2>` + `k_attn_comb`
+  path is the default, `MG_FA=1` selects `k_fa` for comparison; `k_fa2` below is the default on sm_60).
   - A block takes 4 tokens x 16 heads = 64 query rows (one KV head: GQA) over tiles of 32 positions, with the online softmax in f32.
   - The next tile's K / V rows load while the current tile is used.
   - The two 16-byte loads that are multiplied with each other are kept a quarter turn apart, so their registers lie in different
@@ -127,12 +132,16 @@ model's own GGUF repository. It has 5 layers of the model's width, and drafts a 
 
 ### `mg_pf.cuh`
 
-engine-q4e's `k_gemm` for a dense Q4_K problem. Since the evening of 22 Dec `k_gemm3` (next section) runs in its place; `MG_PF3=0` brings
-it back.
+engine-q4e's `k_gemm` for a dense Q4_K problem, and its f32 counterpart `k_gemm32` for sm_61. On sm_60, since the evening of 22 Dec
+`k_gemm3` (next section) runs in its place; `MG_PF3=0` brings it back.
 
-- Weights are decoded to f16 and multiplied with HFMA2; the sums fold into f32 every 64 columns.
-- The default tile is 256 threads, 128 rows x 128 tokens, 8 x 8 outputs a lane. It was +4 % over q4e's tile, with the same bits
+- On sm_60, weights are decoded to f16 and multiplied with HFMA2; the sums fold into f32 every 64 columns.
+- The default sm_60 tile is 256 threads, 128 rows x 128 tokens, 8 x 8 outputs a lane. It was +4 % over q4e's tile, with the same bits
   (every output is the same sum in the same order).
+- On sm_61 (`MG_F32`), `k_gemm32` decodes Q4_K weights to f32 and stages the f16 tokens as f32 once a k-step, then sums
+  with f32 FFMA. The default tile on the P5000 is 64 rows x 64 tokens (128 threads, 34.8 KB shared, two blocks an SM;
+  bit-identical sums to the other tiles); `MG_GEMM=0` is 128 x 32 (256 threads, 43.5 KB) and `MG_GEMM=1` is 64 x 32
+  (26.1 KB). `MG_PF_F16=1` selects the f16 `k_gemm` for comparison.
 - What a chunk leaves over (up to 64 tokens) runs in tiles of its own size instead of a whole 128-token tile (`MG_REST`).
 - The last layer computes only K and V for the tokens whose logits nobody needs (`MG_LASTKV`).
 - A read of up to 16 tokens goes through the writing windows instead (`MG_SHORT`).
@@ -187,6 +196,17 @@ The drafter's kernels, and the host side of a round.
   ring's spare rows (1,024), the whole conversation had to be read again. Now it goes back to the snapshot in ~10 ms.
 - **Parked conversations:** a whole conversation moves to page-locked RAM while another one uses the cards (`MG_PARK_MIB`, 8 GiB,
   13 KB a token). Coming back to a 4k-token chat takes 0.03 s instead of 11.
+- **On disk (`MG_PARK_DIR`, 28 Dec 2026):** a conversation RAM cannot hold (over `MG_PARK_MIB`, or RAM's longest unused when it fills)
+  goes to a file instead of being dropped, and comes back when a prompt shares more with it than with anything else. The files outlive
+  the engine: a restarted engine finds the ones of its model, drafter and layout (a fingerprint in each). A file holds what RAM would,
+  with a 64-bit check of every byte; one that does not check out is deleted and the conversation read again. `MG_PARK_DISK_GIB` (64)
+  caps the files (the longest unused go first), `MG_PARK_DISK_MIN` (8,192) skips short conversations.
+  - Two P100s, the folder on a SATA SSD pool behind Unraid's FUSE share (513 MB/s cold reads, ~200 MB/s flushed writes): a 27,897-token
+    conversation (0.52 GiB) parked in 0.5 s and came back in 0.3 s; after an engine restart, 0.6 s. A 1M-token conversation is 13.5 GiB:
+    ~30 s to write (the first ~7 GiB at page-cache speed), ~26 s to read cold, against ~1.8 h of reading it again.
+  - The same replies: reference (RAM parking) against disk parking (`MG_PARK_MIB=512`), a ~28k-token conversation with an unrelated
+    request before each of its next three turns, a restart before the third and one flipped byte before the fourth: 4 of 4 replies the
+    same bytes, the flipped file deleted and read again.
 - **What the rings still hold** is counted from the last row written, not from the conversation's length. The 20 Dec build used the
   length: a chat that went back twice within 1,024 tokens (say, a new answer, stopped, and then an earlier message edited) could go on
   from window rows that had been overwritten. `tools/test_back.py` compares seven such replies with a whole new read.
@@ -216,6 +236,9 @@ and fatbinary for reading's kernels (`k_gemm3`, `k_fa2` and the two before them)
   ([issue 103](https://github.com/Megla123/Scream-P100/issues/103)) and sent the repair and a second, independent check of the finished
   registers (`tools/sassfix_hazards.py`). We had never seen a wrong answer from it, but there was no guarantee. The repair costs some of the gain: over this
   engine's 28 kernels 13,559 conflicts now become 3,484 (2,834 before).
+- **`tools/sassperm.py`** (28 December 2026, used by `m5n` so far) runs behind it for kernels whose 128 registers are all taken: a one-to-one renumbering of the
+  whole kernel, so every value keeps a register of its own and every order, barrier and stall means what it meant. It also sets operand cache flags (`.reuse`) that
+  ptxas leaves out ([what it brought](../engine-m5n/README.md#how-it-works)).
 
 ## Serving (`serve/`)
 
@@ -262,10 +285,101 @@ Through the server:
 - a 98,394-token document with two hidden facts: both found; asked again, the answer came in 3.5 s;
 - the tool call came back as `get_weather {"city": "Ljubljana", "days": 3}`, with `days` typed as an integer.
 
+### Pictures on the engine's own card (no third GPU)
+
+With two cards and no spare GPU, `--vis-gpu-borrow N` runs `mg_vis-gpu` on card N of the engine itself, for the length of one
+picture. The engine lends what it does not use for the moment, the global layers' K/V past the conversation, and takes it back
+at the same addresses:
+
+- **The engine** (`MG_VRAM_ELASTIC=1`) allocates the 13 global layers' K and V with `engine/src/elastic.*` (CUDA's virtual memory
+  API, the same code as strata-split-2's `--vram-elastic`, 2 MiB chunks). `VRAM <mib> gpu=N` unmaps their tail, from the end down
+  to 4,096 positions past the conversation, until card N has `mib` MiB free; `VRAM 0` maps it again (zeroed). It answers
+  `VRAM ok ...` or `ERR VRAM: ...` (for example when the conversation is too long to leave room). The positions it lends are past
+  the conversation, so they are never read, and a request that arrives while VRAM is lent takes it back first.
+- **The server**, for a picture it has not cached: under the engine lock, `VRAM <--vis-gpu-mib> gpu=N` (2,560 by default: the
+  projector, its work buffers and a CUDA context), `mg_vis-gpu` on card N, the encoder ends, `VRAM 0`. If the engine refuses or the
+  encoder fails, the CPU `mg_vis` encodes the picture.
+- **A turn's new pictures go together:** one lending, one encoder start, then each picture in turn (the ones a conversation sent
+  before come from the cache). Four new pictures in one message: 15.8 s through the server one by one, 12.0 s together.
+- **`--vis-pin`** (`MG_VIS_PIN=1`): the projector copied into locked RAM (a memfd) when the server starts, and the encoder loads it from
+  there. On a model folder that reads slowly (a FUSE share reads at ~1.4 GB/s even from its cache) the encoder starts in 1.35 s instead
+  of 2.1 s; it costs the projector's size in RAM (1.7 GB).
+
+On two P100s (card 1 on PCIe 3.0 x4, no P2P), 150 W, the 1M context with the drafter (15.6 GB a card), a 522-row picture
+(28 Dec 2026):
+
+| | Time |
+|---|---|
+| lending 1.9 GB of K/V on card 0 | 0.1 s |
+| the encoder's start: CUDA, the vocabulary, the projector | 2.1 s (1.35 s with `--vis-pin`) |
+| the encode on the card | 1.65 s (CPU, 4 cores: ~60 s) |
+| the request, through the server | 6.5 s (5.9 s with `--vis-pin`) |
+
+- Greedy replies are the same bytes before and after a picture (3 of 3), and the same as the engine without `MG_VRAM_ELASTIC`.
+- A 101k-token conversation, then a picture in it, then a question on the document: the picture's turn reused 101,132 tokens and read
+  357, and both answers were right.
+- The speed of the rest is unchanged (bench.py fresh, edits, a 38.8k read and the writing after it, the same day).
+
+```
+MG_VRAM_ELASTIC=1 MG_VIS_PIN=1 serve/run_server.sh --model ... --drafter ... --mmproj mmproj-Muse-Glimmer-1.5-30B-INT4.gguf \
+  --vis-gpu-borrow 0 --alias muse-glimmer-1.5 --port 8080 -c 1048576
+```
+
+## Quadro P5000 16 GB (sm_61)
+
+```bash
+bash engine-mg/build.sh --p5000          # -> engine-mg/build-p5000/mg (-arch=sm_61 -DMG_ARCH=61 -DMG_P5000=1)
+```
+
+The sm_61 build sets `MG_ARCH=61` (`MG_F32=1`) and defines `MG_P5000=1` (`MG_P5000` defaults to 0 in `mg_kern.cuh`, so
+other builds are unchanged); all P5000 code is behind `#if MG_F32` / `#if MG_P5000`, and the sm_60 build's kernels,
+defaults and bits are unchanged. GP104 runs FP16 arithmetic at 1/64 of f32, so the sm_61 defaults are f32:
+
+- **Decode (mat-vec):** `k_mv2` with the f32 dot DT 1 and the f32 tile defaults `16,2 / 8,4 / 32,4 / 32,4 / 32,8`
+  (`MG_MV_*` still override). `MG_DOT=2` selects the f16 `k_mv16` for comparison (slow on GP104).
+- **Reading attention:** the f32 `k_attn_part<2>` + `k_attn_comb` path is the default (`MG_FA=0`); `MG_FA=1` selects the
+  f16 `k_fa` for comparison.
+- **Prompt product:** `k_gemm32` (`mg_pf.cuh`, from q4e's f32 prompt kernel): Q4_K weights decoded to f32 and f16 tokens
+  staged to f32 once a k-step, sums in f32 FFMA. Default tile 64 x 64 (`NT=128, RG=8, RL=8, TL=4`, 34.8 KB shared,
+  two blocks an SM); `MG_GEMM=0` is 128 x 32 (`NT=256, RG=16, RL=8, TL=2`, 43.5 KB) and `MG_GEMM=1` is 64 x 32
+  (26.1 KB). `MG_PF_F16=1` runs the P100's f16 `k_gemm` for comparison (slow on GP104). The f32 path is rounding-level
+  equal to the f16 path, not bit-exact.
+- **Opt-in DP4A prompt product (`MG_PF_DP4A=1`, default off, lossy):** `k_gemm32_dp4a` (`mg_pf.cuh`, under
+  `#if MG_P5000`) quantizes the activations once a tile to int8 with an f32 scale per 32 values and sum, decodes Q4_K
+  weights to packed int8 with their per-16 scales and offsets, accumulates each 16-value half with native sm_61
+  `__dp4a` in int32, and folds into f32; the default f32 `k_gemm32` path is untouched. It only runs when `MG_PF_HALF=0`
+  (`MG_PF_HALF` still takes precedence). Standalone checks: relative rms 3.59e-3-4.18e-3, the same error across the
+  64 x 32 / 64 x 64 / 128 x 32 tiles including odd M/T; M=19,968, K=6,656, T=1,024: 64.22 ms f32 against 53.53 ms DP4A
+  (~1.2x). The default `--p5000` build keeps `MG_SASSFIX=1`: it patches 28 kernels (`k_fa`, `k_fa2`, `k_gemm3`,
+  `k_gemm<DenseKT<true>>`; bank conflicts 13,829 → 3,252); `k_gemm32`/`k_gemm32_dp4a` have no HFMA2 loops and need no
+  patching, and the sm_60 tool/default is unchanged.
+
+The build is sm_61 only: it does not run on P100 (sm_60) cards, and the P100 build does not run on P5000s. Both builds
+compile (`sm_60` and `sm_61`). `k_gemm32` (all three tiles, M=300, T=37) was checked against a CPU f64 Q4_K
+dequantization: max abs 2.6e-3 on sums of magnitude ~100 (f32 rounding); `k_mv2` DT 1 against DT 0 in `mvbench`:
+relative rms 1.8e-6-3.8e-6.
+
+**Full-model check (22 Dec 2026, two Quadro P5000 16 GB, 180 W a card).** Against llama.cpp on the CPU (current
+`muse-glimmer`, Q8_K activations, `tools/compare.py`):
+
+| Test | KL mean | Same top-1 |
+|---|---|---|
+| 18 tokens (`tools/prompts/en.txt`) | 0.00093 | 17/18 (one near tie) |
+| last 64 of 3,635 tokens (the 18-token prompt repeated) | 0.00017 | 64/64 |
+
+- Writing: 23-26 tok/s (32 tokens, short context and after the 3,635-token read). Reading 3,635 tokens in chunks of
+  1,024: 27.9-32.4 s = **112-130 tok/s** with the default 64 x 64 tile (128 x 32 was 90-92 tok/s, 64 x 32 91.5 tok/s).
+  `MG_GEMM=2` gives bit-identical logits to `MG_GEMM=0` at 3,635 tokens; all three tiles give the same KL and tokens on
+  18 tokens.
+- `--chunk 1` writes the same 32 tokens as chunks of 1,024.
+- Opt-in paths on the full model: `MG_PF_F16=1` 1.8 tok/s for the 18-token prompt (f16 HFMA2 on GP104), `MG_DOT=2`
+  3.0 tok/s writing, `MG_FA=1` works; all three give the same KL 0.00093 and tokens as the defaults.
+
 ## Build and test
 
 ```
-./build.sh [OUT]          # nvcc sm_60 (links cuBLAS); refuses under 30 GiB free RAM, stops nvcc under 20 GiB
+./build.sh [OUT]          # nvcc sm_60 -> mg (links cuBLAS); refuses under 30 GiB free RAM, stops nvcc under 20 GiB
+./build.sh --p5000 [OUT]  # nvcc sm_61 -> build-p5000/mg (MG_ARCH=61, MG_P5000=1)
 ./mg --model Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --tokens prompt.bin [--gen N] [--chunk 1024] [--ctx N] [--dump DIR] [--last N]
 VOCAB=202048 python3 tools/compare.py REF_DIR DUMP_DIR 0
 ./mg --model ... --tokens prompt.bin --gen 300 --drafter DFLASH.gguf   # the same reply without and with drafts, and the speed of both
@@ -282,6 +396,10 @@ VOCAB=202048 python3 tools/compare.py REF_DIR DUMP_DIR 0
 
 | Switch | Default | What it does |
 |---|---|---|
+| `MG_MV_QKVG`, `MG_MV_O`, `MG_MV_GU`, `MG_MV_D`, `MG_MV_HEAD=warps,rows,dot` | sm_60: 8,4,2 / 16,4,2 / 32,4,2 / 16,4,2 / 8,4,2; sm_61: 16,2,1 / 8,4,1 / 32,4,1 / 32,4,1 / 32,8,1 | the mat-vec tiles and dot |
+| `MG_DOT=0\|1\|2` | per matrix (sm_60: 2; sm_61: 1) | one dot for all. `MG_DOT=1` (f32) is 40.7 tok/s with the f16 tiles on sm_60; the best f32 tiles (16,2 / 8,4 / 32,4 / 32,4 / 32,8) give 42.75 and are the sm_61 defaults. `MG_DOT=2` (f16) is slow on GP104 |
+| `MG_PF_F16` | 0 (sm_61 only) | 1: the P100's f16 prompt `k_gemm` instead of the f32 `k_gemm32` (slow on GP104, comparison only) |
+| `MG_PF_DP4A` | 0 (off) | engine-mg P5000 build (`MG_P5000`): the Q4_K prompt products (`k_gemm32_dp4a`) on int8 activations + native DP4A instead of `k_gemm32`; only when `MG_PF_HALF=0`. **Lossy**: relative rms 3.59e-3-4.18e-3; standalone 19,968 x 6,656 x 1,024: 64.22 ms f32 vs 53.53 ms DP4A (~1.2x) |
 | `MG_DRAFTER` (server), `--drafter` | none | Meta's DFlash 2 drafter: 52 -> 88 tok/s, the same replies |
 | `MG_D2_ROWS` | 0 | the drafter's block. 0: 4 or 8 rows as the text goes; 2-8: always this many (the last token and one draft less) |
 | `MG_D2_HOLD` | 48 | tokens of the first pause when drafts do not pay (0: drafts always). The replies are the same |
@@ -290,17 +408,24 @@ VOCAB=202048 python3 tools/compare.py REF_DIR DUMP_DIR 0
 | `MG_WATTN` | 1 | the windows' f16 attention (0: `k_attn_part`) |
 | `MG_XW` | 2 | floats a store of the windows' exchange (1: a count and a float) |
 | `MG_HALVES` | 1 | reading: a chunk in two halves on two streams, the same bits, +5 % |
-| `MG_PF3` | 4 | reading's product: 4 `k_gemm3`, 3 the same with the plain decoder everywhere, 0 `k_gemm` |
-| `MG_FA` | 3 | reading's attention: 3 `k_fa2`, 2 the same without the one-head blocks, 1 `k_fa`, 0 the f32 kernels |
+| `MG_PF3` | 4 | reading's product (sm_60; with `MG_PF_F16=1` on sm_61): 4 `k_gemm3`, 3 the same with the plain decoder everywhere, 0 `k_gemm` |
+| `MG_FA` | sm_60: 3; sm_61: 0 | reading's attention: 3 `k_fa2`, 2 the same without the one-head blocks, 1 `k_fa`, 0 the f32 kernels (`k_attn_part<2>` + `k_attn_comb`, the sm_61 default) |
 | `MG_LASTKV`, `MG_REST` | 1, 1 | reading: only K and V in the last layer where no logits are needed; small tiles for a chunk's rest. The same bits |
 | `MG_SHORT` | 16 | a read of up to this many tokens goes through windows |
 | `MG_SNAPS` | 3 | snapshots a conversation keeps (0: none) |
-| `MG_PARK_MIB` | 8192 | page-locked RAM for parked conversations, by default at most a quarter of the free RAM (0: none) |
+| `MG_PARK_MIB` | 8192 | page-locked RAM for parked conversations, by default at most a quarter of the free RAM (0: none, on disk neither) |
+| `MG_PARK_DIR` | off | a folder: conversations RAM cannot hold are parked on disk there and outlive restarts (`mg_park.cuh`) |
+| `MG_PARK_DISK_GIB` | 64 | the most the disk tier's files take; the longest unused go first |
+| `MG_PARK_DISK_MIN` | 8192 | shorter conversations are not written to disk |
 | `MG_CHUNK` / `--chunk` | 1024 | tokens read in one chunk |
 | `MG_AHG` | 4 | writing's attention: the card's 16 query heads in 4 groups of blocks (2, 1: fewer). Each query's operations stay the same, so the same bits; +3.4 % short, +2.6 % at 3.6k |
 | `MG_POOL`, `MG_EMB_RAM` | 1, 1 | card 1 on one thread for the whole run instead of a new thread a token (+0.6 %); the token table copied out of the model file's mapping at load (no page faults between tokens) |
-| `MG_GEMM=0..5` | 4 | tile shapes of `k_gemm` (0-3 are q4e's), with `MG_PF3=0` |
+| `MG_GEMM=0..5` | sm_60: 4; sm_61: 2 | tile shapes for reading (0-3 are q4e's). On sm_61 with the f32 path: 0 = 128 x 32, 1 = 64 x 32, 2 = 64 x 64 (default); on sm_60 (or with `MG_PF_F16=1`) the old 0..5 shapes |
 | `MG_READ_POWER` | off | `185:1024`: 185 W while a read of 1024+ tokens runs (above) |
+| `MG_VRAM_ELASTIC` | 0 | 1: the global layers' K/V lendable with `VRAM <mib> gpu=N` ("Pictures on the engine's own card") |
+| `MG_VIS_GPU_BORROW` (server), `--vis-gpu-borrow` | -1 | N: pictures on card N of the engine itself, with VRAM it lends; -1: off |
+| `MG_VIS_GPU_MIB` (server), `--vis-gpu-mib` | 2560 | MiB free that `--vis-gpu-borrow` asks for |
+| `MG_VIS_PIN` (server), `--vis-pin` | off | the projector copied into locked RAM at start, for the encoder's every start |
 
 Tried and left off:
 

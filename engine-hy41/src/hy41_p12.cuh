@@ -63,7 +63,11 @@ __global__ void __launch_bounds__(NT) k_mv1p(const MvG G) {
 // k_mh for these and the FP8 ones: T tokens, a segment is 512 columns for both
 template <int RPW, int TM, int NT>
 __global__ void __launch_bounds__(NT) k_mp(const MvG G, int T) {
+#if HY41_P5000
+    __shared__ __align__(16) float xs[TM][2][8][32];
+#else
     __shared__ __align__(16) uint4 xs[TM][2][32];
+#endif
     constexpr int P = RPW * TM <= 2 ? 2 : RPW * TM <= 4 ? 4 : RPW * TM <= 8 ? 8 : RPW * TM <= 16 ? 16 : 32;
     int j = 0;
     while (j + 1 < G.n && (int) blockIdx.x >= G.end[j]) ++j;
@@ -76,6 +80,11 @@ __global__ void __launch_bounds__(NT) k_mp(const MvG G, int T) {
     auto load = [&](P12& q, int r, int c) {
         if (e8) q.ab = __ldg((const uint4*) w + (size_t) r * nq + c + lane); else q.load(w + (size_t) r * nq * 6, nq, c, lane);
     };
+#if HY41_P5000
+    float s[RPW * TM < P ? P : RPW * TM];
+#pragma unroll
+    for (int i = 0; i < P; ++i) s[i] = 0.f;
+#else
     __half2 a[RPW][TM];
     float s[RPW * TM < P ? P : RPW * TM];
 #pragma unroll
@@ -84,6 +93,7 @@ __global__ void __launch_bounds__(NT) k_mp(const MvG G, int T) {
     for (int r = 0; r < RPW; ++r)
 #pragma unroll
         for (int t = 0; t < TM; ++t) a[r][t] = as_h2(0u);
+#endif
     P12 n[RPW];
 #pragma unroll
     for (int r = 0; r < RPW; ++r) n[r].ab = make_uint4(0, 0, 0, 0), n[r].c = make_uint2(0, 0);
@@ -102,6 +112,44 @@ __global__ void __launch_bounds__(NT) k_mp(const MvG G, int T) {
 #pragma unroll
             for (int r = 0; r < RPW; ++r) v[r][0] = n[r].lo(), v[r][1] = n[r].hi();
         __syncthreads();
+#if HY41_P5000
+#pragma unroll
+        for (int z = 0; z < (TM * 128 + NT - 1) / NT; ++z) {
+            const int u = threadIdx.x + NT * z, t = u >> 7, i = u & 127, at = 4 * c + i;
+            if (t < T && t < TM) {
+                const int l = i >> 2, p = i & 3, g = p >> 1, base = (p & 1) * 4;
+                float4 f = make_float4(0.f, 0.f, 0.f, 0.f);
+                if (at < M.cols / 4) f = __ldg((const float4*) (xb + (size_t) t * M.ldx) + at);
+                if (e8) {
+                    const float k = at < M.cols / 4 ? bf2f(__ldg(sc + (at >> 5))) * 256.f * M.nrm : 0.f;
+                    xs[t][g][base + 0][l] = f.x * k, xs[t][g][base + 1][l] = f.z * k, xs[t][g][base + 2][l] = f.y * k, xs[t][g][base + 3][l] = f.w * k;
+                } else {
+                    xs[t][g][base + 0][l] = f.x, xs[t][g][base + 1][l] = f.y, xs[t][g][base + 2][l] = f.z, xs[t][g][base + 3][l] = f.w;
+                }
+            }
+        }
+        __syncthreads();
+        if (c + 32 < nq) {
+            if (c + 32 + lane < nq) {
+#pragma unroll
+                for (int r = 0; r < RPW; ++r) load(n[r], r, c + 32);
+            } else
+#pragma unroll
+                for (int r = 0; r < RPW; ++r) n[r].ab = make_uint4(0, 0, 0, 0), n[r].c = make_uint2(0, 0);
+        }
+#pragma unroll
+        for (int r = 0; r < RPW; ++r)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const uint32_t vw[4] = {v[r][h].x, v[r][h].y, v[r][h].z, v[r][h].w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float2 w = h2f(vw[j]);
+#pragma unroll
+                    for (int t = 0; t < TM; ++t) s[r * TM + t] = fmaf(w.x, xs[t][h][2 * j][lane], fmaf(w.y, xs[t][h][2 * j + 1][lane], s[r * TM + t]));
+                }
+            }
+#else
 #pragma unroll
         for (int z = 0; z < (TM * 128 + NT - 1) / NT; ++z) {
             const int u = threadIdx.x + NT * z, t = u >> 7, i = u & 127, at = 4 * c + i;
@@ -131,7 +179,7 @@ __global__ void __launch_bounds__(NT) k_mp(const MvG G, int T) {
                 const uint4 x = xs[t][h][lane];
 #pragma unroll
                 for (int r = 0; r < RPW; ++r)
-                    a[r][t] = __hfma2(as_h2(v[r][h].w), as_h2(x.w), __hfma2(as_h2(v[r][h].z), as_h2(x.z), __hfma2(as_h2(v[r][h].y), as_h2(x.y), __hfma2(as_h2(v[r][h].x), as_h2(x.x), a[r][t]))));
+                    a[r][t] = p5_hfma2(as_h2(v[r][h].w), as_h2(x.w), p5_hfma2(as_h2(v[r][h].z), as_h2(x.z), p5_hfma2(as_h2(v[r][h].y), as_h2(x.y), p5_hfma2(as_h2(v[r][h].x), as_h2(x.x), a[r][t]))));
             }
         if ((c & 32) || c + 32 >= nq)   // 16 products a half at most in FP16
 #pragma unroll
@@ -141,6 +189,7 @@ __global__ void __launch_bounds__(NT) k_mp(const MvG G, int T) {
                     const float2 f = __half22float2(a[r][t]);
                     s[r * TM + t] += f.x + f.y, a[r][t] = as_h2(0u);
                 }
+#endif
     }
     const float o1 = sums_to_lanes<P>(s);
     constexpr int D = 32 / P;

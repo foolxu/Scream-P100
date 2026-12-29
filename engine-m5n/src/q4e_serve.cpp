@@ -498,6 +498,7 @@ GenRequest parse_gen(const std::string& line, int vocab, int img_pad, int width)
     std::string cmd, word, ids, emb;
     std::vector<uint64_t> img_keys;
     GenRequest r;
+    int request_pad = img_pad;
     is >> cmd;
     const bool images = cmd == "GENI" || cmd == "BGENI";
     if (images && (img_pad < 0 || width <= 0)) throw std::runtime_error(cmd + ": this engine was started without --vision");
@@ -521,6 +522,10 @@ GenRequest parse_gen(const std::string& line, int vocab, int img_pad, int width)
         const std::string k = word.substr(0, eq), v = word.substr(eq + 1);
         if (k == "img_keys") {
             for (const std::string& h : split_commas(v)) img_keys.push_back(field_hex64(k, h));
+        }
+        else if (k == "img_pad") {
+            if (!images) throw std::runtime_error("GEN: img_pad without images");
+            request_pad = field_int(k, v);
         }
         else if (k == "temperature") r.s.temperature = field_float(k, v);
         else if (k == "top_p") r.s.top_p = field_float(k, v);
@@ -551,7 +556,9 @@ GenRequest parse_gen(const std::string& line, int vocab, int img_pad, int width)
         if (v < 0 || v >= vocab) throw std::runtime_error("GEN: token id " + t + " outside the vocabulary");
         r.ids.push_back((int) v);
     }
-    if (images) attach_images(r, emb, img_keys, img_pad, width);
+    if (images && (request_pad < 0 || request_pad >= vocab))
+        throw std::runtime_error(cmd + ": img_pad=" + std::to_string(request_pad) + " outside the vocabulary");
+    if (images) attach_images(r, emb, img_keys, request_pad, width);
     else if (!img_keys.empty()) throw std::runtime_error("GEN: img_keys without images");
     return r;
 }

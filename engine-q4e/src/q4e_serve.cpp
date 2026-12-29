@@ -543,7 +543,12 @@ GenRequest parse_gen(const std::string& line, int vocab, int img_pad, int width)
         }
         else if (k == "logit_bias") r.s.bias = parse_bias(v, vocab);
         else if (k == "prefill") throw std::runtime_error("GEN: prefill= (split serving) is not supported by q4e");
-        // the conversation cache's hints (keep, ckpt, pin), Strata's per-request tuning, logprobs: nothing in q4e to set yet;
+        else if (k == "pin") {
+            long long v2 = 0;
+            if (!whole(v, v2) || v2 < 0) throw std::runtime_error("GEN: pin=" + v + " is not a whole number >= 0");
+            r.pin = v2;
+        }
+        // the conversation cache's other hints (keep, ckpt), Strata's per-request tuning, logprobs: nothing in q4e to set yet;
         // the request goes on without them (an unknown key too: said once on stderr)
         else say_once(k, k + "= is not used by q4e: such requests go on without it");
     }
@@ -555,6 +560,12 @@ GenRequest parse_gen(const std::string& line, int vocab, int img_pad, int width)
         if (!whole(t, v)) throw std::runtime_error("GEN: token id '" + t.substr(0, 40) + "' is not a whole number");
         if (v < 0 || v >= vocab) throw std::runtime_error("GEN: token id " + t + " outside the vocabulary");
         r.ids.push_back((int) v);
+    }
+    if (r.pin >= (long long) r.ids.size()) {   // Strata: the prefix must be shorter than the prompt
+        if (r.pin > 0)
+            std::fprintf(stderr, "q4e serve: pin=%lld ignored: the prefix must be shorter than the prompt (%zu tokens)\n", r.pin,
+                         r.ids.size());
+        r.pin = 0;
     }
     if (images) attach_images(r, emb, img_keys, img_pad, width);
     else if (!img_keys.empty()) throw std::runtime_error("GEN: img_keys without images");
@@ -1181,6 +1192,7 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
             o.say(std::string("ERR ") + ex.what());
             continue;
         }
+        if (r.pin > 0) e.set_pin_prefix(r.ids.data(), (int) r.pin);   // the parked entry that is the prefix is kept (Strata's pin=)
         if (cmd == "BGEN" || cmd == "BGENI") {
             try {
                 admit(r, seq);

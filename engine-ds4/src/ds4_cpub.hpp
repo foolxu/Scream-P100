@@ -14,8 +14,8 @@
 namespace ds4 {
 
 struct BatchExpert {
-    const HalfFmt* f[2];      // the halves' formats
-    const uint8_t* half[2];   // card 0's and card 1's half
+    const HalfFmt* f[NCARD];      // the shares' formats
+    const uint8_t* half[NCARD];   // each card's share
     const int* pick;          // its picks: token * 6 + place, rising
     int n;
 };
@@ -44,10 +44,10 @@ public:
     void use(int n) { use_ = std::max(1, std::min(n, (int) th_.size())); }   // so many threads take tasks
     int threads() const { return use_; }
 private:
-    static constexpr int RING = 8, GU = EN == 4096 ? 4 : 6, DN = EN / 256;   // tasks of 512 (V4.1: 384) hidden units (gate and up) and of 256 rows (down)
+    static constexpr int RING = 8, GU = EN == 4096 ? 4 : (2304 / ((EH % 384 == 0) ? 384 : 192)), DN = EN / 256;   // tasks of 512 (V4.1: 384) hidden units (gate and up) and of 256 rows (down)
     struct Slot {
         BatchJob j;
-        std::vector<uint8_t> h8_;                     // the hidden units as bytes [pick][2 EH], then their steps [pick][GU]
+        std::vector<uint8_t> h8_;                     // the hidden units as bytes [pick][NCARD EH], then their steps [pick][GU]
         uint8_t* h8 = nullptr;
         float* hs = nullptr;
         std::vector<size_t> at;                       // [expert] its first pick

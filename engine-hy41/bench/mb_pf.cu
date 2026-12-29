@@ -130,6 +130,13 @@ int main(int c, char** v) {
             if (kv) s2 = timed([&] {
                 if (nt == 128) kv == 1 ? k_ex8<false, 128, 32, 512, 3><<<dim3(24, n), 128>>>(dt, B) : k_ex8<false, 128, 32, 256, 3><<<dim3(24, n), 128>>>(dt, B); else if (nt == 64) kv == 1 ? k_ex8<false, 64, 32, 512, 6><<<dim3(24, n), 64>>>(dt, B) : k_ex8<false, 64, 16, 512, 6><<<dim3(24, n), 64>>>(dt, B); else kv == 1 ? k_ex8<false, 32, 32, 512, 8><<<dim3(24, n), 32>>>(dt, B) : k_ex8<false, 32, 16, 512, 8><<<dim3(24, n), 32>>>(dt, B); }, 4);
             std::vector<float> o((size_t) NP * LAT);
+#if HY41_P5000
+            if (kv) {   // tile8's down output is FP16 times Y16, summed by k_ex_sum16
+                std::vector<__half> oh(o.size());
+                CK(cudaMemcpy(oh.data(), y, oh.size() * 2, cudaMemcpyDeviceToHost));
+                for (size_t i = 0; i < o.size(); ++i) o[i] = __half2float(oh[i]) / Y16;
+            } else
+#endif
             CK(cudaMemcpy(o.data(), y, o.size() * 4, cudaMemcpyDeviceToHost));
             double d = 0, q = 0;
             auto word = [&](const uint8_t* p, int G, int r, int k) { const uint32_t* a = (const uint32_t*) (p + (size_t) (r / 16) * G * 1024) + (k / 8) * 16 + r % 16; return (double) ((int) (*a >> (4 * (k % 8)) & 15) - 8); };

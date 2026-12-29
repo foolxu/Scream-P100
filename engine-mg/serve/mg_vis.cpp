@@ -36,7 +36,10 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "usage: mg_vis --model GLIMMER.gguf --mmproj MMPROJ.gguf [--threads N] [--max-tokens N] [--gpu]\n");
         return 2;
     }
+    const auto t_start = std::chrono::steady_clock::now();
+    auto since = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count(); };
     llama_backend_init();
+    const double t_backend = since();
     llama_model_params mp = llama_model_default_params();
     mp.vocab_only = true;   // the vocabulary and the width only: mtmd tokenizes the text around the picture and checks the width
     mp.n_gpu_layers = 0;
@@ -45,6 +48,7 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "mg_vis: cannot load %s\n", model.c_str());
         return 1;
     }
+    const double t_vocab = since();
     mtmd_context_params cp = mtmd_context_params_default();
     cp.use_gpu = use_gpu;   // --gpu: the projector on the visible CUDA device (CUDA_VISIBLE_DEVICES picks it); default CPU
     // Pascal (sm_60) has no fast fp16 path for quantized matmuls: ggml's cuBLAS
@@ -82,7 +86,8 @@ int main(int argc, char ** argv) {
         return 1;
     }
     const char* marker = mtmd_default_marker();
-    std::fprintf(stderr, "mg_vis: ready (width %d, %d threads, gpu %d)\n", width, threads, (int) use_gpu);
+    std::fprintf(stderr, "mg_vis: ready (width %d, %d threads, gpu %d) in %.2f s: backend %.2f, vocabulary %.2f, projector %.2f\n", width, threads,
+                 (int) use_gpu, since(), t_backend, t_vocab - t_backend, since() - t_vocab);
     std::cout << "ready" << std::endl;
     std::string line;
     while (std::getline(std::cin, line)) {

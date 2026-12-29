@@ -90,6 +90,9 @@ public:
     virtual bool plans_drafts() const { return false; }
     // a line for the server's monitor (INFO key=value ...), optional
     virtual std::string info() const { return ""; }
+    // VRAM mib [gpu=N] (engine-mg with MG_VRAM_ELASTIC): lend VRAM to another program on card N between requests; mib <= 0 takes it back
+    virtual std::string vram(long, int) { throw std::runtime_error("VRAM: q4e has no elastic expert cache"); }
+    virtual bool vram_lent() const { return false; }
     // the conversation cache's budget in MiB as it is (q4e: the park pool's, after --conversation-cache-mib and Q4E_PARK_MIB
     // have had their say; 0: none). The INFO line prints it, so what the banner says is what the engine holds
     virtual long conversation_cache_mib() const { return 0; }

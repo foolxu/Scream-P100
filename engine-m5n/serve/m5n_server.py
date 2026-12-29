@@ -205,6 +205,12 @@ class Tok:
         self.p = None
 
     def ids(self, text, bos):
+        s = self.csv(text, bos)[1]
+        return [int(x) for x in s.split(b",")] if s else []
+
+    def csv(self, text, bos):
+        """The text's token ids as the engine's GEN line takes them: (how many, b"ID,ID,..."). 27 Dec: m5n_tok keeps the ids of the pieces it has
+        seen, and nothing here goes over them one by one (a 25k prompt of a running conversation: 150-300 ms -> a few)."""
         b = text.encode("utf-8")
         with self.lock:
             if self.p is None or self.p.poll() is not None:
@@ -215,19 +221,26 @@ class Tok:
                 ready = self.p.stdout.readline()
                 if not ready.startswith(b"ready"):
                     raise RuntimeError("m5n_tok did not start")
-            self.p.stdin.write(f"{len(b)} {1 if bos else 0}\n".encode() + b)
+            self.p.stdin.write(f"{len(b)} {1 if bos else 0} t\n".encode() + b)
             self.p.stdin.flush()
             ans = self.p.stdout.readline().split()
+            if ans and ans[0] == b"okt":
+                n, k = int(ans[1]), int(ans[2])
+                out = self.p.stdout.read(k + 1)[:k]
+                if len(out) != k:
+                    raise RuntimeError("m5n_tok: a short answer")
+                return n, out
         if not ans or ans[0] != b"ok":
             raise RuntimeError("m5n_tok: " + b" ".join(ans[:8]).decode("utf-8", "replace"))
-        return [int(x) for x in ans[1:]]
+        return len(ans) - 1, b",".join(ans[1:])   # (an m5n_tok built before 27 Dec)
 
 
 TOK = Tok()
 
 
 # ------------------------------------------------------------------ pictures (--mmproj; 20 Dec): m5n_vis kept up, the engine's GENI
-IMG_PAD = 10                      # [IMG]: the engine's image_pad; a picture is a run of them (the engine gives them their rows)
+IMG_PAD = 10                      # [IMG]: the engine's image_pad; a picture is a run of them (the engine gives them their rows), or of
+                                  # another control token when the text has a literal [IMG] (prompt_ids)
 IMG_RE = re.compile("(\\d+)")   # a picture's place in the rendered prompt (private-use characters around its index)
 
 
@@ -269,6 +282,18 @@ class Pic:
         self.pix = self.rows = None   # files: the prepared pixels (--vis-on cards), the encoder's rows
 
 
+VIS_DIR_MIN = 1 << 30    # /dev/shm is used for the pictures' files when it has this much free
+VIS_DIR_KEEP = 256 << 20  # the cache of pictures gives up its oldest ones while less than this is free
+
+
+def free_bytes(d):
+    try:
+        st = os.statvfs(d)
+        return st.f_bavail * st.f_frsize
+    except OSError:
+        return 0
+
+
 class Vis:
     """Pictures become rows (the SVE1 records GENI reads), kept by the hash of the picture's bytes: a conversation's next turn sends the
     same picture again without a second encode. m5n_vis, kept up, prepares the pixels and the engine encodes them (its VIS command, under
@@ -278,11 +303,17 @@ class Vis:
         self.lock = threading.Lock()
         self.cards = A.vis_on == "cards"
         self.p = {}   # "pixels" / "rows" -> m5n_vis in that mode
-        base = "/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir()
-        for d in os.listdir(base):   # what a server that was killed left there
-            m = re.fullmatch(r"m5n-vis-pid(\d+)-\w+", d)
-            if m and not os.path.exists("/proc/" + m[1]):
-                shutil.rmtree(os.path.join(base, d), ignore_errors=True)
+        bases = [d for d in (os.environ.get("M5N_VIS_DIR"), "/dev/shm", tempfile.gettempdir()) if d and os.path.isdir(d)]
+        for base in dict.fromkeys(bases):   # what a server that was killed left there
+            for d in os.listdir(base):
+                m = re.fullmatch(r"m5n-vis-pid(\d+)-\w+", d)
+                if m and not os.path.exists("/proc/" + m[1]):
+                    shutil.rmtree(os.path.join(base, d), ignore_errors=True)
+        # A picture's rows take 10-15 MB and up to 32 are kept, so a small /dev/shm (Docker gives a container 64 MB) fills up and the
+        # writes fail with ENOSPC. M5N_VIS_DIR if given, else /dev/shm when it has VIS_DIR_MIN free, else the temporary directory.
+        base = bases[0] if os.environ.get("M5N_VIS_DIR") else next((d for d in bases if free_bytes(d) >= VIS_DIR_MIN), max(bases, key=free_bytes))
+        if base != "/dev/shm":
+            print(f"m5n_server: pictures' files in {base} (/dev/shm: {free_bytes('/dev/shm') >> 20} MiB free)", file=sys.stderr, flush=True)
         self.dir = tempfile.mkdtemp(prefix=f"m5n-vis-pid{os.getpid()}-", dir=base)
         self.cache = {}   # sha -> Pic; insertion order = age
         self.exe = A.vis or os.path.join(os.path.dirname(os.path.abspath(A.tok)), "m5n_vis")
@@ -357,9 +388,9 @@ class Vis:
         pic.pix = None
         return pic.rows
 
-    def trim(self):   # the 32 used last stay (LOCK held: no request is about to read a file)
+    def trim(self):   # the 32 used last stay, fewer when the directory runs short of room (LOCK held: no request is about to read a file)
         with self.lock:
-            while len(self.cache) > 32:
+            while len(self.cache) > 32 or (len(self.cache) > 1 and free_bytes(self.dir) < VIS_DIR_KEEP):
                 pic = self.cache.pop(next(iter(self.cache)))
                 for f in (pic.pix, pic.rows):
                     try:
@@ -388,24 +419,46 @@ VIS = None
 
 
 def prompt_ids(text, pics):
-    """The rendered prompt's token ids; with pictures also their bytes in prompt order and their keys (img_keys: a hash of each picture's
-    bytes, so a later turn's prefix matches without its rows)."""
+    """The rendered prompt's token ids (how many, b"ID,ID,..."); with pictures also their bytes in prompt order and their keys (img_keys: a hash
+    of each picture's bytes, so a later turn's prefix matches without its rows)
+    and the token its cells are made of."""
     if not pics:
-        return TOK.ids(text, True), None, None
+        return TOK.csv(text, True), None, None, None
     if VIS is None:
         raise ValueError("this server was started without --mmproj: no pictures")
     pieces = IMG_RE.split(text)
-    ids, datas, keys = [], [], []
+    n, ids, datas, keys, spans = 0, [], [], [], []
     for j, piece in enumerate(pieces):
         if j % 2 == 0:
             if piece or j == 0:
-                ids += TOK.ids(piece, j == 0)
+                k, s = TOK.csv(piece, j == 0)
+                if k:
+                    n += k
+                    ids.append(s)
         else:
             pic = VIS.prepare(pics[int(piece)])
-            ids += [IMG_PAD] * pic.n + pic.post
+            spans.append((len(ids), pic.n, pic.post))
+            n += pic.n + len(pic.post)
+            ids.append(None)   # its cells, once the whole text is known (below)
             datas.append(pics[int(piece)])
             keys.append(pic.sha[:16])
-    return ids, datas, keys
+    # The cells are a run of IMG_PAD ([IMG]). When the text has that token too (a literal "[IMG]" in a message, a file or a tool's
+    # result) the engine would take it for a picture: then the cells get a control token that this prompt does not have, and GENI says
+    # which (img_pad=N). It never reaches the model: the engine gives every cell its picture's row. Otherwise nothing is sent, so
+    # ordinary pictures work with an engine built before img_pad too.
+    pad, cell = IMG_PAD, b"%d" % IMG_PAD
+    text_ids = [s for s in ids if s is not None] + [b",".join(b"%d" % t for t in post) for _, _, post in spans]
+    if any(b"," + cell + b"," in b"," + s + b"," for s in text_ids):
+        seen = set()
+        for s in text_ids:
+            seen.update(s.split(b","))
+        pad = next((i for i in sorted(CONTROL) if b"%d" % i not in seen), None)
+        if pad is None:
+            raise RuntimeError("no unused control token for the pictures' cells")
+        cell = b"%d" % pad
+    for at, count, post in spans:
+        ids[at] = b",".join([cell] * count + [b"%d" % t for t in post])
+    return (n, b",".join(ids)), datas, keys, pad
 
 # ------------------------------------------------------------------ the engine (q4e's line protocol)
 STATE = {"ready": False, "busy": False, "n_total": 0, "n_cache": 0, "n_done": 0, "n_decoded": 0, "requests": 0, "t_start": 0.0,
@@ -440,7 +493,7 @@ class Engine:
         os._exit(1)
 
     def send(self, s):
-        self.p.stdin.write((s + "\n").encode())
+        self.p.stdin.write((s if isinstance(s, bytes) else s.encode()) + b"\n")
         self.p.stdin.flush()
 
     def line(self, timeout):
@@ -453,8 +506,10 @@ class Engine:
 ENGINE = None
 
 
-def gen_line(ids, mx, body, emb=None, keys=None):
+def gen_line(ids, mx, body, emb=None, keys=None, img_pad=None):
     kv = [f"img_keys={','.join(keys)}"] if emb else []
+    if emb and img_pad not in (None, IMG_PAD):
+        kv.append(f"img_pad={img_pad}")
 
     def num(key, name, conv=float):
         v = body.get(key)
@@ -477,9 +532,7 @@ def gen_line(ids, mx, body, emb=None, keys=None):
     num("presence_penalty", "penalty_present")
     num("repeat_last_n", "penalty_last_n", int)
     num("seed", "seed", int)
-    if emb:
-        return f"GENI {mx} {' '.join(kv)} {emb} {','.join(map(str, ids))}".replace("  ", " ")
-    return f"GEN {mx} {' '.join(kv)} {','.join(map(str, ids))}".replace("  ", " ")
+    return " ".join(["GENI" if emb else "GEN", str(mx)] + kv + ([emb] if emb else [])).encode() + b" " + ids
 
 
 # ------------------------------------------------------------------ the reply: reasoning, content, tool calls
@@ -703,7 +756,7 @@ class H(BaseHTTPRequestHandler):
         try:
             tools = body.get("tools") if body.get("tool_choice") != "none" else None
             msgs, pics = take_images(body.get("messages") or [])
-            ids, used, keys = prompt_ids(render(msgs, tools, effort_of(body)), pics)
+            (n_ids, ids), used, keys, img_pad = prompt_ids(render(msgs, tools, effort_of(body)), pics)
         except jinja2.exceptions.TemplateError as ex:
             return self._send(400, {"error": {"message": f"chat template: {ex}"}})
         except ValueError as ex:
@@ -711,9 +764,9 @@ class H(BaseHTTPRequestHandler):
         except Exception as ex:
             return self._send(500, {"error": {"message": str(ex)}})
         t_tok = time.time() - t0
-        room = A.ctx - len(ids) - 1 - ENGINE_SPARE
+        room = A.ctx - n_ids - 1 - ENGINE_SPARE
         if room < 1:
-            return self._send(400, {"error": {"message": f"prompt of {len(ids)} tokens exceeds the context of {A.ctx}",
+            return self._send(400, {"error": {"message": f"prompt of {n_ids} tokens exceeds the context of {A.ctx}",
                                               "type": "exceed_context_size_error"}})
         try:
             mx = int(body.get("max_tokens") or body.get("max_completion_tokens") or 0)
@@ -743,11 +796,11 @@ class H(BaseHTTPRequestHandler):
                     raise TimeoutError("timed out waiting for the engine")
                 service()
                 acquired = LOCK.acquire(timeout=1)
-            STATE.update(busy=True, n_total=len(ids), n_cache=0, n_done=0, n_decoded=0, t_start=time.time())
+            STATE.update(busy=True, n_total=n_ids, n_cache=0, n_done=0, n_decoded=0, t_start=time.time())
             STATE["requests"] += 1
             if used:
                 emb = VIS.embeddings(used, service)
-            ENGINE.send(gen_line(ids, mx, body, emb, keys))
+            ENGINE.send(gen_line(ids, mx, body, emb, keys, img_pad))
             sent = True
             pp = Parts()
             think, content, calls = [], [], []
@@ -810,18 +863,18 @@ class H(BaseHTTPRequestHandler):
             # DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish> <acc> <off> <reused>
             n, prompt_ms, decode_ms, fin, reused = int(done[1]), float(done[3]), float(done[4]), done[5], int(done[8])
             finish = "tool_calls" if calls else ("stop" if fin == "stop" else "length" if fin == "length" else "stop")
-            read = len(ids) - reused
+            read = n_ids - reused
             timings = {"prompt_n": read, "cache_n": reused, "prompt_ms": prompt_ms, "prompt_per_second": read / max(prompt_ms / 1000, 1e-9),
                        "predicted_n": n, "predicted_ms": decode_ms, "predicted_per_second": n / max(decode_ms / 1000, 1e-9),
                        "draft_n": 0, "draft_n_accepted": 0}
-            usage = {"prompt_tokens": len(ids), "completion_tokens": n, "total_tokens": len(ids) + n,
+            usage = {"prompt_tokens": n_ids, "completion_tokens": n, "total_tokens": n_ids + n,
                      "prompt_tokens_details": {"cached_tokens": reused}}
             TOTALS["prompt_tokens"] += read
             TOTALS["prompt_seconds"] += prompt_ms / 1000
             TOTALS["cached_tokens"] += reused
             TOTALS["predicted"] += n
             TOTALS["predicted_seconds"] += decode_ms / 1000
-            print(f"m5n_server: request: prompt {len(ids)} tokens ({reused} reused, {read} read in {prompt_ms / 1000:.1f} s), "
+            print(f"m5n_server: request: prompt {n_ids} tokens ({reused} reused, {read} read in {prompt_ms / 1000:.1f} s), "
                   f"tokenize {1000 * t_tok:.0f} ms, {n} written in {decode_ms / 1000:.1f} s ({timings['predicted_per_second']:.1f} tok/s), "
                   f"{len(calls)} tool calls, {fin}", file=sys.stderr, flush=True)
             if stream:

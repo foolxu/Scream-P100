@@ -8,6 +8,11 @@
 #include <cstddef>
 #include <cstdint>
 
+// Explicit guard for the Quadro P5000 (sm_61) paths added for that card only. The default (0) keeps the P100 (sm_60) kernels.
+#ifndef DS4_P5000
+#define DS4_P5000 0
+#endif
+
 namespace ds4 {
 
 #ifdef DS41   // DeepSeek V4.1 Flash (ds41_kern.cuh has what it does its own way)
@@ -17,16 +22,21 @@ constexpr int N = 5120, QR = 1280, IH = 32, NEMAX = 384, FE = 2304, BN = 640;
 constexpr bool V41 = false;
 constexpr int N = 4096, QR = 1024, IH = 64, NEMAX = 256, FE = 2048, BN = 1024;
 #endif
-constexpr int HC = 4, NC = 2;                                 // N: the embedding; hyper-connection streams, cards
+#ifndef NCARD
+#define NCARD 2
+#endif
+constexpr int HC = 4, NC = NCARD;                             // N: the embedding; hyper-connection streams, cards
 constexpr int PN = N / BN, BW = BN / 32;                      // a row of N as PN values of each of a block's BN threads
 constexpr int HWN = V41 ? 24 : 20;                            // a sublayer's values that its write (and V4.1's next read) needs
 constexpr int PBITS = V41 ? 9 : 8;                            // bits of a pick in a word for the host
-constexpr int NH = 64, NHC = NH / NC, HD = 512;               // heads (a card's), their width; one K = V head of 512
-constexpr int OG = 8, OGC = OG / NC, ORK = 1024;              // QR: q's low rank; output groups (a card's), a group's low rank
+constexpr int NH = 64, OG = 8, OGC = (OG + NC - 1) / NC, NHC = OGC * (NH / OG), HD = 512;   // heads/groups (padded to equal groups per card)
+constexpr int ORK = 1024;                                     // QR: q's low rank; a group's low rank
 constexpr int RD = 64;                                        // RoPE on the last 64 dimensions of a head
 constexpr int WIN = 128, R4 = 4, R128 = 128;                  // the sliding window, the CSA and HCA compression ratios
 constexpr int ID = 128, ITOP = 512;                           // the indexer's IH heads' width, picked blocks
 constexpr int TK = 6, FEC = FE / NC;                          // at most NEMAX experts, picks a token, FE hidden units (a card's)
+static_assert(FE % NC == 0, "FE must divide NC");
+static_assert(NH % OG == 0, "NH must divide OG");
 constexpr int NMIX = (2 + HC) * HC;                           // 24 mixing values a sublayer
 constexpr float SWLIM = 10.f;                                 // SwiGLU's clamp
 constexpr float HSC = 0.125f;                                 // hidden units are kept as f16 times this (|h| <= 100)
@@ -124,6 +134,29 @@ __device__ __forceinline__ float h2sum(__half2 h) {
     const float2 f = __half22float2(h);
     return f.x + f.y;
 }
+#if DS4_P5000
+__device__ __forceinline__ float2 h2f(uint32_t u) { return __half22float2(as_h2(u)); }
+__device__ __forceinline__ float s8b(uint32_t v, int k) { return (float) ((int) (v << (24 - 8 * k)) >> 24); }
+// P5000 (GP104): HFMA2 runs at 1/64 of f32, so the remaining FP16-pair arithmetic is done in f32 and rounded back.
+__device__ __forceinline__ __half2 p5_hfma2(__half2 a, __half2 b, __half2 c) {
+    const float2 x = __half22float2(a), y = __half22float2(b), z = __half22float2(c);
+    return __floats2half2_rn(fmaf(x.x, y.x, z.x), fmaf(x.y, y.y, z.y));
+}
+__device__ __forceinline__ __half2 p5_hmul2(__half2 a, __half2 b) {
+    const float2 x = __half22float2(a), y = __half22float2(b);
+    return __floats2half2_rn(x.x * y.x, x.y * y.y);
+}
+__device__ __forceinline__ __half2 p5_hadd2(__half2 a, __half2 b) {
+    const float2 x = __half22float2(a), y = __half22float2(b);
+    return __floats2half2_rn(x.x + y.x, x.y + y.y);
+}
+__device__ __forceinline__ __half p5_hadd(__half a, __half b) { return __float2half_rn(__half2float(a) + __half2float(b)); }
+#else
+#define p5_hfma2 __hfma2
+#define p5_hmul2 __hmul2
+#define p5_hadd2 __hadd2
+#define p5_hadd __hadd
+#endif
 // a warp: hw = post (4) and the Sinkhorn-normalized comb (16); lanes 0..15: comb[dst + 4 src], dst = lane & 3, src = lane >> 2
 __device__ __forceinline__ void hc_comb(const float* m, float r, const float* base, const float* scale, float* hw, float heps, int iters) {
     const int tid = threadIdx.x & 31, l = tid & 15;
@@ -528,13 +561,19 @@ __device__ __forceinline__ void hc_write(const float (&full)[PN], float* __restr
     ss = bsum<BW>(ss, red);
     if (threadIdx.x == 0) *rs = rsqrtf(ss / (HC * N) + eps);
 }
-__global__ void __launch_bounds__(BN) k_join(const float* __restrict__ p0, const float* __restrict__ p1, float* __restrict__ st,
+struct Parts { const float* p[NC]; };
+__global__ void __launch_bounds__(BN) k_join(Parts P, float* __restrict__ st,
                                                const float* __restrict__ hw, float* __restrict__ rs, float eps) {
     __shared__ float red[BW];
     const size_t t = blockIdx.x;
     float full[PN];
 #pragma unroll
-    for (int j = 0; j < PN; ++j) full[j] = p0[t * N + threadIdx.x + BN * j] + p1[t * N + threadIdx.x + BN * j];
+    for (int j = 0; j < PN; ++j) {
+        float v = P.p[0][t * N + threadIdx.x + BN * j];
+#pragma unroll
+        for (int c = 1; c < NC; ++c) v += P.p[c][t * N + threadIdx.x + BN * j];
+        full[j] = v;
+    }
     hc_write(full, st + t * HC * N, hw + t * HWN, rs + t, eps, red);
 }
 // the same with the other card's part from this card's inbox as it arrives; c: this card. X: this card's part goes to the other card first
@@ -606,8 +645,8 @@ __global__ void __launch_bounds__(1024) k_hc_read(const float* __restrict__ st, 
 // a P100 has room for 448, blocks are handed out token by token. Wt: the rows of fn by groups of 32 columns, [group][6][32] float4
 constexpr int HcG = 64 * 32 + 64 * 2;   // words of a token
 struct HcIn {
-    const float *p0 = nullptr, *p1 = nullptr;   // the two parts in the cards' order (p0 null: no join, the streams are ready), or
-    unsigned long long* in = nullptr;           // p0 this card's part and the other's words from the inbox
+    const float* p[NC] = {};                    // the NC parts in card order (p[0] null: no join, the streams are ready), or
+    unsigned long long* in = nullptr;           // p[0] this card's part and the other's words from the inbox (NC == 2)
     unsigned tag = 0;
     int c = 0;
     Send X{};
@@ -641,17 +680,22 @@ __global__ void __launch_bounds__(NT) k_hc_step(HcIn I, float* __restrict__ st, 
     float v[HT], ss = 0.f;
 #pragma unroll
     for (int k = 0; k < HT; ++k) v[k] = s[(h0 + k) * N];
-    if (I.p0) {
+    if (I.p[0]) {
         const size_t q = t * N + i;
         if (I.in) {
             if (tid < HF) {
-                const float a = I.p0[q], c = I.p0[q + N / 2];
+                const float a = I.p[0][q], c = I.p[0][q + N / 2];
                 if (I.X.to) I.X.put(t, i, a, c);
                 float oa, oc;
                 x_wait(I.in + t * (N / 2) + i, I.tag, oa, oc);
                 full[tid] = I.c ? oa + r24(a) : r24(a) + oa, full[tid + HF] = I.c ? oc + r24(c) : r24(c) + oc;
             }
-        } else if (tid < P) full[tid] = I.p0[q] + I.p1[q];
+        } else if (tid < P) {
+            float v = I.p[0][q];
+#pragma unroll
+            for (int c = 1; c < NC; ++c) v += I.p[c][q];
+            full[tid] = v;
+        }
 #pragma unroll
         for (int k = 0; k < HT; ++k) S[h0 + k][j] = v[k];
         __syncthreads();
@@ -719,8 +763,8 @@ __global__ void __launch_bounds__(NT) k_hc_step(HcIn I, float* __restrict__ st, 
         if (b == 0 && lk < 3) mix[t * NMIX + 3 * (lane >> 2) + lk] = a;
     }
     __syncthreads();
-    const float r = I.p0 ? rsqrtf(fin[3] / (HC * N) + eps) : rs[t];
-    if (I.p0 && b == 0 && tid == 0) rs[t] = r;
+    const float r = I.p[0] ? rsqrtf(fin[3] / (HC * N) + eps) : rs[t];
+    if (I.p[0] && b == 0 && tid == 0) rs[t] = r;
     // the streams' reading
     float y = 0.f, sq = 0.f, mx = 0.f;
     if (tid < P) {
@@ -1274,7 +1318,7 @@ __global__ void __launch_bounds__(128 * WK) k_att_s(const float* __restrict__ q,
 #pragma unroll
             for (int h = 0; h < 8; ++h)
 #pragma unroll
-                for (int j = 0; j < LK; ++j) acc[h][j] = __hfma2(as_h2(qv[h]), as_h2(kv[j]), acc[h][j]);
+                for (int j = 0; j < LK; ++j) acc[h][j] = p5_hfma2(as_h2(qv[h]), as_h2(kv[j]), acc[h][j]);
         }
 #pragma unroll
         for (int h = 0; h < 8; ++h)
@@ -1312,9 +1356,9 @@ __global__ void __launch_bounds__(256) k_att_sw(const float* __restrict__ q, Key
         float v[8];
 #pragma unroll
         for (int h = 0; h < 8; ++h) {
-            __half2 c = __hmul2(qv[h][0], as_h2(kv[0]));
+            __half2 c = p5_hmul2(qv[h][0], as_h2(kv[0]));
 #pragma unroll
-            for (int i = 1; i < 8; ++i) c = __hfma2(qv[h][i], as_h2(kv[i]), c);
+            for (int i = 1; i < 8; ++i) c = p5_hfma2(qv[h][i], as_h2(kv[i]), c);
             v[h] = h2sum(c);
         }
         const float s = wsum8(v);
@@ -1323,10 +1367,10 @@ __global__ void __launch_bounds__(256) k_att_sw(const float* __restrict__ q, Key
 }
 // the same, KS keys a step: their loads in flight together
 template <int KS>
-__global__ void __launch_bounds__(256) k_att_sx(const float* __restrict__ q, Keys K, int p0, int t0, float* __restrict__ S, int ldS) {
-    const int t = t0 + blockIdx.y, p = p0 + t, lane = threadIdx.x & 31, W = blockIdx.x * 8 + (threadIdx.x >> 5), hg = W & 3, NW = gridDim.x * 2;
+__global__ void __launch_bounds__(2 * OGC * 32) k_att_sx(const float* __restrict__ q, Keys K, int p0, int t0, float* __restrict__ S, int ldS) {
+    const int t = t0 + blockIdx.y, p = p0 + t, lane = threadIdx.x & 31, W = blockIdx.x * (2 * OGC) + (threadIdx.x >> 5), hg = W % OGC, k0 = W / OGC, NW = gridDim.x * 2;
     const int nk = K.nraw(p) + K.ncomp(p);
-    if (W >> 2 >= nk) return;
+    if (k0 >= nk) return;
     const float* qt = q + ((size_t) blockIdx.y * NHC + hg * 8) * HD + 16 * lane;
     float4 qf[8][4];
 #pragma unroll
@@ -1341,7 +1385,7 @@ __global__ void __launch_bounds__(256) k_att_sx(const float* __restrict__ q, Key
             qv[h][2 * i] = __floats2half2_rn(qf[h][i].x * QSC, qf[h][i].y * QSC), qv[h][2 * i + 1] = __floats2half2_rn(qf[h][i].z * QSC, qf[h][i].w * QSC);
     constexpr float f = 0.044194173824159216f / QSC;
     float* o = S + ((size_t) blockIdx.y * NHC + hg * 8 + (lane >> 2)) * ldS;
-    for (int k = W >> 2; k < nk; k += KS * NW) {
+    for (int k = k0; k < nk; k += KS * NW) {
         uint4 a[KS], b[KS];
 #pragma unroll
         for (int j = 0; j < KS; ++j) {
@@ -1354,9 +1398,9 @@ __global__ void __launch_bounds__(256) k_att_sx(const float* __restrict__ q, Key
             float v[8];
 #pragma unroll
             for (int h = 0; h < 8; ++h) {
-                __half2 c = __hmul2(qv[h][0], as_h2(kv[0]));
+                __half2 c = p5_hmul2(qv[h][0], as_h2(kv[0]));
 #pragma unroll
-                for (int i = 1; i < 8; ++i) c = __hfma2(qv[h][i], as_h2(kv[i]), c);
+                for (int i = 1; i < 8; ++i) c = p5_hfma2(qv[h][i], as_h2(kv[i]), c);
                 v[h] = h2sum(c);
             }
             const float r = wsum8(v);
@@ -1476,7 +1520,7 @@ __global__ void __launch_bounds__(128 * WD) k_att_v(const float* __restrict__ S,
 #pragma unroll
             for (int h = 0; h < 8; ++h)
 #pragma unroll
-                for (int j = 0; j < LD; ++j) acc[h][j] = __hfma2(as_h2(wv[h]), as_h2(x[j]), acc[h][j]);
+                for (int j = 0; j < LD; ++j) acc[h][j] = p5_hfma2(as_h2(wv[h]), as_h2(x[j]), acc[h][j]);
             if ((i & 15) == 15 || i == KP - 1)
 #pragma unroll
                 for (int h = 0; h < 8; ++h)
@@ -1554,7 +1598,7 @@ __global__ void __launch_bounds__(256) k_att_vw(const float* __restrict__ S, int
 
 // the same with every weight read by one thread and a value by 8: a thread all 16 dimensions of 4 heads and a 32nd of the keys; the lanes'
 // sums meet by halves, so a lane ends with one RoPE pair of one head. grid (32, T)
-__global__ void __launch_bounds__(256) k_att_vx(const float* __restrict__ S, int ldS, Keys K, int p0, int t0, const float* __restrict__ freq,
+__global__ void __launch_bounds__(NHC * 8) k_att_vx(const float* __restrict__ S, int ldS, Keys K, int p0, int t0, const float* __restrict__ freq,
                                                 float* __restrict__ out) {
     const int t = t0 + blockIdx.y, p = p0 + t, lane = threadIdx.x & 31, hg = threadIdx.x >> 5, d0 = blockIdx.x * 16;
     const int nk = K.nraw(p) + K.ncomp(p), nq = (nk + 3) >> 2, ld4 = ldS >> 2;
@@ -1853,9 +1897,9 @@ struct Unit {
         uint32_t w[16];
         float s0, s1;
         decode(cb, sg, w, s0, s1);
-        __half2 h0 = __hmul2(as_h2(w[0]), x[0]), h1 = __hmul2(as_h2(w[8]), x[8]);
+        __half2 h0 = p5_hmul2(as_h2(w[0]), x[0]), h1 = p5_hmul2(as_h2(w[8]), x[8]);
 #pragma unroll
-        for (int i = 1; i < 8; ++i) h0 = __hfma2(as_h2(w[i]), x[i], h0), h1 = __hfma2(as_h2(w[8 + i]), x[8 + i], h1);
+        for (int i = 1; i < 8; ++i) h0 = p5_hfma2(as_h2(w[i]), x[i], h0), h1 = p5_hfma2(as_h2(w[8 + i]), x[8 + i], h1);
         return h2sum(h0) * s0 + h2sum(h1) * s1;
     }
 };
@@ -1914,10 +1958,10 @@ template <int TY> __device__ __forceinline__ float unit_dot(const uint4* cb, uin
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const uint4 m0 = cb[c[i] & 511], m1 = cb[(c[i] >> 16) & 511], g0 = signs((c[i] >> 9) & 127), g1 = signs(c[i] >> 25);
-            __half2 h = __hmul2(as_h2(m0.x ^ g0.x), x[8 * i]);
-            h = __hfma2(as_h2(m0.y ^ g0.y), x[8 * i + 1], h), h = __hfma2(as_h2(m0.z ^ g0.z), x[8 * i + 2], h), h = __hfma2(as_h2(m0.w ^ g0.w), x[8 * i + 3], h);
-            h = __hfma2(as_h2(m1.x ^ g1.x), x[8 * i + 4], h), h = __hfma2(as_h2(m1.y ^ g1.y), x[8 * i + 5], h);
-            h = __hfma2(as_h2(m1.z ^ g1.z), x[8 * i + 6], h), h = __hfma2(as_h2(m1.w ^ g1.w), x[8 * i + 7], h);
+            __half2 h = p5_hmul2(as_h2(m0.x ^ g0.x), x[8 * i]);
+            h = p5_hfma2(as_h2(m0.y ^ g0.y), x[8 * i + 1], h), h = p5_hfma2(as_h2(m0.z ^ g0.z), x[8 * i + 2], h), h = p5_hfma2(as_h2(m0.w ^ g0.w), x[8 * i + 3], h);
+            h = p5_hfma2(as_h2(m1.x ^ g1.x), x[8 * i + 4], h), h = p5_hfma2(as_h2(m1.y ^ g1.y), x[8 * i + 5], h);
+            h = p5_hfma2(as_h2(m1.z ^ g1.z), x[8 * i + 6], h), h = p5_hfma2(as_h2(m1.w ^ g1.w), x[8 * i + 7], h);
             r = fmaf(h2sum(h), (float) (2 * ((a >> (4 * i)) & 15) + 1), r);
         }
         return r * (d * 0.125f);
@@ -1930,8 +1974,8 @@ template <int TY> __device__ __forceinline__ float unit_dot(const uint4* cb, uin
         const uint32_t b = c[i >> 1] >> (16 * (i & 1));
         const uint2 m0 = cb2[b & 255], m1 = cb2[(b >> 8) & 255];
         const uint4 g = signs((a >> (7 * i)) & 127);
-        h = i & 1 ? __hfma2(as_h2(m0.x ^ g.x), x[4 * i], h) : __hmul2(as_h2(m0.x ^ g.x), x[4 * i]);
-        h = __hfma2(as_h2(m0.y ^ g.y), x[4 * i + 1], h), h = __hfma2(as_h2(m1.x ^ g.z), x[4 * i + 2], h), h = __hfma2(as_h2(m1.y ^ g.w), x[4 * i + 3], h);
+        h = i & 1 ? p5_hfma2(as_h2(m0.x ^ g.x), x[4 * i], h) : p5_hmul2(as_h2(m0.x ^ g.x), x[4 * i]);
+        h = p5_hfma2(as_h2(m0.y ^ g.y), x[4 * i + 1], h), h = p5_hfma2(as_h2(m1.x ^ g.z), x[4 * i + 2], h), h = p5_hfma2(as_h2(m1.y ^ g.w), x[4 * i + 3], h);
         if (i & 1) r += h2sum(h);
     }
     return r * (d * 0.25f) * (float) (2 * (a >> 28) + 1);
@@ -2081,10 +2125,10 @@ __global__ void k_exp_sum(const float* __restrict__ y, uint4 mask, const float* 
 }
 
 // the largest of a card's logits: value, id (as float bits) for the host. One block of 1024 a token
-__global__ void __launch_bounds__(1024) k_argmax(const float* __restrict__ l, int n, int base, float* __restrict__ out) {
+__global__ void __launch_bounds__(1024) k_argmax(const float* __restrict__ l, int n, int ld, int base, float* __restrict__ out) {
     __shared__ float bv[32];
     __shared__ int bi[32];
-    const float* x = l + (size_t) blockIdx.x * n;
+    const float* x = l + (size_t) blockIdx.x * ld;
     float v = -INFINITY;
     int idx = 0x7fffffff;
     for (int i = threadIdx.x; i < n; i += 1024)

@@ -2,7 +2,8 @@
 
 [← back to the README](../README.md) · Everything about the port in one place: numbers, each model, install by hand, switches, other machines, limits.
 
-This guide is about `strata-split-2`. The engines we wrote from scratch have guides of their own: **q4e**, Qwen4-35B-A3B's
+This guide is about `strata-split-2`, our P100 port of **[Strata](https://github.com/Niko1221/Strata)**'s split engine and the one this
+project started with. The engines we wrote later have guides of their own: **q4e**, Qwen4-35B-A3B's
 default engine (one chat at a time or four at once), [Q4E.md](Q4E.md); `ink2` for Inkling 2 Mini, [INKLING2.md](INKLING2.md);
 `mg` for Muse Glimmer 1.5, [engine-mg/README.md](../engine-mg/README.md); `m5n` for Mistral 5 Nano,
 [engine-m5n/README.md](../engine-m5n/README.md); `ds4` for DeepSeek V4 Flash and V4.1 Flash, a test build,
@@ -120,14 +121,52 @@ picks the host compiler to match (12.0–12.3 g++-12, 12.4–12.7 g++-13, 12.8+ 
   load runs are not the next load's. The window's shared memory caps the lane count (a GP100/GP102
   block gets 48 KB): an eight-token window runs 4 lanes, a 12- or 16-token one falls back to the single-lane kernel,
   and a two-chunk row splits only up to eight rows.
+- **Opt-in DP4A decode experts (`FNX_P5000_DP4A=1|2`, default 0).** The decode row kernel's table types (IQ2_XXS, IQ2_S,
+  IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, Q4_0, Q2_0) quantize each lane's 16 activations to int8 with an f32 scale and use native
+  sm_61 DP4A (4 byte products an instruction); Q4_K, Q5_K and Q6_KH stay on the f32 row kernel at `=1`. `=2` adds Q4_K,
+  Q5_K and Q6_KH to the DP4A row kernel (IQ2_S is already in the table list). It is lossy
+  against the f32 activations (`FNX_P5000_ROWS` default stays exact f32). `=1` on the IQ3_S profile: fresh 49.4 tok/s
+  against 45.5 (+8.6 %), edit py 71.0 against 56.9 (+24.8 %), edit md 72.45 against 58.8 (+23.2 %), long read within noise,
+  writing after it 45.1 against 42.5. A standalone check over all eight table types (T = 1..16, partial groups, L = 5 and
+  10) gives the f32 row kernel's bits with exact-q activations (IQ4_XS within 1.6e-7) and at most 0.86 % relative error
+  with random activations; on eight greedy 48-token answers the text is the same on six, differs only in the last token
+  at the length cap on one, and changes one word after five tokens on the other. `=2` standalone check on Q4_K/Q5_K/Q6_KH:
+  relative rms 3.4e-3-4.8e-3, T=4 rows 1.41-2.79x and T=1 rows 1.28-1.87x faster than f32; mode 1 leaves those types on
+  f32 with 0 error, and unset/0 is the exact f32 path.
+- **Opt-in DP4A prompt experts (`FNX_P5000_PF_DP4A=1|2`, default 0).** A separate switch for the prompt path
+  (`engine/src/p5000_pf_gemm.cuh`): at `=1`, IQ2_XXS, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, Q4_0 and Q2_0 stage the tokens'
+  32-value runs as q8 words and dot them against the row's 8 signed grid words with native DP4A; IQ2_S (two half-run
+  scales) and Q4_K/Q5_K/Q6_KH stay on the f32 prompt kernel. `=2` also routes IQ2_S, Q4_K, Q5_K and Q6_KH through DP4A.
+  It is lossy against the f32 activations. `=1` on the IQ3_S profile rises the long read from 462.3 to 501.4 tok/s
+  (+8.4 %); fresh writing and edits are unchanged within noise. First-token logits agree with the f32 build on six of
+  eight test prompts, and on the other two give KL 5.4e-4 and 1.1e-3 with the same argmax in 8 of 8; greedy 48-token
+  answers are the same text on 7 of 8. `=2` standalone check with 8 concurrent prompt jobs on the realistic 640 x 2560
+  and 1280 x 640 shapes: relative rms 3.6e-3-4.0e-3, speed-up 1.10/1.07x (IQ2_S), 1.17/1.14x (Q4_K), 1.18/1.15x (Q5_K)
+  and 1.13/1.11x (Q6_KH) over f32; mode 1 leaves those four types on f32 with 0 error. The two DP4A switches are
+  independent.
+- **Opt-in DP4A dense prompt products (`FNX_P5000_DENSE_DP4A=1`, default off).** The sm_61 dense Q8_0 prompt products
+  (`engine/src/p5000_dense.cuh`, the shared expert, the dense layers and the routing/hc matrices) can quantize the
+  activations once per call to int8 (f32 scale per 32 values, padded rows zeroed in the prefill workspace) and run the
+  native DP4A tile kernel (`k_q8s_dp4a`, 64 x 256 tiles or 64 x 128 for short chunks). It is **lossy** against the exact
+  f32 dense path, which stays the default; when the workspace capacity is too small the call falls back to the f32 tile
+  kernel. Standalone checks give relative rms 3.7e-3-3.8e-3 (1.7e-7 with exact-q activations), and the kernel alone
+  reaches 16 TMAC/s (32 TOPS) against 8 TFLOP/s f32. On the IQ3_S model, a 10,509-token read rises from 511.4 to 676.5
+  tok/s (+32 %); a short prompt is unchanged (1,277.3 against 1,274.8 ms), generation 38.5 against 41.4 tok/s (within
+  variance), and VRAM use is unchanged. `FNX_P5000_DENSE=0` still selects the expand + SGEMM path. The `FNX_P5000_*`
+  switches follow the port's naming: they are compiled into every sm_61 build (the target of `--p5000`), not selected by
+  card model, so `FNX_P5000_DENSE` is on in any `FNX_ARCH == 61` build (GP102/GP104 cards share the f32-only rate).
 - **Everything else stays the P100's kernels.** The attention (prompt, and decode with the profile's `FNX_P100_ATTN_DEC=1`)
   and the dense matrices run the f32/int8 P100 kernels on any sm < 70 build. The sm_60 kernels and the P100 build's bits
   are unchanged: `--p5000` adds sm_61 paths instead of editing the sm_60 ones.
 - **The prompt path's dense products are f32.** The P100 profile sets `FNX_PF_F16ACC=1`, which makes cuBLAS run the
   dense prompts' GEMMs with `CUBLAS_COMPUTE_16F`; on GP104 half2 is 1/64 of f32, and that alone took a 1,361-token read
-  to 57.8 s (25 tok/s). The sm_61 engine ignores the switch (it logs that it did): it dequantizes the Q8_0 weights to f32
-  and runs SGEMM (`engine/src/prefill.cu`'s `pf_sgemm32`, staging the f16 activations to `p.xf`), and the same read takes
-  3.5 s (385 tok/s). `profile/fill_profile.py --p5000` writes `FNX_PF_F16ACC=0` so the profile says what runs.
+  to 57.8 s (25 tok/s). The sm_61 engine ignores the switch (it logs that it did) and runs the dense products in f32:
+  by default a direct Q8_0 tile kernel (`engine/src/p5000_dense.cuh`) decodes the weights straight into f32 shared tiles
+  and multiplies against the f16/f32 activations, with per-call fallback to dequantizing slices of the weights and
+  calling cuBLAS SGEMM (`pf_sgemm32`). `FNX_P5000_DENSE=0` puts the expand + SGEMM path back. The tile sums are in f32
+  in ascending k order, so the result is rounding-level equal to the old path, not bit-identical; on the IQ3_S model the
+  long read rises from 463.4 to 484.3 tok/s (+4.5 %) with fresh and edits within noise. `profile/fill_profile.py
+  --p5000` writes `FNX_PF_F16ACC=0` so the profile says what runs.
 - **`--lookup 3` and `FNX_READ_WINDOWS=32`** (P100: 15 and 144). As on the M40, whose cards have the same f16 arithmetic,
   a verify window over four rows costs more per token than it pays: the f32 row kernels' fast form is the five-lanes-a-row
   gate|up for up to 4 rows, and `--lookup 3` keeps lookup windows at four rows. Edits with 15: 39.5 / 38.8 tok/s; with 3:
@@ -170,6 +209,30 @@ The cards' 288 GB/s in place of 732 and 20 SMs in place of 56 explain most of th
 P100's time for 2.5x less bandwidth). The two rewritten paths add no further penalty: the profile's `gu`/`down` (the
 routed experts) take about 29 ms of a four-row edit window's 60 ms, and the f32 prompt GEMMs keep a full prompt read
 within 2.1x of the P100's.
+
+The other engines have P5000 builds and guides of their own: `q4e` ([Q4E.md](Q4E.md#two-quadro-p5000-16-gb)), `ink2`
+([INKLING2-P5000.md](INKLING2-P5000.md)), `mg` ([engine-mg/README.md](../engine-mg/README.md#quadro-p5000-16-gb-sm_61))
+and `m5n` ([engine-m5n/README.md](../engine-m5n/README.md#quadro-p5000-16-gb-sm_61)), each built with its own `--p5000`.
+Full-model P5000 checks (22 Dec 2026): `mg` KL 0.00093 on 18 tokens and 0.00017 on the last 64 of 3,635 (64/64 top-1),
+23-26 tok/s writing and 112-130 tok/s reading 3,635 tokens; `m5n` KL 0.00027-0.00268 (151/152 code, 62/64 at 4,198
+tokens), 57.2 tok/s writing and 588 tok/s reading 4,198 tokens in chunks of 2,048. The opt-in DP4A prompt paths of
+`q4e`, `mg`, `m5n` and `ink2` are in [SWITCHES.md](SWITCHES.md#other-engines-p5000-switches) and the engines' guides;
+all default off and are lossy.
+
+`ds4` ([engine-ds4/README.md](../engine-ds4/README.md)) and `hy41` ([engine-hy41/README.md](../engine-hy41/README.md))
+now also have `--p5000` builds: `engine-ds4/build.sh --p5000` (`MODEL=v41` for V4.1) and `engine-hy41/build.sh --p5000`
+build sm_61 with `DS4_P5000=1` / `HY41_P5000=1` into `build-p5000/`, leaving the sm_60 defaults and bits unchanged. Both
+ports widen FP16 weights/activations to f32 shared tiles and accumulate in f32, with no DP4A or activation-quantization
+switch; `hy41 --p5000` skips the sm_60 sassfix step and compiles its CPU experts for AVX2/FMA/F16C (AVX2 fallback for
+hosts without AVX-512; the sm_60 build still requires AVX-512). Real-model checks (26 Dec 2026): `ds4` V4 Flash
+(`UD-Q2_K_XL`) read 512 tokens in 2.75 s (186.3 tok/s) against 72.94 s (7.0 tok/s) on sm_60 (~26x), wrote 21.6 tok/s
+(23.3 with MTP) against 9.3, same 16 generated ids and same next token on the 13- and 512-token prompts, logits KL mean
+3.55e-3 with top-1 12/13; `hy41` (official INT4 shards + Engram GGUF) read 512 tokens in 1.79 s (285.5 tok/s) against
+62.1 s (8.2 tok/s) on sm_60 (~35x), wrote 31.6 tok/s with drafts against 4.4, identical 16 ids and draft acceptance,
+logits KL mean 3.56e-3 with top-1 13/14. `ds4` tiny synthetic models match the sm_60 build's top-1 at 16/16 positions
+(V4 logits KL mean 1.8e-6, V4.1 9.1e-7; the real V4.1 files are not present in `models/ds41` yet). This host's page-lock
+limit is 200 GiB (`ulimit -Sl`/`-Hl`), enough for one model at a time (`ds4`'s ~115 GB or `hy41`'s 77 GB), not both
+together. See the READMEs for the kernel benches and details.
 
 
 ## Our numbers
@@ -1940,7 +2003,8 @@ python3 tune/tune.py --data /data/flash-next --screen           # 2-3 hours, one
 
 ## Credits and license
 
-- **Strata** by Niko1221 and the Strata contributors (MIT): the engine this is built from, its server and tools.
+- **Strata** by Niko1221 and the Strata contributors (MIT): where this project started: the engine `strata-split-2` is built from, its
+  server (which also runs q4e), its tools, picture encoder and line protocol. Thank you.
 - **sFNX** by John Fink (MIT, https://github.com/johnfink8/sfnx): the split-every-layer engine Strata ported.
 - **ggml / llama.cpp** by the ggml authors (MIT): the GPU block formats and dot products; `engine/src/iq3s_x.cuh` is made
   from its `vecdotq.cuh`.

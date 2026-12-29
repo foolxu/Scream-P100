@@ -821,6 +821,597 @@ __global__ void __launch_bounds__(256) k_q8_gemm5(const int8_t* __restrict__ Q, 
 }
 
 
+#if INK2_P5000
+// P5000-only prompt DP4A paths (INK2_PF_DP4A=1, default off, lossy): dense Q8S GEMMs quantize activations once per call
+// into a padded workspace and dot them against the int8 Q8S rows with native sm_61 DP4A; Q8 and NVFP4 expert tiles keep
+// the existing tile list but quantize each tile's activations in shared memory and decode the weights straight to int8
+// words (NVFP4: exact 2 * E2M1 with half the UE4M3 scale).  The exact f32 paths above are untouched.
+__constant__ int8_t c_fp4_i8[16] = {0, 2, 4, 6, 8, 12, 16, 24, 0, -2, -4, -6, -8, -12, -16, -24};
+constexpr int XQS = 65;   // word-major shared activation tile [word][token], padded against bank conflicts
+
+__device__ __forceinline__ int ink2_dp4a_q8(float v, float inv) {
+    int q = __float_as_int(fmaf(v, inv, 12582912.0f)) - 0x4B400000;
+    return q < -127 ? -127 : q > 127 ? 127 : q;
+}
+// 8 values of one 32-value activation block, quantized with the other three threads of the group (shfl xor 1, 2)
+__device__ __forceinline__ void ink2_dp4a_quant8(const float4 v0, const float4 v1, uint32_t& q0, uint32_t& q1, float& dsc) {
+    const float f[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+    float amax = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(f[i]));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    float inv;
+    asm("rcp.approx.f32 %0, %1;" : "=f"(inv) : "f"(amax));
+    if (amax <= 0.f) inv = 0.f;
+    inv *= 127.f;
+    dsc = amax * (1.f / 127.f);
+    auto pack = [inv](const float a, const float b, const float c, const float d) -> uint32_t {
+        return ((uint32_t) ink2_dp4a_q8(a, inv) & 255u) | (((uint32_t) ink2_dp4a_q8(b, inv) & 255u) << 8) |
+               (((uint32_t) ink2_dp4a_q8(c, inv) & 255u) << 16) | (((uint32_t) ink2_dp4a_q8(d, inv) & 255u) << 24);
+    };
+    q0 = pack(f[0], f[1], f[2], f[3]);
+    q1 = pack(f[4], f[5], f[6], f[7]);
+}
+
+// rows f32 rows of cols values (stride ldx) quantized to int8 per 32 values; rows [C, rows) zeroed for padded token tiles
+__global__ void k_q8_quant_pf(const float* __restrict__ x, int rows, int C, int cols, int ldx, int8_t* __restrict__ xq,
+                              float* __restrict__ xs) {
+    const int nb = cols >> 5;
+    const size_t total = (size_t) rows * nb, step = (size_t) gridDim.x * blockDim.x;
+    for (size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += step) {
+        const int token = (int) (idx / nb), kb = (int) (idx - (size_t) token * nb);
+        uint4* const dst = reinterpret_cast<uint4*>(xq + (size_t) token * cols + (size_t) kb * 32);
+        if (token >= C) {
+            dst[0] = make_uint4(0u, 0u, 0u, 0u), dst[1] = make_uint4(0u, 0u, 0u, 0u);
+            xs[idx] = 0.f;
+            continue;
+        }
+        const float* const xp = x + (size_t) token * ldx + (size_t) kb * 32;
+        float f[32];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float4 v = __ldg(reinterpret_cast<const float4*>(xp) + i);
+            f[4 * i + 0] = v.x, f[4 * i + 1] = v.y, f[4 * i + 2] = v.z, f[4 * i + 3] = v.w;
+        }
+        float amax = 0.f;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) amax = fmaxf(amax, fabsf(f[i]));
+        float inv;
+        asm("rcp.approx.f32 %0, %1;" : "=f"(inv) : "f"(amax));
+        if (amax <= 0.f) inv = 0.f;
+        inv *= 127.f;
+        uint32_t w[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t q0 = (uint32_t) ink2_dp4a_q8(f[4 * j + 0], inv) & 255u;
+            const uint32_t q1 = (uint32_t) ink2_dp4a_q8(f[4 * j + 1], inv) & 255u;
+            const uint32_t q2 = (uint32_t) ink2_dp4a_q8(f[4 * j + 2], inv) & 255u;
+            const uint32_t q3 = (uint32_t) ink2_dp4a_q8(f[4 * j + 3], inv) & 255u;
+            w[j] = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+        }
+        dst[0] = make_uint4(w[0], w[1], w[2], w[3]);
+        dst[1] = make_uint4(w[4], w[5], w[6], w[7]);
+        xs[idx] = amax * (1.f / 127.f);
+    }
+}
+
+template <int TM, int BN, int MINB, int NT = 256>
+__global__ void __launch_bounds__(NT, MINB)
+k_q8_dp4a_pf(const int8_t* __restrict__ q, const uint16_t* __restrict__ d, int rows, int cols,
+             const int8_t* __restrict__ xq, const float* __restrict__ xs, int C, float* __restrict__ out, int ldy) {
+    constexpr int RG = 16, TG = 16;
+    constexpr int RL = TM / RG, TL = BN / TG;
+    constexpr int NCH = RL / 4;
+    constexpr int AWS = TM + 4;
+    constexpr int NW = TM * 8 / NT;
+    constexpr int WPR = NT / TM;
+    static_assert(NT == 256 && RG * TG == NT && TM % (4 * RG) == 0 && BN % (4 * TG) == 0, "ink2 dense dp4a tile");
+    static_assert(RL % 4 == 0 && (BN == 128 || BN == 256) && TM % 4 == 0 && (NW == 2 || NW == 4), "ink2 dense dp4a tile");
+    static_assert(NT % TM == 0 && NT / TM == WPR, "ink2 dense dp4a load");
+    const int tid = threadIdx.x, ni = tid & 15, ti = tid >> 4;
+    const int r0 = blockIdx.x * TM, t0 = blockIdx.y * BN;
+    const int nb = cols >> 5;
+    __shared__ __align__(16) uint32_t Aw[8][AWS];
+    __shared__ __align__(16) float Ws[TM];
+    __shared__ __align__(16) uint32_t Bq[BN][12];
+    float acc[RL][TL];
+#pragma unroll
+    for (int r = 0; r < RL; ++r)
+#pragma unroll
+        for (int t = 0; t < TL; ++t) acc[r][t] = 0.f;
+    const int row_local = tid / WPR, wbase = (tid % WPR) * NW;
+    const int grow_raw = r0 + row_local;
+    const uint32_t woff = (uint32_t) ((size_t) (grow_raw < rows ? grow_raw : 0) * cols) + wbase * 4;
+    const bool scale_thr = tid < TM;
+    const int srow_raw = r0 + tid;
+    const bool srow_ok = srow_raw < rows;
+    const uint32_t doff = (uint32_t) ((size_t) (srow_ok ? srow_raw : 0) * nb);
+    const int act_tok = BN == NT ? t0 + tid : t0 + (tid >> 1);
+    const uint32_t xoff = (uint32_t) ((size_t) act_tok * cols);
+    const uint32_t soff = (uint32_t) ((size_t) (BN == NT ? t0 + tid : (tid < BN ? t0 + tid : 0)) * nb);
+    for (int k0 = 0, kb = 0; k0 < cols; k0 += 32, ++kb) {
+        {
+            const int8_t* const wp = q + woff + k0;
+            if constexpr (NW == 4) {
+                const uint4 v = __ldg(reinterpret_cast<const uint4*>(wp));
+                Aw[wbase + 0][row_local] = v.x, Aw[wbase + 1][row_local] = v.y;
+                Aw[wbase + 2][row_local] = v.z, Aw[wbase + 3][row_local] = v.w;
+            } else {
+                const uint2 v = __ldg(reinterpret_cast<const uint2*>(wp));
+                Aw[wbase + 0][row_local] = v.x, Aw[wbase + 1][row_local] = v.y;
+            }
+        }
+        if (scale_thr) {
+            const float sc = __half2float(__ushort_as_half(__ldg(d + doff + kb)));
+            Ws[tid] = srow_ok ? sc : 0.f;
+        }
+        {
+            const uint4* const xp = reinterpret_cast<const uint4*>(xq + xoff + k0);
+            if constexpr (BN == NT) {
+                const uint4 v0 = __ldg(xp + 0), v1 = __ldg(xp + 1);
+                *reinterpret_cast<uint4*>(&Bq[tid][0]) = v0, *reinterpret_cast<uint4*>(&Bq[tid][4]) = v1;
+                Bq[tid][8] = __float_as_uint(__ldg(xs + soff + kb));
+            } else {
+                const int t = tid >> 1, half = tid & 1;
+                *reinterpret_cast<uint4*>(&Bq[t][half * 4]) = __ldg(xp + half);
+                if (tid < BN) Bq[tid][8] = __float_as_uint(__ldg(xs + soff + kb));
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int c = 0; c < NCH; ++c) {
+            const int rbase = 64 * c + 4 * ni;
+            const float4 wsv = *reinterpret_cast<const float4*>(&Ws[rbase]);
+            const float ws[4] = {wsv.x, wsv.y, wsv.z, wsv.w};
+            uint32_t ww[8][4];
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const uint4 v = *reinterpret_cast<const uint4*>(&Aw[w][rbase]);
+                ww[w][0] = v.x, ww[w][1] = v.y, ww[w][2] = v.z, ww[w][3] = v.w;
+            }
+#pragma unroll
+            for (int i = 0; i < TL; ++i) {
+                const int t = 16 * i + ti;
+                const uint4 xa = *reinterpret_cast<const uint4*>(&Bq[t][0]), xb = *reinterpret_cast<const uint4*>(&Bq[t][4]);
+                const float dx = __uint_as_float(Bq[t][8]);
+                const uint32_t xw[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    int a = __dp4a((int) ww[0][r], (int) xw[0], 0);
+                    a = __dp4a((int) ww[1][r], (int) xw[1], a);
+                    a = __dp4a((int) ww[2][r], (int) xw[2], a);
+                    a = __dp4a((int) ww[3][r], (int) xw[3], a);
+                    a = __dp4a((int) ww[4][r], (int) xw[4], a);
+                    a = __dp4a((int) ww[5][r], (int) xw[5], a);
+                    a = __dp4a((int) ww[6][r], (int) xw[6], a);
+                    a = __dp4a((int) ww[7][r], (int) xw[7], a);
+                    acc[4 * c + r][i] = fmaf(ws[r] * dx, (float) a, acc[4 * c + r][i]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < TL; ++i) {
+        const int token = t0 + 16 * i + ti;
+        if (token >= C) continue;
+#pragma unroll
+        for (int c = 0; c < NCH; ++c) {
+            const int grow_e = r0 + 64 * c + 4 * ni;
+            float* dst = out + (size_t) token * ldy + grow_e;
+            if (grow_e + 4 <= rows && ((uintptr_t) dst & 15) == 0) {
+                *reinterpret_cast<float4*>(dst) = make_float4(acc[4 * c + 0][i], acc[4 * c + 1][i], acc[4 * c + 2][i], acc[4 * c + 3][i]);
+            } else {
+                for (int r = 0; r < 4 && grow_e + r < rows; ++r) out[(size_t) token * ldy + grow_e + r] = acc[4 * c + r][i];
+            }
+        }
+    }
+}
+
+// Shared prefetch/decode of one 32-value Q8 expert step: thread (dr, dh) loads 16 weight bytes and the half scale,
+// threads 4t..4t+3 quantize one of the up-to-64 activation rows.
+struct Q8Dp4aPrefetch {
+    int4 q;
+    unsigned short dq;
+    float4 v0, v1;
+    uint32_t xw0, xw1;
+    float dx;
+};
+__device__ __forceinline__ void q8_dp4a_load(const int8_t* qrow, const unsigned short* drow, const float* xr, int ks, int dh, int tok,
+                                             int nk, Q8Dp4aPrefetch& r) {
+    r.q = __ldg(reinterpret_cast<const int4*>(qrow + (size_t) ks * F4K + dh * 16));
+    r.dq = __ldg(drow + ks);
+    r.v0 = r.v1 = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (xr) {
+        r.v0 = __ldg(reinterpret_cast<const float4*>(xr + ks * F4K));
+        r.v1 = __ldg(reinterpret_cast<const float4*>(xr + ks * F4K + 4));
+    }
+    ink2_dp4a_quant8(r.v0, r.v1, r.xw0, r.xw1, r.dx);
+    if (tok >= nk) r.xw0 = r.xw1 = 0u, r.dx = 0.f;
+}
+
+template <int TN>
+__device__ __forceinline__ void q8_dp4a_tile(const int8_t* __restrict__ qrow, const unsigned short* __restrict__ drow, int nsteps,
+                                             uint32_t (*wq)[F4M], float* wsc, uint32_t (*xq)[XQS], float* xsc,
+                                             const float* __restrict__ x, int ldx, int row0, int nk, float* y, int ldy, int r0) {
+    constexpr int TT = TN / 16;
+    const int tid = threadIdx.x, dr = tid & (F4M - 1), dh = tid >> 7;
+    const int tok = tid >> 2, qtr = tid & 3;
+    const int ty = tid >> 4, tx = tid & 15;
+    const float* xr = tok < nk ? x + (size_t) (row0 + tok) * ldx + qtr * 8 : nullptr;
+    Q8Dp4aPrefetch r;
+    q8_dp4a_load(qrow, drow, xr, 0, dh, tok, nk, r);
+    float acc[8][TT];
+#pragma unroll
+    for (int a = 0; a < 8; ++a)
+#pragma unroll
+        for (int i = 0; i < TT; ++i) acc[a][i] = 0.f;
+    for (int ks = 0; ks < nsteps; ++ks) {
+        __syncthreads();
+        wq[dh * 4 + 0][dr] = (uint32_t) r.q.x, wq[dh * 4 + 1][dr] = (uint32_t) r.q.y;
+        wq[dh * 4 + 2][dr] = (uint32_t) r.q.z, wq[dh * 4 + 3][dr] = (uint32_t) r.q.w;
+        if (dh == 0) wsc[dr] = __half2float(__ushort_as_half(r.dq));
+        xq[qtr * 2 + 0][tok] = r.xw0, xq[qtr * 2 + 1][tok] = r.xw1;
+        if (qtr == 0) xsc[tok] = r.dx;
+        __syncthreads();
+        if (ks + 1 < nsteps) q8_dp4a_load(qrow, drow, xr, ks + 1, dh, tok, nk, r);
+#pragma unroll
+        for (int rg = 0; rg < 2; ++rg) {
+            const int rbase = ty * 8 + rg * 4;
+            const float4 wsv = *reinterpret_cast<const float4*>(&wsc[rbase]);
+            const float ws[4] = {wsv.x, wsv.y, wsv.z, wsv.w};
+            uint32_t ww[8][4];
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const uint4 v = *reinterpret_cast<const uint4*>(&wq[w][rbase]);
+                ww[w][0] = v.x, ww[w][1] = v.y, ww[w][2] = v.z, ww[w][3] = v.w;
+            }
+#pragma unroll
+            for (int i = 0; i < TT; ++i) {
+                const int t = tx + i * 16;
+                uint32_t xw[8];
+#pragma unroll
+                for (int w = 0; w < 8; ++w) xw[w] = xq[w][t];
+                int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) {
+                    d0 = __dp4a((int) ww[w][0], (int) xw[w], d0);
+                    d1 = __dp4a((int) ww[w][1], (int) xw[w], d1);
+                    d2 = __dp4a((int) ww[w][2], (int) xw[w], d2);
+                    d3 = __dp4a((int) ww[w][3], (int) xw[w], d3);
+                }
+                const float sx = xsc[t];
+                acc[rg * 4 + 0][i] = fmaf(ws[0] * sx, (float) d0, acc[rg * 4 + 0][i]);
+                acc[rg * 4 + 1][i] = fmaf(ws[1] * sx, (float) d1, acc[rg * 4 + 1][i]);
+                acc[rg * 4 + 2][i] = fmaf(ws[2] * sx, (float) d2, acc[rg * 4 + 2][i]);
+                acc[rg * 4 + 3][i] = fmaf(ws[3] * sx, (float) d3, acc[rg * 4 + 3][i]);
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < TT; ++i) {
+        const int t = tx + i * 16;
+        if (t >= nk) continue;
+        float* yr = y + (size_t) (row0 + t) * ldy + r0 + ty * 8;
+#pragma unroll
+        for (int a = 0; a < 8; ++a) yr[a] = acc[a][i];
+    }
+}
+
+template <int TN, int RT>
+__device__ __forceinline__ void q8_dp4a_tile_s(const int8_t* __restrict__ qrow, const unsigned short* __restrict__ drow, int nsteps,
+                                               uint32_t (*wq)[F4M], float* wsc, uint32_t (*xq)[XQS], float* xsc,
+                                               const float* __restrict__ x, int ldx, int row0, int nk, float* y, int ldy, int r0) {
+    static_assert(F4M / RT * TN == 256, "a thread a row group and token");
+    const int tid = threadIdx.x, dr = tid & (F4M - 1), dh = tid >> 7;
+    const int tok = tid >> 2, qtr = tid & 3;
+    const int ty = tid / TN, tx = tid % TN;
+    const float* xr = tok < nk ? x + (size_t) (row0 + tok) * ldx + qtr * 8 : nullptr;
+    Q8Dp4aPrefetch r;
+    q8_dp4a_load(qrow, drow, xr, 0, dh, tok, nk, r);
+    float acc[RT];
+#pragma unroll
+    for (int a = 0; a < RT; ++a) acc[a] = 0.f;
+    for (int ks = 0; ks < nsteps; ++ks) {
+        __syncthreads();
+        wq[dh * 4 + 0][dr] = (uint32_t) r.q.x, wq[dh * 4 + 1][dr] = (uint32_t) r.q.y;
+        wq[dh * 4 + 2][dr] = (uint32_t) r.q.z, wq[dh * 4 + 3][dr] = (uint32_t) r.q.w;
+        if (dh == 0) wsc[dr] = __half2float(__ushort_as_half(r.dq));
+        xq[qtr * 2 + 0][tok] = r.xw0, xq[qtr * 2 + 1][tok] = r.xw1;
+        if (qtr == 0) xsc[tok] = r.dx;
+        __syncthreads();
+        if (ks + 1 < nsteps) q8_dp4a_load(qrow, drow, xr, ks + 1, dh, tok, nk, r);
+        const int rbase = ty * RT;
+        float ws[RT];
+        if constexpr (RT == 4) {
+            const float4 v = *reinterpret_cast<const float4*>(&wsc[rbase]);
+            ws[0] = v.x, ws[1] = v.y, ws[2] = v.z, ws[3] = v.w;
+        } else {
+            const float2 v = *reinterpret_cast<const float2*>(&wsc[rbase]);
+            ws[0] = v.x, ws[1] = v.y;
+        }
+        uint32_t ww[8][RT];
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if constexpr (RT == 4) {
+                const uint4 v = *reinterpret_cast<const uint4*>(&wq[w][rbase]);
+                ww[w][0] = v.x, ww[w][1] = v.y, ww[w][2] = v.z, ww[w][3] = v.w;
+            } else {
+                const uint2 v = *reinterpret_cast<const uint2*>(&wq[w][rbase]);
+                ww[w][0] = v.x, ww[w][1] = v.y;
+            }
+        }
+        uint32_t xw[8];
+#pragma unroll
+        for (int w = 0; w < 8; ++w) xw[w] = xq[w][tx];
+        int d[RT];
+#pragma unroll
+        for (int a = 0; a < RT; ++a) d[a] = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w)
+#pragma unroll
+            for (int a = 0; a < RT; ++a) d[a] = __dp4a((int) ww[w][a], (int) xw[w], d[a]);
+        const float sx = xsc[tx];
+#pragma unroll
+        for (int a = 0; a < RT; ++a) acc[a] = fmaf(ws[a] * sx, (float) d[a], acc[a]);
+    }
+    if (tx < nk) {
+        float* yr = y + (size_t) (row0 + tx) * ldy + r0 + ty * RT;
+#pragma unroll
+        for (int a = 0; a < RT; ++a) yr[a] = acc[a];
+    }
+}
+
+__global__ void __launch_bounds__(256) k_q8_gemm5_dp4a(const int8_t* __restrict__ Q, const __half* __restrict__ D, size_t qstride,
+                                                       size_t dstride, int cols, const FTile* tiles, const float* x, int ldx, float* y,
+                                                       int ldy, int small = 1, const uint8_t* const* ET = nullptr) {
+    __shared__ __align__(16) uint32_t wq[8][F4M];
+    __shared__ __align__(16) float wsc[F4M];
+    __shared__ __align__(16) uint32_t xq[8][XQS];
+    __shared__ __align__(16) float xsc[64];
+    const FTile t = tiles[blockIdx.y];
+    const int r0 = blockIdx.x * F4M, dr = threadIdx.x & (F4M - 1), nsteps = cols / F4K;
+    const int8_t* qrow = (ET ? (const int8_t*) ET[t.e] : Q + (size_t) t.e * qstride) + (size_t) (r0 + dr) * cols;
+    const unsigned short* drow = (ET ? (const unsigned short*) (ET[t.e] + qstride) : (const unsigned short*) D + (size_t) t.e * dstride) +
+                                 (size_t) (r0 + dr) * (cols / 32);
+    if (t.nk > 32) q8_dp4a_tile<64>(qrow, drow, nsteps, wq, wsc, xq, xsc, x, ldx, t.row0, t.nk, y, ldy, r0);
+    else if (t.nk > 16) q8_dp4a_tile<32>(qrow, drow, nsteps, wq, wsc, xq, xsc, x, ldx, t.row0, t.nk, y, ldy, r0);
+    else if (t.nk > 8 || !small) q8_dp4a_tile<16>(qrow, drow, nsteps, wq, wsc, xq, xsc, x, ldx, t.row0, t.nk, y, ldy, r0);
+    else if (t.nk > 4) q8_dp4a_tile_s<8, 4>(qrow, drow, nsteps, wq, wsc, xq, xsc, x, ldx, t.row0, t.nk, y, ldy, r0);
+    else q8_dp4a_tile_s<4, 2>(qrow, drow, nsteps, wq, wsc, xq, xsc, x, ldx, t.row0, t.nk, y, ldy, r0);
+}
+
+// NVFP4 prefetch: decode one 16-value sub-block of E2M1 codes to four int8 words (2 * code; weight scale = ue4m3 / 2)
+struct Fp4Dp4aPrefetch {
+    uint32_t w[4];
+    float ws;
+    float4 v0, v1;
+    uint32_t xw0, xw1;
+    float dx;
+};
+__device__ __forceinline__ void fp4_dp4a_load(const uint8_t* pcodes, const uint8_t* pscales, const int8_t* ti, const float* xr,
+                                              int ks, int dh, int tok, int nk, Fp4Dp4aPrefetch& r) {
+    const int sb = (ks & 1) * 2 + dh;
+    const uint32_t q0 = __ldg(reinterpret_cast<const uint32_t*>(pcodes + (size_t) (ks >> 1) * 32 + sb * 8));
+    const uint32_t q1 = __ldg(reinterpret_cast<const uint32_t*>(pcodes + (size_t) (ks >> 1) * 32 + sb * 8 + 4));
+    const uint8_t rd = __ldg(pscales + (size_t) (ks >> 1) * 4 + sb);
+    uint32_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t b0 = (q0 >> (8 * j)) & 255u, b1 = (q1 >> (8 * j)) & 255u;
+        w0 |= ((uint32_t) (uint8_t) ti[b0 & 15]) << (8 * j);
+        w1 |= ((uint32_t) (uint8_t) ti[b1 & 15]) << (8 * j);
+        w2 |= ((uint32_t) (uint8_t) ti[b0 >> 4]) << (8 * j);
+        w3 |= ((uint32_t) (uint8_t) ti[b1 >> 4]) << (8 * j);
+    }
+    r.w[0] = w0, r.w[1] = w1, r.w[2] = w2, r.w[3] = w3;
+    r.ws = ue4m3(rd) * 0.5f;
+    r.v0 = r.v1 = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (xr) {
+        r.v0 = __ldg(reinterpret_cast<const float4*>(xr + ks * F4K));
+        r.v1 = __ldg(reinterpret_cast<const float4*>(xr + ks * F4K + 4));
+    }
+    ink2_dp4a_quant8(r.v0, r.v1, r.xw0, r.xw1, r.dx);
+    if (tok >= nk) r.xw0 = r.xw1 = 0u, r.dx = 0.f;
+}
+
+template <int TN>
+__device__ __forceinline__ void fp4_dp4a_tile(const uint8_t* __restrict__ pcodes, const uint8_t* __restrict__ pscales, int nsteps,
+                                              const int8_t* __restrict__ ti, uint32_t (*wq)[F4M], float (*wsc)[F4M],
+                                              uint32_t (*xq)[XQS], float* xsc, const float* __restrict__ x, int ldx, int row0, int nk,
+                                              float* y, int ldy, int r0) {
+    constexpr int TT = TN / 16;
+    const int tid = threadIdx.x, dr = tid & (F4M - 1), dh = tid >> 7;
+    const int tok = tid >> 2, qtr = tid & 3;
+    const int ty = tid >> 4, tx = tid & 15;
+    const float* xr = tok < nk ? x + (size_t) (row0 + tok) * ldx + qtr * 8 : nullptr;
+    Fp4Dp4aPrefetch r;
+    fp4_dp4a_load(pcodes, pscales, ti, xr, 0, dh, tok, nk, r);
+    float acc[8][TT];
+#pragma unroll
+    for (int a = 0; a < 8; ++a)
+#pragma unroll
+        for (int i = 0; i < TT; ++i) acc[a][i] = 0.f;
+    for (int ks = 0; ks < nsteps; ++ks) {
+        __syncthreads();
+#pragma unroll
+        for (int w = 0; w < 4; ++w) wq[dh * 4 + w][dr] = r.w[w];
+        wsc[dh][dr] = r.ws;
+        xq[qtr * 2 + 0][tok] = r.xw0, xq[qtr * 2 + 1][tok] = r.xw1;
+        if (qtr == 0) xsc[tok] = r.dx;
+        __syncthreads();
+        if (ks + 1 < nsteps) fp4_dp4a_load(pcodes, pscales, ti, xr, ks + 1, dh, tok, nk, r);
+#pragma unroll
+        for (int rg = 0; rg < 2; ++rg) {
+            const int rbase = ty * 8 + rg * 4;
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const float4 wsv = *reinterpret_cast<const float4*>(&wsc[h][rbase]);
+                const float ws[4] = {wsv.x, wsv.y, wsv.z, wsv.w};
+                uint32_t ww[4][4];
+#pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    const uint4 v = *reinterpret_cast<const uint4*>(&wq[h * 4 + w][rbase]);
+                    ww[w][0] = v.x, ww[w][1] = v.y, ww[w][2] = v.z, ww[w][3] = v.w;
+                }
+#pragma unroll
+                for (int i = 0; i < TT; ++i) {
+                    const int t = tx + i * 16;
+                    uint32_t xw[4];
+#pragma unroll
+                    for (int w = 0; w < 4; ++w) xw[w] = xq[h * 4 + w][t];
+                    int d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+#pragma unroll
+                    for (int w = 0; w < 4; ++w) {
+                        d0 = __dp4a((int) ww[w][0], (int) xw[w], d0);
+                        d1 = __dp4a((int) ww[w][1], (int) xw[w], d1);
+                        d2 = __dp4a((int) ww[w][2], (int) xw[w], d2);
+                        d3 = __dp4a((int) ww[w][3], (int) xw[w], d3);
+                    }
+                    const float sx = xsc[t];
+                    acc[rg * 4 + 0][i] = fmaf(ws[0] * sx, (float) d0, acc[rg * 4 + 0][i]);
+                    acc[rg * 4 + 1][i] = fmaf(ws[1] * sx, (float) d1, acc[rg * 4 + 1][i]);
+                    acc[rg * 4 + 2][i] = fmaf(ws[2] * sx, (float) d2, acc[rg * 4 + 2][i]);
+                    acc[rg * 4 + 3][i] = fmaf(ws[3] * sx, (float) d3, acc[rg * 4 + 3][i]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < TT; ++i) {
+        const int t = tx + i * 16;
+        if (t >= nk) continue;
+        float* yr = y + (size_t) (row0 + t) * ldy + r0 + ty * 8;
+#pragma unroll
+        for (int a = 0; a < 8; ++a) yr[a] = acc[a][i];
+    }
+}
+
+template <int TN, int RT>
+__device__ __forceinline__ void fp4_dp4a_tile_s(const uint8_t* __restrict__ pcodes, const uint8_t* __restrict__ pscales, int nsteps,
+                                                const int8_t* __restrict__ ti, uint32_t (*wq)[F4M], float (*wsc)[F4M],
+                                                uint32_t (*xq)[XQS], float* xsc, const float* __restrict__ x, int ldx, int row0, int nk,
+                                                float* y, int ldy, int r0) {
+    static_assert(F4M / RT * TN == 256, "a thread a row group and token");
+    const int tid = threadIdx.x, dr = tid & (F4M - 1), dh = tid >> 7;
+    const int tok = tid >> 2, qtr = tid & 3;
+    const int ty = tid / TN, tx = tid % TN;
+    const float* xr = tok < nk ? x + (size_t) (row0 + tok) * ldx + qtr * 8 : nullptr;
+    Fp4Dp4aPrefetch r;
+    fp4_dp4a_load(pcodes, pscales, ti, xr, 0, dh, tok, nk, r);
+    float acc[RT];
+#pragma unroll
+    for (int a = 0; a < RT; ++a) acc[a] = 0.f;
+    for (int ks = 0; ks < nsteps; ++ks) {
+        __syncthreads();
+#pragma unroll
+        for (int w = 0; w < 4; ++w) wq[dh * 4 + w][dr] = r.w[w];
+        wsc[dh][dr] = r.ws;
+        xq[qtr * 2 + 0][tok] = r.xw0, xq[qtr * 2 + 1][tok] = r.xw1;
+        if (qtr == 0) xsc[tok] = r.dx;
+        __syncthreads();
+        if (ks + 1 < nsteps) fp4_dp4a_load(pcodes, pscales, ti, xr, ks + 1, dh, tok, nk, r);
+        const int rbase = ty * RT;
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            float ws[RT];
+            if constexpr (RT == 4) {
+                const float4 v = *reinterpret_cast<const float4*>(&wsc[h][rbase]);
+                ws[0] = v.x, ws[1] = v.y, ws[2] = v.z, ws[3] = v.w;
+            } else {
+                const float2 v = *reinterpret_cast<const float2*>(&wsc[h][rbase]);
+                ws[0] = v.x, ws[1] = v.y;
+            }
+            uint32_t ww[4][RT];
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                if constexpr (RT == 4) {
+                    const uint4 v = *reinterpret_cast<const uint4*>(&wq[h * 4 + w][rbase]);
+                    ww[w][0] = v.x, ww[w][1] = v.y, ww[w][2] = v.z, ww[w][3] = v.w;
+                } else {
+                    const uint2 v = *reinterpret_cast<const uint2*>(&wq[h * 4 + w][rbase]);
+                    ww[w][0] = v.x, ww[w][1] = v.y;
+                }
+            }
+            uint32_t xw[4];
+#pragma unroll
+            for (int w = 0; w < 4; ++w) xw[w] = xq[h * 4 + w][tx];
+            int d[RT];
+#pragma unroll
+            for (int a = 0; a < RT; ++a) d[a] = 0;
+#pragma unroll
+            for (int w = 0; w < 4; ++w)
+#pragma unroll
+                for (int a = 0; a < RT; ++a) d[a] = __dp4a((int) ww[w][a], (int) xw[w], d[a]);
+            const float sx = xsc[tx];
+#pragma unroll
+            for (int a = 0; a < RT; ++a) acc[a] = fmaf(ws[a] * sx, (float) d[a], acc[a]);
+        }
+    }
+    if (tx < nk) {
+        float* yr = y + (size_t) (row0 + tx) * ldy + r0 + ty * RT;
+#pragma unroll
+        for (int a = 0; a < RT; ++a) yr[a] = acc[a];
+    }
+}
+
+__global__ void __launch_bounds__(256) k_fp4_gemm5_dp4a(const uint8_t* __restrict__ W, size_t estride, int rows, int cols,
+                                                        const FTile* tiles, const float* x, int ldx, float* y, int ldy,
+                                                        int small = 1, const uint8_t* const* ET = nullptr) {
+    __shared__ __align__(16) uint32_t wq[8][F4M];
+    __shared__ __align__(16) float wsc[2][F4M];
+    __shared__ __align__(16) uint32_t xq[8][XQS];
+    __shared__ __align__(16) float xsc[64];
+    __shared__ int8_t ti[16];
+    if (threadIdx.x < 16) ti[threadIdx.x] = c_fp4_i8[threadIdx.x];
+    __syncthreads();
+    const FTile t = tiles[blockIdx.y];
+    const int r0 = blockIdx.x * F4M, dr = threadIdx.x & (F4M - 1);
+    const int nblk = cols / 64, nsteps = cols / F4K;
+    const uint8_t* EB = ET ? ET[t.e] : W + (size_t) t.e * estride;
+    const uint8_t* pcodes = EB + (size_t) (r0 + dr) * nblk * 32;
+    const uint8_t* pscales = EB + (size_t) rows * nblk * 32 + (size_t) (r0 + dr) * nblk * 4;
+    if (t.nk > 32) fp4_dp4a_tile<64>(pcodes, pscales, nsteps, ti, wq, wsc, xq, xsc, x, ldx, t.row0, t.nk, y, ldy, r0);
+    else if (t.nk > 16) fp4_dp4a_tile<32>(pcodes, pscales, nsteps, ti, wq, wsc, xq, xsc, x, ldx, t.row0, t.nk, y, ldy, r0);
+    else if (t.nk > 8 || !small) fp4_dp4a_tile<16>(pcodes, pscales, nsteps, ti, wq, wsc, xq, xsc, x, ldx, t.row0, t.nk, y, ldy, r0);
+    else if (t.nk > 4) fp4_dp4a_tile_s<8, 4>(pcodes, pscales, nsteps, ti, wq, wsc, xq, xsc, x, ldx, t.row0, t.nk, y, ldy, r0);
+    else fp4_dp4a_tile_s<4, 2>(pcodes, pscales, nsteps, ti, wq, wsc, xq, xsc, x, ldx, t.row0, t.nk, y, ldy, r0);
+}
+
+inline void ink2_q8_quant_launch(const float* x, int C, int Cpad, int cols, int ldx, int8_t* xq, float* xs, cudaStream_t s) {
+    const int nb = cols >> 5;
+    const size_t total = (size_t) Cpad * nb;
+    const unsigned blocks = (unsigned) ((total + 255) / 256);
+    k_q8_quant_pf<<<blocks, 256, 0, s>>>(x, Cpad, C, cols, ldx, xq, xs);
+}
+inline void ink2_dense_dp4a_launch(const int8_t* q, const uint16_t* d, int rows, int cols, const int8_t* xq, const float* xs, int C,
+                                   int Cpad, float* out, int ldy, cudaStream_t s) {
+    if (cols % 32 || rows <= 0 || C <= 0) return;
+    if (C > 128)
+        k_q8_dp4a_pf<64, 256, 2><<<dim3((rows + 63) / 64, (Cpad + 255) / 256), 256, 0, s>>>(q, d, rows, cols, xq, xs, C, out, ldy);
+    else
+        k_q8_dp4a_pf<64, 128, 2><<<dim3((rows + 63) / 64, (Cpad + 127) / 128), 256, 0, s>>>(q, d, rows, cols, xq, xs, C, out, ldy);
+}
+inline void ink2_launch_q8_gemm5_dp4a(const int8_t* Q, const __half* D, size_t qstride, size_t dstride, int cols, const FTile* tiles,
+                                      const float* x, int ldx, float* y, int ldy, int small, const uint8_t* const* ET, dim3 grid,
+                                      cudaStream_t s) {
+    k_q8_gemm5_dp4a<<<grid, 256, 0, s>>>(Q, D, qstride, dstride, cols, tiles, x, ldx, y, ldy, small, ET);
+}
+inline void ink2_launch_fp4_gemm5_dp4a(const uint8_t* W, size_t estride, int rows, int cols, const FTile* tiles, const float* x, int ldx,
+                                       float* y, int ldy, int small, const uint8_t* const* ET, dim3 grid, cudaStream_t s) {
+    k_fp4_gemm5_dp4a<<<grid, 256, 0, s>>>(W, estride, rows, cols, tiles, x, ldx, y, ldy, small, ET);
+}
+#else
+// stubs so the shared dispatch code compiles with INK2_P5000=0; pf_dp4a is false there and they are never reached
+inline void ink2_q8_quant_launch(const float*, int, int, int, int, int8_t*, float*, cudaStream_t) {}
+inline void ink2_dense_dp4a_launch(const int8_t*, const uint16_t*, int, int, const int8_t*, const float*, int, int, float*, int, cudaStream_t) {}
+inline void ink2_launch_q8_gemm5_dp4a(const int8_t*, const __half*, size_t, size_t, int, const FTile*, const float*, int, float*, int, int,
+                                      const uint8_t* const*, dim3, cudaStream_t) {}
+inline void ink2_launch_fp4_gemm5_dp4a(const uint8_t*, size_t, int, int, const FTile*, const float*, int, float*, int, int,
+                                       const uint8_t* const*, dim3, cudaStream_t) {}
+#endif
+
 constexpr int F4N2 = 128;   // p3e: 128 tokens a tile, 8 rows x 8 tokens a thread
 template <bool PLANAR>
 __global__ void __launch_bounds__(256) k_fp4_gemm2(const uint8_t* __restrict__ W, size_t estride, int rows, int cols, const int* offs,

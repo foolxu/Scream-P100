@@ -18,6 +18,8 @@ node and bridge) asks: /health (loaded: false while the engine loads), /props, /
   by the tool's schema). <|eot|> or <|end_of_text|> ends the turn.
 - Effort: reasoning_effort or chat_template_kwargs.reasoning_effort; none / minimal / low -> low, medium -> medium, high -> high,
   xhigh / max -> xhigh; none given: MG_EFFORT (high; the template's own default is xhigh).
+- Date: chat_template_kwargs.current_date, else MG_CURRENT_DATE (YYYY-MM-DD) for the whole server; none given: the template's
+  strftime_now (today's local date, re-stamped on every render).
 - Sampling: the request's temperature, top_p, top_k, min_p, penalties and seed; none given: the GGUF's (temperature 1.0, top_p 0.95,
   top_k 64; MG_TEMP, MG_TOP_P, MG_TOP_K).
 - One generation at a time; the others wait (SSE comments while they do). A client that leaves stops its generation.
@@ -58,6 +60,15 @@ ap.add_argument("--mmproj", default="", help="the model's vision projector (mmpr
 ap.add_argument("--vis", default="", help="mg_vis (default: beside this server; mg_vis-gpu with --vis-gpu)")
 ap.add_argument("--vis-gpu", action="store_true", default=os.environ.get("MG_VIS_GPU", "").lower() in ("1", "true", "yes", "on"),
                 help="encode pictures on a third GPU (CUDA device 2) with mg_vis-gpu (CUDA sm_60 build, CUDA_VISIBLE_DEVICES=2); default: CPU mg_vis")
+ap.add_argument("--vis-gpu-borrow", type=int, default=int(os.environ.get("MG_VIS_GPU_BORROW", "-1")),
+                help="encode pictures with mg_vis-gpu on this card of the engine itself (27 Dec 2026): the engine lends the K/V past the "
+                     "conversation for the encode (VRAM <mib> gpu=N; the engine needs MG_VRAM_ELASTIC=1) and takes it back after; "
+                     "the CPU encoder when it cannot. -1: off")
+ap.add_argument("--vis-gpu-mib", type=int, default=int(os.environ.get("MG_VIS_GPU_MIB", "2560")),
+                help="MiB free that --vis-gpu-borrow asks the engine for (the projector, its work buffers and a CUDA context)")
+ap.add_argument("--vis-pin", action="store_true", default=os.environ.get("MG_VIS_PIN", "").lower() in ("1", "true", "yes", "on"),
+                help="keep the projector file (--mmproj) locked in RAM (mlock), so every encoder start reads its weights from memory instead of "
+                     "the disk; costs the file's size in locked RAM (1.7 GB for Glimmer's). Off: the page cache may drop it between pictures")
 ap.add_argument("--vis-threads", type=int, default=int(os.environ.get("MG_VIS_THREADS", "14")))
 ap.add_argument("--vis-max-tokens", type=int, default=int(os.environ.get("MG_VIS_MAX_TOKENS", "1024")),
                 help="a picture's most encoder rows (a bigger one is scaled down: the CPU encode takes about 112 ms a row)")
@@ -72,6 +83,7 @@ EOS, T_EOM, T_EOT, T_START, T_MESSAGE = 200001, 200007, 200008, 200022, 200023
 EFFORT = {"none": "low", "off": "low", "minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh",
           "max": "xhigh", "maximum": "xhigh"}
 EFFORT_DEFAULT = os.environ.get("MG_EFFORT", "high")
+CURRENT_DATE_DEFAULT = os.environ.get("MG_CURRENT_DATE", "")
 TEMP_DEFAULT = float(os.environ.get("MG_TEMP", "1.0"))
 TOP_P_DEFAULT = float(os.environ.get("MG_TOP_P", "0.95"))
 TOP_K_DEFAULT = int(os.environ.get("MG_TOP_K", "64"))
@@ -181,14 +193,23 @@ def effort_of(body):
     return EFFORT.get(str(v).lower(), EFFORT_DEFAULT) if v is not None else EFFORT.get(EFFORT_DEFAULT, "high")
 
 
-def render(messages, tools, effort, bos="", response_format=None):
+def date_of(body):
+    v = (body.get("chat_template_kwargs") or {}).get("current_date")
+    return v if isinstance(v, str) and v.strip() else None
+
+
+def render(messages, tools, effort, bos="", response_format=None, current_date=None):
     tl = []
     for t in tools or []:
         if isinstance(t, dict) and t.get("type", "function") == "function":
             fn = t.get("function", t)
             tl.append({"type": "function", "function": {"name": fn.get("name"), "description": fn.get("description") or "",
                                                          "parameters": fn.get("parameters") or {}}})
+    if current_date is None:
+        current_date = CURRENT_DATE_DEFAULT
     kw = {"response_format": response_format} if isinstance(response_format, dict) else {}
+    if isinstance(current_date, str) and current_date.strip():
+        kw["current_date"] = current_date.strip()
     return TMPL.render(messages=clean_messages(messages), tools=tl or None, reasoning_effort=effort, bos_token=bos,
                        add_generation_prompt=True, **kw)
 
@@ -290,6 +311,33 @@ def take_images(messages):
     return out, pics
 
 
+def pin_in_ram(path):
+    """--vis-pin: the file copied into locked anonymous memory (memfd + mlock), so every encoder start reads it at RAM speed. A model
+    folder on a FUSE share (Unraid's /mnt/user) reads at ~1.4 GB/s even from its cache: 1.4 s of the encoder's 2.1 s start for Glimmer's
+    1.7 GB projector. -> (the path the encoder opens, seconds it took). The copy stays for the server's life (PIN keeps it)."""
+    import ctypes, mmap
+    t0 = time.monotonic()
+    size = os.path.getsize(path)
+    fd = os.memfd_create("mg-vis-" + os.path.basename(path), 0)
+    with open(path, "rb") as src:
+        while True:
+            b = src.read(64 << 20)
+            if not b:
+                break
+            os.write(fd, b)
+    mm = mmap.mmap(fd, size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+    view = ctypes.c_char.from_buffer(mm)
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    libc.mlock.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    if libc.mlock(ctypes.addressof(view), size) != 0:
+        raise OSError(ctypes.get_errno(), f"mlock {size >> 20} MiB (RLIMIT_MEMLOCK?)")
+    PIN.append((fd, mm, view))
+    return f"/proc/{os.getpid()}/fd/{fd}", time.monotonic() - t0
+
+
+PIN = []   # --vis-pin's memfd, mapping and view: kept for the server's life
+
+
 class Vis:
     """mg_vis (the picture encoder), kept up; a picture's rows cached by its bytes' hash (a conversation's next turn
     sends the same picture again: no second encode). CPU mg_vis by default; --vis-gpu uses mg_vis-gpu on a third GPU (CUDA device 2)."""
@@ -305,8 +353,9 @@ class Vis:
         # encode (26 Dec: 76th picture, froze in mtmd_encode_chunk) must not
         # wedge the request forever -- see _line/_drop below.
         self.timeout = float(os.environ.get("MG_VIS_TIMEOUT", "30" if A.vis_gpu else "300"))
+        self.mmproj = A.mmproj   # --vis-pin: the copy in locked RAM
 
-    def _line(self, timeout):
+    def _line(self, timeout, p=None):
         # One line from the encoder, or None on timeout/EOF. Raw-fd read:
         # a select() timeout on the buffered stdout would strand bytes
         # already pulled into Python's buffer.
@@ -316,10 +365,11 @@ class Vis:
             left = end - time.monotonic()
             if left <= 0:
                 return None
-            if not select.select([self.p.stdout], [], [], left)[0]:
+            src = p or self.p
+            if not select.select([src.stdout], [], [], left)[0]:
                 return None
             try:
-                chunk = os.read(self.p.stdout.fileno(), 4096)
+                chunk = os.read(src.stdout.fileno(), 4096)
             except OSError:
                 return None
             if not chunk:
@@ -340,6 +390,96 @@ class Vis:
                     pass
             self.p = None
 
+    def _engine_vram(self, line):
+        # one VRAM line to the engine and its answer (the caller holds LOCK, so no request reads the engine's lines meanwhile)
+        ENGINE.send(line)
+        end = time.monotonic() + 120
+        while time.monotonic() < end:
+            ans = ENGINE.line(1.0)
+            if ans is None:
+                continue
+            if ans.startswith("VRAM ") or ans.startswith("ERR "):
+                return ans
+            print(f"mg_server: a stray engine line before the VRAM answer: {ans[:80]}", file=sys.stderr, flush=True)
+        return None
+
+    def _borrowed(self, jobs):
+        # --vis-gpu-borrow N: the engine lends VRAM on card N once, one mg_vis-gpu runs there for all of `jobs` ([(rows, pic)]: a turn's
+        # new pictures) and ends, the engine takes the VRAM back. Under LOCK, so the engine is between requests all the while.
+        # -> each job's answer words (None for a picture the encoder failed); raises if the lending or the encoder's start fails (CPU then)
+        card, exe = A.vis_gpu_borrow, os.path.join(os.path.dirname(os.path.abspath(__file__)), "mg_vis-gpu")
+        if not LOCK.acquire(timeout=QUEUE_SECONDS):
+            raise RuntimeError("timed out waiting for the engine")
+        t0 = time.monotonic()
+        try:
+            ans = self._engine_vram(f"VRAM {A.vis_gpu_mib} gpu={card}")
+            if not ans or not ans.startswith("VRAM ok"):
+                raise RuntimeError(f"the engine did not lend VRAM: {ans}")
+            t_lend = time.monotonic() - t0
+            p = subprocess.Popen([exe, "--model", A.model, "--mmproj", self.mmproj, "--threads", str(A.vis_threads),
+                                  "--max-tokens", str(A.vis_max_tokens), "--gpu"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 env=dict(os.environ, CUDA_VISIBLE_DEVICES=str(card)))
+            out = []
+            try:
+                if self._line(120, p) != b"ready":
+                    raise RuntimeError("mg_vis-gpu did not start")
+                for rows, pic in jobs:
+                    p.stdin.write(f"{rows}\t{pic}\n".encode())
+                    p.stdin.flush()
+                    line = self._line(60, p)
+                    if line is None:   # a hung encode: the rest go to the CPU
+                        out += [None] * (len(jobs) - len(out))
+                        break
+                    out.append(line.decode("utf-8", "replace").split())
+            finally:
+                try:
+                    p.stdin.close()
+                    p.terminate()
+                    p.wait(timeout=10)
+                except Exception:
+                    p.kill()
+            print(f"mg_server: {len(jobs)} picture(s) on card {card}: VRAM lent in {t_lend:.1f} s ({ans[8:]}), encoder start + encode "
+                  f"{time.monotonic() - t0 - t_lend:.1f} s", file=sys.stderr, flush=True)
+            return out
+        finally:
+            back = self._engine_vram("VRAM 0")
+            if not back or not back.startswith("VRAM ok"):
+                print(f"mg_server: taking VRAM back: {back} (the engine takes it back before the next request itself)", file=sys.stderr, flush=True)
+            LOCK.release()
+
+    def encode_many(self, datas):
+        """A turn's pictures in order -> [(sha, entry)]. With --vis-gpu-borrow the ones not cached are encoded together: one lending,
+        one encoder start; any that fail there go through encode() (the CPU encoder)."""
+        if A.vis_gpu_borrow >= 0:
+            with self.lock:
+                todo = {}
+                for d in datas:
+                    sha = hashlib.sha256(d).hexdigest()
+                    if sha not in self.cache and sha not in todo:
+                        todo[sha] = d
+                if todo:
+                    jobs = []
+                    for sha, d in todo.items():
+                        pic, rows = os.path.join(self.dir, sha + ".img"), os.path.join(self.dir, sha + ".sve")
+                        with open(pic, "wb") as f:
+                            f.write(_as_stb_friendly(d))
+                        jobs.append((sha, rows, pic))
+                    try:
+                        for (sha, rows, pic), ans in zip(jobs, self._borrowed([(r, pc) for _, r, pc in jobs])):
+                            if ans and ans[0] == "ok":
+                                self._keep(sha, rows, ans)
+                            else:
+                                print(f"mg_server: a picture on card {A.vis_gpu_borrow} failed ({' '.join((ans or ['no answer'])[:8])}); the CPU encoder "
+                                      "takes it", file=sys.stderr, flush=True)
+                    except Exception as ex:
+                        print(f"mg_server: pictures on card {A.vis_gpu_borrow} failed ({ex}); the CPU encoder takes them", file=sys.stderr, flush=True)
+                    for _, _, pic in jobs:
+                        try:
+                            os.unlink(pic)
+                        except OSError:
+                            pass
+        return [self.encode(d) for d in datas]   # the ones just encoded come from the cache
+
     def encode(self, data):
         sha = hashlib.sha256(data).hexdigest()
         with self.lock:
@@ -347,7 +487,7 @@ class Vis:
                 self.cache[sha] = self.cache.pop(sha)
                 return sha, self.cache[sha]
             if self.p is None or self.p.poll() is not None:
-                cmd = [self.exe, "--model", A.model, "--mmproj", A.mmproj, "--threads", str(A.vis_threads),
+                cmd = [self.exe, "--model", A.model, "--mmproj", self.mmproj, "--threads", str(A.vis_threads),
                        "--max-tokens", str(A.vis_max_tokens)]
                 if A.vis_gpu:
                     cmd.append("--gpu")
@@ -375,18 +515,21 @@ class Vis:
             os.unlink(pic)
             if not ans or ans[0] != "ok":
                 raise RuntimeError("mg_vis: " + " ".join(ans[1:12]))
-            # ok N MS NPRE PRE... POST... : the tokens mtmd puts before and after the picture
-            npre = int(ans[3])
-            ent = (rows, int(ans[1]), [int(x) for x in ans[4:4 + npre]], [int(x) for x in ans[4 + npre:]])
-            print(f"mg_server: a picture, {ent[1]} rows in {ans[2]} ms", file=sys.stderr, flush=True)
-            self.cache[sha] = ent
-            while len(self.cache) > 32:
-                old = next(iter(self.cache))
-                try:
-                    os.unlink(self.cache.pop(old)[0])
-                except OSError:
-                    pass
-            return sha, ent
+            return sha, self._keep(sha, rows, ans)
+
+    def _keep(self, sha, rows, ans):
+        # ok N MS NPRE PRE... POST... : the tokens mtmd puts before and after the picture
+        npre = int(ans[3])
+        ent = (rows, int(ans[1]), [int(x) for x in ans[4:4 + npre]], [int(x) for x in ans[4 + npre:]])
+        print(f"mg_server: a picture, {ent[1]} rows in {ans[2]} ms", file=sys.stderr, flush=True)
+        self.cache[sha] = ent
+        while len(self.cache) > 32:
+            old = next(iter(self.cache))
+            try:
+                os.unlink(self.cache.pop(old)[0])
+            except OSError:
+                pass
+        return ent
 
 
 VIS = None
@@ -401,12 +544,13 @@ def prompt_ids(text, pics):
         raise ValueError("this server was started without --mmproj: no pictures")
     pieces = IMG_RE.split(text)
     ids, files, keys = [], [], []
+    enc = iter(VIS.encode_many([pics[int(pieces[j])] for j in range(1, len(pieces), 2)]))   # all of them first: one lending for a turn's pictures
     for j, piece in enumerate(pieces):
         if j % 2 == 0:
             if piece or j == 0:
                 ids += TOK.ids(piece, j == 0)
         else:
-            sha, (rows, n, pre, post) = VIS.encode(pics[int(piece)])
+            sha, (rows, n, pre, post) = next(enc)
             ids += pre + [IMG_PAD] * n + post
             files.append(rows)
             keys.append(sha[:16])
@@ -906,7 +1050,7 @@ class H(BaseHTTPRequestHandler):
             if path == "/tokenize":
                 return self._send(200, {"tokens": TOK.ids(body.get("content") or "", bool(body.get("add_special")))})
             if path == "/apply-template":
-                return self._send(200, {"prompt": render(body.get("messages") or [], body.get("tools"), effort_of(body), "<|begin_of_text|>", body.get("response_format"))})
+                return self._send(200, {"prompt": render(body.get("messages") or [], body.get("tools"), effort_of(body), "<|begin_of_text|>", body.get("response_format"), date_of(body))})
         except Exception as ex:
             return self._send(500, {"error": {"message": str(ex)}})
         if path in ("/v1/chat/completions", "/chat/completions"):
@@ -920,7 +1064,7 @@ class H(BaseHTTPRequestHandler):
         try:
             tools = body.get("tools") if body.get("tool_choice") != "none" else None
             msgs, pics = take_images(body.get("messages") or [])
-            ids, emb, keys = prompt_ids(render(msgs, tools, effort_of(body), "", body.get("response_format")), pics)
+            ids, emb, keys = prompt_ids(render(msgs, tools, effort_of(body), "", body.get("response_format"), date_of(body)), pics)
         except jinja2.exceptions.TemplateError as ex:
             return self._send(400, {"error": {"message": f"chat template: {ex}"}})
         except ValueError as ex:
@@ -1102,6 +1246,14 @@ if __name__ == "__main__":
     ENGINE = Engine()
     if A.mmproj:
         VIS = Vis()   # the picture encoder, kept up beside the engine (its first encode starts it)
+        if A.vis_pin:
+            try:
+                pinned, secs = pin_in_ram(A.mmproj)
+                print(f"mg_server: --vis-pin: {os.path.getsize(A.mmproj) / 1e9:.2f} GB of {os.path.basename(A.mmproj)} copied into locked RAM "
+                      f"in {secs:.1f} s ({pinned})", file=sys.stderr, flush=True)
+                VIS.mmproj = pinned
+            except OSError as ex:
+                print(f"mg_server: --vis-pin failed ({ex}); the encoder reads the projector from its file", file=sys.stderr, flush=True)
     threading.Thread(target=lambda: TOK.ids("", False), daemon=True).start()   # the tokenizer up before the first request
     if not A.no_webui:  # the Speed graphs' 1 s history, as in Strata's telemetry; --no-webui turns the whole monitor off
         threading.Thread(target=_monitor_loop, daemon=True).start()

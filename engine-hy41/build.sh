@@ -1,23 +1,41 @@
 #!/bin/bash
-# build.sh [OUT]: build engine-hy41 (Hy4.1 flash on two P100) with nvcc. ARCH=sm_75 for tests on another card. No build under 12 GiB free RAM.
+# build.sh [--p5000] [OUT]: build engine-hy41 (Hy4.1 flash on two P100, or on two Quadro P5000 with --p5000) with nvcc.
+# ARCH=sm_75 for tests on another card. No build under 12 GiB free RAM.
+# --p5000: sm_61 with -DHY41_P5000=1 (f32 prompt/expert paths), default output build-p5000/hy41, no sassfix.
 # The sm_60 build runs engine-mg/tools/sassfix.py between ptxas and fatbinary: it takes the register bank conflicts out of the reading path's FP16
 # products (the same instructions, other register numbers; read back and compared), so the results keep every bit. Some minutes more the first
 # time (the plans are kept in ~/.cache/sassfix). HY41_SASSFIX=0, or no python3: plain nvcc.
 # MAIN=bench/mb_pf.cu builds that file alone (a benchmark).
 set -u
 D=$(cd "$(dirname "$0")" && pwd)
-OUT=${1:-$D/hy41}; MAIN=${MAIN:-src/hy41.cu}
+P5000=0
+if [ "${1:-}" = "--p5000" ]; then P5000=1; shift; fi
+if [ "$P5000" = 1 ]; then OUT=${1:-$D/build-p5000/hy41}; else OUT=${1:-$D/hy41}; fi
+MAIN=${MAIN:-src/hy41.cu}
 ARCH=${ARCH:-sm_60}
+P5000_DEF=
+if [ "$P5000" = 1 ]; then
+  case "$ARCH" in sm_60|sm_61) ARCH=sm_61 ;; *) echo "build: ARCH=$ARCH: --p5000 builds sm_61"; exit 1 ;; esac
+  P5000_DEF=-DHY41_P5000=1
+fi
+mkdir -p "$(dirname "$OUT")"
 [ "$(awk '/^MemAvailable:/{print int($2/1048576)}' /proc/meminfo)" -lt "${MIN_GIB:-12}" ] && { echo "build: too little free RAM"; exit 1; }
 CXX=${CXX:-g++-13}; PY=${PY:-python3}
 FIX=${SASSFIX:-$D/../engine-mg/tools/sassfix.py}
 if [ "$ARCH" != sm_60 ] || [ "${HY41_SASSFIX:-1}" = 0 ] || [ ! -f "$FIX" ] || ! command -v "$PY" > /dev/null; then FIX=; fi
 W=$(mktemp -d "${TMPDIR:-/tmp}/hy41build.XXXXXX"); trap 'rm -rf "$W"' EXIT
-F="-O3 -std=c++17 -arch=$ARCH -ccbin $CXX -diag-suppress 177 -lineinfo ${NVFLAGS:-}"
+F="-O3 -std=c++17 -arch=$ARCH $P5000_DEF -ccbin $CXX -diag-suppress 177 -lineinfo ${NVFLAGS:-}"
 O=
 if [ "$MAIN" = src/hy41.cu ]; then
-  # the processor's experts need AVX-512 code; whether the machine has it is checked when the engine starts
-  "$CXX" -O3 -std=c++17 -Wall ${CPUFLAGS:--mavx512f -mavx512bw -mavx512dq -mavx512vl -mfma -mf16c -mbmi2 -mprefer-vector-width=256} -c "$D/src/hy41_cpu.cpp" -o "$W/cpu.o" & P1=$!
+  if [ "$P5000" = 1 ]; then
+    # the P5000 build runs on processors without AVX-512: the same CPU experts with AVX2/FMA/F16C (checked when the engine starts)
+    "$CXX" -O3 -std=c++17 -Wall ${CPUFLAGS:--mavx2 -mfma -mf16c -mbmi2} -c "$D/src/hy41_cpu_avx2.cpp" -o "$W/cpu.o" & P1=$!
+  else
+    # the processor's experts: AVX-512 code, or AVX2 on a machine without it (AVX2=1 / AVX2=0: a build for another machine). The engine checks at the start
+    if [ -z "${AVX2:-}" ]; then AVX2=0; for f in avx512f avx512bw avx512dq avx512vl; do grep -qw "$f" /proc/cpuinfo || AVX2=1; done; fi
+    [ "$AVX2" = 1 ] && CF="-mavx2 -mfma -mf16c -mbmi2" || CF="-mavx512f -mavx512bw -mavx512dq -mavx512vl -mfma -mf16c -mbmi2 -mprefer-vector-width=256"
+    "$CXX" -O3 -std=c++17 -Wall ${CPUFLAGS:-$CF} -c "$D/src/hy41_cpu.cpp" -o "$W/cpu.o" & P1=$!
+  fi
   "$CXX" -O2 -std=c++17 -c "$D/src/gguf_min.cpp" -o "$W/gguf.o" & P2=$!
   "$CXX" -O2 -std=c++17 -c "$D/src/q4e_serve.cpp" -o "$W/serve.o" & P3=$!
   O="$W/cpu.o $W/gguf.o $W/serve.o"

@@ -13,8 +13,7 @@
 # engine and 3-5 for the llama.cpp part. A build from before pictures (no libmtmd yet) gets only the missing part.
 set -euo pipefail
 cd "$(dirname "$0")"
-H=$(pwd); B=$H/build; mkdir -p "$B"
-
+H=$(pwd)
 MODE=${1:-}
 case "$MODE" in
   "") ;;
@@ -22,7 +21,15 @@ case "$MODE" in
   *) echo "build.sh: unknown option '$MODE' (the only one is --p5000)" >&2; exit 1 ;;
 esac
 ARCH=sm_60
-[ "$MODE" = --p5000 ] && ARCH=sm_61
+P5000_DEF=()
+if [ "$MODE" = --p5000 ]; then
+  ARCH=sm_61
+  P5000_DEF=(-DINK2_P5000=1)
+  B=$H/build-p5000
+else
+  B=$H/build
+fi
+mkdir -p "$B"
 
 # --- toolchain: CUDA 12.x (CUDA 13 dropped Pascal), a host compiler it accepts
 if [ -n "${CUDA:-}" ]; then
@@ -62,14 +69,17 @@ else
   [ -n "${HOST_CXX:-}" ] || { echo "build.sh: no host C++ compiler CUDA $CUDA_VER accepts (gcc $gcc_max at most)" >&2; exit 1; }
 fi
 echo "== ink2_v1 (nvcc $ARCH, host compiler $HOST_CXX)"
-(cd src && "$NVCC" -O2 -std=c++17 -arch=$ARCH -ccbin "$HOST_CXX" -o "$B/ink2_v1" ink2_v1.cu gguf_min.cpp -lcublas)
+(cd src && "$NVCC" -O2 -std=c++17 -arch=$ARCH "${P5000_DEF[@]}" -ccbin "$HOST_CXX" -o "$B/ink2_v1" ink2_v1.cu gguf_min.cpp -lcublas)
 echo "== ink2_1c (one card, nvcc $ARCH, host compiler $HOST_CXX)"
-(cd src && "$NVCC" -O2 -std=c++17 -arch=$ARCH -ccbin "$HOST_CXX" -DINK2_NC=1 -DINK2_RING=2048 -o "$B/ink2_1c" ink2_v1.cu gguf_min.cpp -lcublas)
+(cd src && "$NVCC" -O2 -std=c++17 -arch=$ARCH "${P5000_DEF[@]}" -ccbin "$HOST_CXX" -DINK2_NC=1 -DINK2_RING=2048 -o "$B/ink2_1c" ink2_v1.cu gguf_min.cpp -lcublas)
 echo "== ink2_tpb (several conversations at once: slots and batches, nvcc $ARCH, host compiler $HOST_CXX)"
-(cd src-tpb && "$NVCC" -O2 -std=c++17 -arch=$ARCH -ccbin "$HOST_CXX" -I../src -o "$B/ink2_tpb" ink2_tpb.cu ../src/gguf_min.cpp -lcublas -lpthread)
+(cd src-tpb && "$NVCC" -O2 -std=c++17 -arch=$ARCH "${P5000_DEF[@]}" -ccbin "$HOST_CXX" -I../src -o "$B/ink2_tpb" ink2_tpb.cu ../src/gguf_min.cpp -lcublas -lpthread)
 echo "== ink2_pp (several conversations at once: a pipeline over the two cards, nvcc $ARCH, host compiler $HOST_CXX)"
-(cd src-pp && "$NVCC" -O2 -std=c++17 -arch=$ARCH -ccbin "$HOST_CXX" -DINK2_RING=2048 -I../src -o "$B/ink2_pp" ink2_pp.cu ../src/gguf_min.cpp   -lcublas -lpthread)
+(cd src-pp && "$NVCC" -O2 -std=c++17 -arch=$ARCH "${P5000_DEF[@]}" -ccbin "$HOST_CXX" -DINK2_RING=2048 -I../src -o "$B/ink2_pp" ink2_pp.cu ../src/gguf_min.cpp   -lcublas -lpthread)
 LC=690b87d; LB=$B/llama.cpp
+if [ ! -f "$LB/CMakeLists.txt" ] && [ "$MODE" = --p5000 ] && [ -d "$H/build/llama.cpp" ]; then
+  ln -s "$H/build/llama.cpp" "$LB"   # CPU-only tokenizer/vision tools are shared with the default build
+fi
 if [ ! -f "$LB/CMakeLists.txt" ]; then
   echo "== llama.cpp $LC: sources"
   rm -rf "$LB"; mkdir -p "$LB"

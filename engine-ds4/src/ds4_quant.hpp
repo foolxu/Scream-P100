@@ -26,10 +26,15 @@
 
 namespace ds4 {
 using q4e::GTensor;
+#ifndef NCARD
+#define NCARD 2
+#endif
 #ifdef DS41
-constexpr int EN = 5120, EH = 1152;   // an expert's width, a card's half of its hidden units
+constexpr int EN = 5120, EH = 2304 / NCARD;   // an expert's width, a card's share of its hidden units
+static_assert(2304 % NCARD == 0, "2304 must divide NCARD");
 #else
-constexpr int EN = 4096, EH = 1024;
+constexpr int EN = 4096, EH = 2048 / NCARD;
+static_assert(2048 % NCARD == 0, "2048 must divide NCARD");
 #endif
 
 inline float h2f(uint16_t h) {

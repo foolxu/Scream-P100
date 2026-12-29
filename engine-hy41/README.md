@@ -5,10 +5,11 @@ Our own CUDA engine for Tencent's **Hy4.1 flash** on two 16 GB P100s: 220B param
 of them in VRAM, and the processors compute what is missing. Contexts of up to 512k, thinking,
 tool calls and pictures.
 
-Written from scratch with what engine-m5n (Mistral 5 Nano) and engine-ds4 (DeepSeek V4) taught us. New on GitHub since 24 December 2026; it replaces our November test build
+Written from scratch with what engine-m5n (Mistral 5 Nano) and engine-ds4 (DeepSeek V4) taught us. Our server talks to the engine over
+[Strata](https://github.com/Niko1221/Strata)'s line protocol. New on GitHub since 24 December 2026; it replaces our November test build
 for the older Hy4 flash.
 
-> ⚠️ **Test build, measured on one machine only.** Nobody else has run it yet. Reports are welcome in the
+> ⚠️ **Test build, measured by us on one machine only.** One report came from [another](#another-machine). More are welcome in the
 > [issues](https://github.com/Megla123/Scream-P100/issues): your cards, CPU and RAM, the engine's first lines and its tok/s.
 
 ![New on GitHub: Hy4.1 flash 220B on two Tesla P100: 47 tok/s writing code, 779 reading 16k tokens, 512k of context, a 1600 x 900 picture in 1.2 s](../docs/hy41-1225.jpg)
@@ -80,15 +81,59 @@ serve/run_server.sh --port 8080 -c 64k --model /data/hy41
 The server speaks the model's own template: thinking (`reasoning_effort`: `none` turns it off), tool calls, pictures (`image_url` parts with `data:` URLs), streaming, the
 usual sampling fields. It has no password: `--host` opens it to a network, so do that only on one you trust.
 
+## Quadro P5000 (sm_61)
+
+`bash build.sh --p5000` builds the P5000 engine (sm_61, `-DHY41_P5000=1`) in `build-p5000/hy41`; the default sm_60 build,
+its output name and its P100 bits are unchanged. `--p5000` skips the sm_60 sassfix step (the shared `sassfix.py` default
+and its sm_60 behavior are unchanged). New code is behind `#if HY41_P5000` (default 0); there is no runtime DP4A switch
+and no activation quantization. The prompt/expert kernels (`k_gm`, `k_ex`, `k_gm8`, `k_ex8`, `k_band_s`/`k_band_v`,
+`k_att_v`/`k_att_s`, `k_mh`, `k_mp`, `word_dot`/`strip_dot` and the drafter) widen FP16 weights and activations to f32
+shared tiles once per step and sum with `fmaf`; decode `mv1_rows` was already f32. Kernel benches on the P5000 validate
+the new paths: `mb_pf` dense ~3.2-3.7 TFLOPS and experts ~3.5-5.6 TFLOPS with relative error ~1.5e-4-4e-4; `mb_av`
+~3.7-5.5 TFLOPS, relative error ~2.1e-4; `mb_band` scores/weights/out relative error 2.8e-7/2.1e-4/2.0e-4 (P100 build
+1.7e-3/2.3e-4/1.1e-3); `mb_mv` k_mh gate T=8 dropped from ~772 us to 242-247 us on the P5000 and matches the f32 k_mv1
+within bench tolerance; `mb_p12` all shapes 0 wrong. Both P5000 and sm_60 builds compile. The P5000 build compiles the
+CPU expert kernels from `src/hy41_cpu_avx2.cpp` (AVX2/FMA/F16C, the same int4/int8 products, f32 accumulation and expert
+layout) instead of the AVX-512 `src/hy41_cpu.cpp`, so it starts on processors without AVX-512; the default sm_60 build
+still uses `hy41_cpu.cpp` and requires AVX-512 at run time. This host's page-lock limit is 200 GiB (`ulimit -Sl`/`-Hl`),
+enough for the 77 GB expert buffer.
+
+**Real Hy4.1 model.** The official 128 INT4 shards in `models/hy41` plus the 35.6 GB Engram GGUF
+(`Hy4.1-flash-Q4_K_M-00002-of-00002.gguf`) loaded on the P5000 build: 42 layers, 4.94 GiB each on the cards, 5728
+expert halves of 20992 in VRAM a card, 77 GB of experts in RAM (load ~8.6 min from this HDD). Because this host's CPU
+has no AVX-512, the sm_60 reference was a temporary local binary built with the AVX2 CPU object (not a committed build
+or default change); both ran the same three-run recipe sequentially:
+
+| Test | P5000 (sm_61) | sm_60+AVX2 | |
+|---|---:|---:|---|
+| 14 tokens, `chunk=32` | 0.521 s, 26.8 tok/s | 5.887 s, 2.4 tok/s | |
+| the same as windows of 1 | 81.5 ms/window | 468.1 ms/window | |
+| 512 tokens, `chunk=512` | 1.793 s, 285.5 tok/s | 62.135 s, 8.2 tok/s | |
+| the same as windows of 1 | 4.39 ms/window | 122.25 ms/window | |
+| 16 greedy tokens (`win=4 gen=16 --draft`) | 31.58 tok/s | 4.44 tok/s | identical 16 ids |
+
+The P5000 512-token chunk is ~35x faster and the drafted generation ~7x faster; both builds gave the same `ids:` line
+(`15434 259 4153 ...`), the same draft acceptance (4/4, 3/4, 1/2, 1/1, 1/1, 1/1) and the same "best 6 of 13" next-token
+count in windows of 4. Dumped against the sm_60 reference over the 14-token prompt: `attn_out` relative error 2.3e-3
+(layer 1) to 7.5e-2 (layer 39), mean 2.5e-2; `l_out` 2.9e-3 (layer 0) to 6.4e-2 (layer 41), mean 2.9e-2; logits KL
+mean 3.56e-3, worst 2.23e-2, same top-1 at 13 of 14 positions (the difference at position 3 is a near tie, 0.07 logit
+gap in the reference). The P100 (sm_60) build is unchanged.
+
 ## What it needs
 - **Two Tesla P100 16 GB**, both free, on PCIe 3.0 x16 for these speeds. Card to card (P2P) is tried first, host memory is the fallback.
 - **96 GB of RAM.** 77 GB of it is page-locked for the experts, and 8.9 GB for a quarter of the Engram table (below) if 4 GB stay free then. The picture encoder takes
   0.93 GB more.
-- **A CPU with AVX-512** (F, BW, DQ, VL; no VNNI needed). The engine does not start without it. One processor or two: with two, each card's half of the experts
+- **A CPU with AVX-512** (F, BW, DQ, VL; no VNNI needed) **or AVX2** (with FMA, F16C and BMI2). `build.sh` picks the code for the machine it runs on; both give the same bits. The engine
+  does not start on a processor that lacks what it was built for. One processor or two: with two, each card's half of the experts
   (38 GB) belongs in the memory of that card's own processor. The engine clears its own files out of the page cache for it, and those of other
   models beside its folder (they stay there after such a model ran), and says when others are in the way.
 - Linux, CUDA 12.x (the last with Pascal), g++-13 (or `CXX=g++-14`), Python 3 with `jinja2` and `tokenizers` (`numpy` and `pillow` for pictures), 125 GB of disk. An SSD: a new text reads
   64 short rows a token from the Engram table.
+
+### Another machine
+**RTX 4070 12 GB + RTX 3060 12 GB** (dexmac221): `ARCH=sm_86 bash build.sh`. A Xeon E5-2673 v3 (12 cores, AVX2 but no AVX-512), 128 GB of DDR3, PCIe 3.0 x16 without P2P. With 16k of
+context, chunks of 4,096 and no drafts it wrote at **31.8 tok/s** (median of twelve replies of 250 tokens) and at 29.2 after a prompt of 3,733 tokens, which it read at **517 tok/s**.
+3,536 expert halves fit in VRAM there (17 %), and the processor needs 37 us for one from RAM.
 
 ### A longer context
 `-c` sets the limit when the server starts (`64k` is the default). The limit itself costs nothing: the rows take their VRAM from the expert slots only as the
@@ -121,6 +166,7 @@ conversation grows.
 | `HY41_P2P` / `HY41_P12` | 1 / 1 | 0: the exchange through host memory; 0: the BF16 matrices as FP16 instead of 12 bits |
 | `HY41_EFFORT`, `HY41_TEMP`, `HY41_TOP_P` | high, 0.9, 1.0 | the server's defaults, the model card's |
 | `HY41_SASSFIX` (build) | 1 | 0: plain nvcc |
+| `AVX2` (build) | as the machine is | 1: the processors' experts in AVX2, 0: in AVX-512; for a build that runs on another machine |
 
 The engine never touches a power limit unless `HY41_READ_POWER` is set.
 

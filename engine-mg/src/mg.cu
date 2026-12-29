@@ -39,6 +39,16 @@
 #include "mg_wattn.cuh"
 #include "q4e_serve.hpp"
 #include "mg_power.hpp"
+#include "elastic.hpp"   // engine/src/elastic.* (Megla's --vram-elastic for strata-split-2): VMM-backed regions lent and taken back in place
+
+#include <memory>
+#include <ctime>
+#include <cerrno>
+#include <dirent.h>   // the disk tier of parked conversations (mg_park.cuh, MG_PARK_DIR)
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <utime.h>
 
 namespace mg {
 
@@ -96,8 +106,13 @@ struct Layer {
 };
 constexpr int QKVG = 2 * QC + 2 * HD;   // a token's q | k | v | gate on a card
 constexpr int WMAX = WMAXB;                // the most tokens a window takes (a token and 7 drafts)
+// MG_VRAM_ELASTIC=1 (27 Dec 2026): the global layers' K and V come from CUDA's virtual memory API (fnx::ElasticRegion), so the
+// server's VRAM line can lend the part past the conversation to a picture encoder on a card for a moment and take it back at the same
+// addresses: no kernel sees a pointer change, and positions past the conversation are never read. Off: one cudaMalloc each, as before.
+static bool g_vram_el = false;
 struct Card {
     int c = 0;
+    std::vector<std::unique_ptr<fnx::ElasticRegion>> el;   // MG_VRAM_ELASTIC: the global layers' K and V regions
     cudaStream_t st{};
     std::vector<Layer> L;
     Mat out;
@@ -252,8 +267,16 @@ static void load_card(Model& M, int c) {
         L.kn = up_f32(K, t("attn_k_norm.weight"));
         L.swa = pat.empty() ? (il % 4 != 3) : pat[(size_t) il] != 0;
         L.cap = L.swa ? std::min(M.ctx, M.swa_window + M.tmax) : M.ctx;   // a ring on the window layers
-        L.K = (__half*) dalloc(K, (size_t) L.cap * HD * 2);
-        L.V = (__half*) dalloc(K, (size_t) L.cap * HD * 2);
+        if (g_vram_el && !L.swa) {
+            for (__half** p : {&L.K, &L.V}) {
+                K.el.push_back(std::make_unique<fnx::ElasticRegion>());
+                *p = (__half*) K.el.back()->alloc(c, (size_t) L.cap * HD * 2);
+                K.vram += (size_t) L.cap * HD * 2;
+            }
+        } else {
+            L.K = (__half*) dalloc(K, (size_t) L.cap * HD * 2);
+            L.V = (__half*) dalloc(K, (size_t) L.cap * HD * 2);
+        }
     }
     K.out = up_rows(K, g.t("output.weight"), (int64_t) VH * c, VH);
     K.onorm = up_f32(K, g.t("output_norm.weight"));
@@ -449,7 +472,12 @@ struct Engine {
     // round 3: DT 2, f16 products, on all five: 42.7 -> ~47 tok/s at 125 W (49.3 at 185 W); KL against
     // llama.cpp as f32 (0.00092 / 0.00090 on 18 tokens, 0.00305 / 0.00304 on 24, 0.00133 / 0.0013 3.6k deep), the same 128 + 128 + 64 tokens.
     // MG_DOT=1: the f32 dots (DT 1) with these tiles; the f32 tiles were 16,2 / 8,4 / 32,4 / 32,4 / 32,8
+    // sm_61 (MG_F32): GP104's f16 arithmetic runs at 1/64 of f32, so the defaults are those f32 tiles and dots (DT 1).
+#if MG_F32
+    MvCfg cq{16, 2, 1}, co{8, 4, 1}, cg{32, 4, 1}, cd{32, 4, 1}, ch{32, 8, 1};
+#else
     MvCfg cq{8, 4, 2}, co{16, 4, 2}, cg{32, 4, 2}, cd{16, 4, 2}, ch{8, 4, 2};
+#endif
     static void cfg_env(const char* k, MvCfg& c) {
         if (const char* v = env(k)) std::sscanf(v, "%d,%d,%d", &c.wpb, &c.rpw, &c.dt);
     }
@@ -664,7 +692,7 @@ struct Engine {
             else k_attn_part<1><<<dim3(S, 1), AT, 0, K.st>>>(K.qkvg, QKVG, 1, L.K, L.V, L.cap, pos0, window, S, scale, K.apart, dtok);
             k_attn_comb<<<dim3(1, QHC), HD, 0, K.st>>>(K.apart, S, K.qkvg, QKVG, K.o, nullptr);
         } else {
-            if (fa) {   // MG_FA (default 3): the FlashAttention-style f16 kernels, gate included
+            if (fa) {   // MG_FA (default 3; 0 on sm_61): the FlashAttention-style f16 kernels, gate included
                 fa_launch(fa, K.qkvg, QKVG, T, L.K, L.V, L.cap, pos0, window, scale, K.o16, K.st);
                 return;
             }
@@ -851,7 +879,14 @@ struct Engine {
     // MG_GRAPH=1: one token = one CUDA graph a card (captured at the first); off: no gain measured (20 Dec: 44.79 vs 44.74 tok/s)
     int graphs = env("MG_GRAPH") ? std::atoi(env("MG_GRAPH")) : 0;
     int ahg = env("MG_AHG") ? std::atoi(env("MG_AHG")) : 4;   // writing's attention: the 16 heads in 1, 2 or 4 groups of blocks (20 Dec evening, the same bits)
-    int fa = env("MG_FA") ? std::atoi(env("MG_FA")) : 3;   // reading's attention: 3 k_fa2 (fa_launch, 22 Dec), 1 k_fa (f16, 20 Dec), 0 k_attn_part<2> + k_attn_comb (f32)
+    // reading's attention: 3 k_fa2 (fa_launch, 22 Dec), 2 k_fa2 without the one-head blocks, 1 k_fa (f16, 20 Dec),
+    // 0 k_attn_part<2> + k_attn_comb (f32). On sm_61 the f16 kernels run at 1/64 rate, so the default there is 0;
+    // MG_FA=1 still selects k_fa for comparison.
+#if MG_F32
+    int fa = env("MG_FA") ? std::atoi(env("MG_FA")) : 0;
+#else
+    int fa = env("MG_FA") ? std::atoi(env("MG_FA")) : 3;
+#endif
     void forward(int c, int pos0, int T, int need = -1) {
         Card& K = M.cards[c];
         CK(cudaSetDevice(c));
@@ -964,6 +999,11 @@ static void load_all(Model& M) {
         emb_ram.assign(M.embd, M.embd + nb);
         M.embd = emb_ram.data();
     }
+    if (const char* v = std::getenv("MG_VRAM_ELASTIC"); v && *v && std::strcmp(v, "0")) {   // the global layers' K/V lendable (VRAM)
+        g_vram_el = true;
+        setenv("FNX_VRAM_CHUNK_MIB", std::getenv("FNX_VRAM_CHUNK_MIB") ? std::getenv("FNX_VRAM_CHUNK_MIB") : "2", 0);   // the P100's granularity
+        std::fprintf(stderr, "mg: MG_VRAM_ELASTIC: the global layers' K/V can be lent (VRAM <mib> gpu=N), %s MiB chunks\n", std::getenv("FNX_VRAM_CHUNK_MIB"));
+    }
     std::vector<std::thread> th;
     for (int c = 0; c < NC; ++c) th.emplace_back([&, c]() { load_card(M, c); });
     for (auto& t : th) t.join();
@@ -980,6 +1020,58 @@ static void load_all(Model& M) {
 // A new prompt goes on from the longest prefix it shares with the conversation: the global layers keep every
 // position, and the window layers' ring (window + chunk rows) still holds positions p - window .. p - 1 when nothing was
 // written more than chunk rows past p (a chat's next turn); further, from a snapshot (mg_park.cuh), or read again from 0.
+// VRAM [mib] [gpu=N] (MG_VRAM_ELASTIC): mib > 0: card N ends with at least mib MiB free, from the global layers' K/V past position keep
+// (every region the same tail, a chunk at a time from the end); mib <= 0: all of it back (zeroed). Between requests only: both cards idle.
+static bool g_lent = false;
+static std::string vram_lend(Model& M, long mib, int gpu, int keep) {
+    if (!g_vram_el) throw std::runtime_error("VRAM: the engine was started without MG_VRAM_ELASTIC=1");
+    for (int c = 0; c < NC; ++c) {
+        CK(cudaSetDevice(c));
+        CK(cudaDeviceSynchronize());
+    }
+    auto free_mib = [](int c) {
+        size_t f = 0, t = 0;
+        CK(cudaSetDevice(c));
+        CK(cudaMemGetInfo(&f, &t));
+        return (long) (f >> 20);
+    };
+    auto take_all = [&] {
+        size_t b = 0;
+        for (int c = 0; c < NC; ++c) {
+            CK(cudaSetDevice(c));
+            for (auto& r : M.cards[c].el) b += r->take();
+        }
+        g_lent = false;
+        return b;
+    };
+    if (mib <= 0) {
+        const size_t b = take_all();
+        return "VRAM ok lent=0 back=" + std::to_string(b >> 20) + " free=" + std::to_string(free_mib(0)) + "," + std::to_string(free_mib(1));
+    }
+    if (gpu < 0 || gpu >= NC) throw std::runtime_error("VRAM: gpu=" + std::to_string(gpu) + " is not a card of this engine");
+    Card& K = M.cards[gpu];
+    if (K.el.empty()) throw std::runtime_error("VRAM: no elastic regions on card " + std::to_string(gpu));
+    long fr = free_mib(gpu);
+    if (fr >= mib) return "VRAM ok gpu=" + std::to_string(gpu) + " free=" + std::to_string(fr) + " lent=0";
+    const size_t row = (size_t) HD * 2, ch = K.el[0]->chunk;
+    const int step = (int) std::max<size_t>(1, ch / row), cap = M.ctx;
+    CK(cudaSetDevice(gpu));
+    size_t lent = 0;
+    int p = cap - (cap % step);
+    while (fr < mib) {
+        p -= step;
+        if (p < keep) {
+            take_all();
+            throw std::runtime_error("VRAM: " + std::to_string(mib) + " MiB free on card " + std::to_string(gpu) + " needs K/V positions below " +
+                                     std::to_string(keep) + ", which the conversation still holds");
+        }
+        for (auto& r : K.el) lent += r->give((size_t) p * row, (size_t) cap * row);
+        fr = free_mib(gpu);
+    }
+    g_lent = lent > 0;
+    return "VRAM ok gpu=" + std::to_string(gpu) + " free=" + std::to_string(fr) + " lent=" + std::to_string(lent >> 20) + " from=" + std::to_string(p);
+}
+
 struct MgServe : q4e::ServeEngine {
     Model& M;
     Engine& E;
@@ -1001,20 +1093,42 @@ struct MgServe : q4e::ServeEngine {
         if (pk.budget == 0 || !g_il) return;
         const int here = snaps.empty() ? 0 : snaps.back().pos;   // what can go to RAM (a read that was cancelled leaves toks short of its prompt)
         const int same = common(toks, ids, n - 1);
-        int b = -1, bs = same + 255;
+        int b = -1, bs = same + 255, d = -1;   // b: a conversation in RAM, d: one on disk (MG_PARK_DIR), only when it shares more
         for (int i = 0; i < (int) pk.parked.size(); ++i) {
             const int s = common(pk.parked[(size_t) i].toks, ids, n - 1);
             if (s > bs) b = i, bs = s;
         }
+        for (int i = 0; i < (int) pk.disk.size(); ++i) {
+            const int s = common(pk.disk[(size_t) i].toks, ids, n - 1);
+            if (s > bs) d = i, b = -1, bs = s;
+        }
         if (here >= 1024 && same < here / 2) {
             if (b >= 0) pk.parked[(size_t) b].used = ++pk.clock_;
-            const std::vector<int> want = b >= 0 ? pk.parked[(size_t) b].toks : std::vector<int>();
+            if (d >= 0) pk.disk[(size_t) d].used = Parker::wall();   // (not the one the disk's limit lets go of)
+            const std::vector<int> want = b >= 0 ? pk.parked[(size_t) b].toks : d >= 0 ? pk.disk[(size_t) d].toks : std::vector<int>();
             pk.park(toks, here, snaps);
             if (b >= 0) {   // (parking may have dropped or moved it)
                 b = -1;
                 for (int i = 0; i < (int) pk.parked.size(); ++i)
                     if (pk.parked[(size_t) i].toks == want) b = i;
             }
+            if (d >= 0) {
+                d = -1;
+                for (int i = 0; i < (int) pk.disk.size(); ++i)
+                    if (pk.disk[(size_t) i].toks == want) d = i;
+            }
+        }
+        if (d >= 0) {
+            const double t0 = now_s();
+            for (auto& s : snaps) pk.drop(s);
+            snaps.clear(), nprompt = 0;
+            if (pk.from_disk((size_t) d, toks, snaps, hi)) {
+                std::fprintf(stderr, "mg serve: a conversation of %d tokens back from disk in %.1f s (%d shared)\n", (int) toks.size(), now_s() - t0, bs);
+            } else {   // the file did not check out: from an empty conversation, read again
+                toks.clear(), hi = 0;
+                if (dr) dr->rewound(0);
+            }
+            return;
         }
         if (b < 0) return;
         const double t0 = now_s();
@@ -1037,6 +1151,9 @@ struct MgServe : q4e::ServeEngine {
     int max_window() const override { return g_il ? WMAX : 1; }
     const std::vector<int>& tokens() const override { return toks; }
     std::string info() const override { return "model=muse-glimmer-1.5 engine_build=mg"; }
+    // the K/V past the conversation (and 4096 positions of margin) can be lent to a picture encoder on a card (MG_VRAM_ELASTIC)
+    std::string vram(long mib, int gpu) override { return vram_lend(M, mib, gpu, (int) std::max(toks.size(), (size_t) hi) + 4096); }
+    bool vram_lent() const override { return g_lent; }
     int nprompt = 0;
     // MG_LOG_TOKS=FILE (21 Dec, for the drafter's offline judge): every conversation as int32 n_prompt, n, ids
     void log_toks() {
@@ -1376,6 +1493,7 @@ static int serve_main(int argc, char** argv) {
     Engine* E = new Engine(*M);
     Drafter* dr = !a.mtp.empty() && a.mtp != "none" ? new Drafter(*M, *E, a.mtp) : nullptr;   // --mtp DFLASH.gguf --spec 7
     MgServe S(*M, *E, dr);
+    S.pk.disk_init(a.model, dr ? a.mtp : std::string());   // MG_PARK_DIR: the conversations a past engine parked on disk
     return q4e::serve(S, a);
 }
 

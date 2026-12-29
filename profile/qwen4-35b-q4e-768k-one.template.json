@@ -35,6 +35,7 @@
   "--vision"
  ],
  "env": {
+  "Q4E_SLOT_TIER": "auto",
   "Q4E_KV_KEEP_TIER_MIB": "1870",
   "Q4E_PF_CHUNK": "4096",
   "Q4E_KV_MIN_CACHE": "20480",

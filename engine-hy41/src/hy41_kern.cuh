@@ -6,6 +6,11 @@
 #include <cuda_runtime.h>
 #include "hy41_shapes.h"
 
+// Explicit guard for the Quadro P5000 (sm_61) paths added for that card only. The default (0) keeps the P100 (sm_60) kernels.
+#ifndef HY41_P5000
+#define HY41_P5000 0
+#endif
+
 __device__ __forceinline__ float warp_sum(float v) {
     for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
@@ -30,6 +35,50 @@ __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x
 __device__ __forceinline__ float bf2f(uint32_t u) { return __uint_as_float(u << 16); }
 __device__ __forceinline__ __half2 as_h2(uint32_t u) { return *(__half2*) &u; }
 __device__ __forceinline__ uint32_t h2_bits(__half2 h) { return *(uint32_t*) &h; }
+#if HY41_P5000
+__device__ __forceinline__ float2 h2f(uint32_t u) { return __half22float2(as_h2(u)); }
+// P5000 (GP104): HFMA2 runs at 1/64 of f32, so the remaining FP16-pair arithmetic is done in f32 and rounded back.
+__device__ __forceinline__ __half2 p5_hfma2(__half2 a, __half2 b, __half2 c) {
+    const float2 x = __half22float2(a), y = __half22float2(b), z = __half22float2(c);
+    return __floats2half2_rn(fmaf(x.x, y.x, z.x), fmaf(x.y, y.y, z.y));
+}
+__device__ __forceinline__ __half2 p5_hmul2(__half2 a, __half2 b) {
+    const float2 x = __half22float2(a), y = __half22float2(b);
+    return __floats2half2_rn(x.x * y.x, x.y * y.y);
+}
+__device__ __forceinline__ __half2 p5_hadd2(__half2 a, __half2 b) {
+    const float2 x = __half22float2(a), y = __half22float2(b);
+    return __floats2half2_rn(x.x + y.x, x.y + y.y);
+}
+__device__ __forceinline__ __half p5_hadd(__half a, __half b) { return __float2half_rn(__half2float(a) + __half2float(b)); }
+__device__ __forceinline__ float nibf(int q) { return (float) (q - 8); }
+__device__ __forceinline__ float word_dot_f(uint32_t w, const uint4 x, float a) {
+    const float2 x0 = h2f(x.x), x1 = h2f(x.y), x2 = h2f(x.z), x3 = h2f(x.w);
+    a = fmaf(nibf(w & 15), x0.x, a);
+    a = fmaf(nibf((w >> 16) & 15), x0.y, a);
+    a = fmaf(nibf((w >> 4) & 15), x1.x, a);
+    a = fmaf(nibf((w >> 20) & 15), x1.y, a);
+    a = fmaf(nibf((w >> 8) & 15), x2.x, a);
+    a = fmaf(nibf((w >> 24) & 15), x2.y, a);
+    a = fmaf(nibf((w >> 12) & 15), x3.x, a);
+    return fmaf(nibf((w >> 28) & 15), x3.y, a);
+}
+__device__ __forceinline__ float word_dot_f2(uint32_t w, const float* x) {
+    float a = fmaf(nibf(w & 15), x[0], 0.f);
+    a = fmaf(nibf((w >> 16) & 15), x[1], a);
+    a = fmaf(nibf((w >> 4) & 15), x[2], a);
+    a = fmaf(nibf((w >> 20) & 15), x[3], a);
+    a = fmaf(nibf((w >> 8) & 15), x[4], a);
+    a = fmaf(nibf((w >> 24) & 15), x[5], a);
+    a = fmaf(nibf((w >> 12) & 15), x[6], a);
+    return fmaf(nibf((w >> 28) & 15), x[7], a);
+}
+#else
+#define p5_hfma2 __hfma2
+#define p5_hmul2 __hmul2
+#define p5_hadd2 __hadd2
+#define p5_hadd __hadd
+#endif
 
 // ------------------------------------------------------------------ matrix x vectors, several matrices a launch
 // y[t][r] = W[r] . x[t] (+ y): FP16 rows with a power of two a row (from BF16: the row's largest weight goes to 0.5 .. 1, and what falls under FP16's
@@ -657,12 +706,12 @@ __global__ void __launch_bounds__(TW * TK) k_route_jobs(const int* sel, int T, E
 __device__ __forceinline__ __half2 word_dot(uint32_t w, const uint4 x, __half2 a, bool first) {
     const uint32_t v = w >> 8;
     const __half2 k0 = __float2half2_rn(-1032.f), k1 = __float2half2_rn(-72.f);
-    const __half2 p0 = __hadd2(as_h2((w & 0x000F000Fu) | 0x64006400u), k0), p1 = __hadd2(as_h2((w & 0x00F000F0u) | 0x54005400u), k1);
-    const __half2 p2 = __hadd2(as_h2((v & 0x000F000Fu) | 0x64006400u), k0), p3 = __hadd2(as_h2((v & 0x00F000F0u) | 0x54005400u), k1);
-    a = first ? __hmul2(p0, as_h2(x.x)) : __hfma2(p0, as_h2(x.x), a);
-    a = __hfma2(p1, as_h2(x.y), a);
-    a = __hfma2(p2, as_h2(x.z), a);
-    return __hfma2(p3, as_h2(x.w), a);
+    const __half2 p0 = p5_hadd2(as_h2((w & 0x000F000Fu) | 0x64006400u), k0), p1 = p5_hadd2(as_h2((w & 0x00F000F0u) | 0x54005400u), k1);
+    const __half2 p2 = p5_hadd2(as_h2((v & 0x000F000Fu) | 0x64006400u), k0), p3 = p5_hadd2(as_h2((v & 0x00F000F0u) | 0x54005400u), k1);
+    a = first ? p5_hmul2(p0, as_h2(x.x)) : p5_hfma2(p0, as_h2(x.x), a);
+    a = p5_hfma2(p1, as_h2(x.y), a);
+    a = p5_hfma2(p2, as_h2(x.z), a);
+    return p5_hfma2(p3, as_h2(x.w), a);
 }
 template <int G>   // rows 4 rq .. + 3 of a strip times JT inputs, added over the strip's groups and the warp's column lanes
 __device__ __forceinline__ void strip_dot(const uint8_t* W, const uint8_t* S, int strip, int lane, const uint4* const (&x)[2], int jn, float (&acc)[2][4]) {
@@ -683,11 +732,23 @@ __device__ __forceinline__ void strip_dot(const uint8_t* W, const uint8_t* S, in
         for (int j = 0; j < 2; ++j) {
             if (j >= jn) break;
             const uint4 xa = __ldg(x[j] + g * 16 + cb), xb = __ldg(x[j] + g * 16 + cb + 8);
+#if HY41_P5000
+            float xf[16];
+            const uint32_t xw[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { const float2 f = h2f(xw[i]); xf[2 * i] = f.x, xf[2 * i + 1] = f.y; }
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const float d = word_dot_f2(wa[r], xf) + word_dot_f2(wb[r], xf + 8);
+                acc[j][r] = fmaf(d, s[r], acc[j][r]);
+            }
+#else
 #pragma unroll
             for (int r = 0; r < 4; ++r) {
                 const float2 f = __half22float2(word_dot(wb[r], xb, word_dot(wa[r], xa, __half2(), true), false));
                 acc[j][r] = fmaf(f.x + f.y, s[r], acc[j][r]);
             }
+#endif
         }
     }
 #pragma unroll

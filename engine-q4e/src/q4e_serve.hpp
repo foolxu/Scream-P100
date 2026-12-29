@@ -98,6 +98,13 @@ public:
     // the conversation cache's budget in MiB as it is (q4e: the park pool's, after --conversation-cache-mib and Q4E_PARK_MIB
     // have had their say; 0: none). The INFO line prints it, so what the banner says is what the engine holds
     virtual long conversation_cache_mib() const { return 0; }
+    // pin=N on a GEN (Strata): the first n ids are a shared read-only prefix (a long document short queries branch from).
+    // The read that passes the boundary checkpoints there, and the prefix is parked as an entry of its own (rows 0..n and
+    // the recurrent states at n) — that entry is the ONE kept out of the eviction, and park_find gives it to every branch
+    // off the prefix, after any conversation has used the engine's slot 0 in between: a branch reads only its question.
+    // The branches go out by age like any other conversation; with only pinned and kept ones left a new park is refused
+    // rather than evicting one. 0: this request pins nothing. A later pin= with another prefix moves the keep
+    virtual void set_pin_prefix(const int* ids, int n) { (void) ids; (void) n; }
 
     // ---- images (GENI, --vision): the image-pad token a prompt's picture runs are made of (-1: no images), and the
     // pictures of the conversation the next read goes on with (all of them, in cell order; none: text only). Their rows
@@ -228,6 +235,10 @@ struct Sampling {
 struct GenRequest {
     int slot = -1;   // BGEN's slot (GEN: -1)
     int max_new = 0;
+    // pin=N (Strata's hint): the first N prompt tokens are a shared read-only prefix; the ONE parked entry that is the prefix
+    // is kept out of the eviction, the branches off it go by age like any other conversation (0: none; a pin at or past the
+    // prompt's end is no pin)
+    long long pin = 0;
     Sampling s;
     std::vector<int> ids;
     // GENI: the pictures (rows null) and their rows, image after image; with_rows() points them in

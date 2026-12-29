@@ -150,6 +150,9 @@ gave.
 ## Our other switches
 
 Off, or at the value the engine picks, unless you set them. None is needed to reproduce our numbers.
+The `FNX_P5000_*` names follow the P5000 port; those switches are selected by the compile target (`FNX_ARCH == 61`, the
+target of `build.sh --p5000`) and so apply to every sm_61 build, not to one card model (GP102/GP104 cards share the same
+f32-only rate). The per-switch defaults below are the sm_61 defaults.
 
 | Switch | Unset | What it does |
 |---|---|---|
@@ -167,6 +170,10 @@ Off, or at the value the engine picks, unless you set them. None is needed to re
 | `FNX_P5000_ROWS` | on for sm_61 | the sm_61 build's decode-path expert rows through the f32 row kernel (`engine/src/p5000_rows.cuh`), a port of the M40 rows kernel: the job's f16 activation rows become f32 in shared memory and each weight run is decoded to f32 at full rate. Handles the same expert types as the prompt path's kernel (Q4_K, Q5_K, Q6_KH and IQ4_XS decode to f32 weights per value); any other type stays on the P100's f16 row kernel, silently unless `FNX_P5000_LOG=1`. Separate from `FNX_P5000_PF` (decode path only). 0: the P100's f16 row kernel (slow). The f32 sums and rounding are not bit-exact to the f16 path (`FNX_P5000_PF=0 FNX_P5000_ROWS=0`; even that reference stays f32 in the dense prompt GEMMs). Leave on: 2.4x faster decode on the IQ3_S model than the f16 row kernel; 0 for comparison only. Only the sm_61 build has it |
 | `FNX_P5000_LOG` | off | 1: say once per path and expert type when an expert stays on the P100's f16 kernels because `FNX_P5000_PF` or `FNX_P5000_ROWS` does not handle its type. Only the sm_61 build has it |
 | `FNX_P5000_LPR` | 5 | lanes a row of the gate\|up and down experts (`FNX_P5000_LPR=10`: 10 lanes up to 2 rows; 8, 4, 2: the row's chunks divided by that many; 1: off): a row a lane gives 640 rows 5 blocks, too few warps to hide the loads. The 10-lane variant helps T=1 only and loses at T=2. A row whose chunks do not divide by 5 takes 8, 4 or 2 lanes (Qwen4-35B-A3B's gate\|up: 2,048 values, 8 chunks of 256; a card's down row: 256 values, 2 chunks of 128), one chunk a lane, added in chunk order. The window's shared memory caps the lane count — a GP100/GP102 block gets 48 KB — so a wide window runs fewer lanes than its rows have chunks, halving down to 4 before falling back to the single-lane kernel; a 2-chunk row splits only up to a window of 8 rows. Only the sm_61 build has it |
+| `FNX_P5000_DP4A` | 0 (off) | 1: the sm_61 decode row kernel's table types (IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, Q4_0, Q2_0) run on int8 activations (q8 with an f32 scale per 16 values a lane) and native sm_61 DP4A instead of f32 activations and FMAs; Q4_K, Q5_K and Q6_KH stay on the f32 row kernel. 2: adds Q4_K, Q5_K and Q6_KH to the DP4A row kernel too. **Lossy** against the f32 activations (the default `FNX_P5000_ROWS` path stays exact f32); only the sm_61 build has it. =1 (IQ3_S model, fresh P5000 profile): fresh 49.4 tok/s against 45.5 (+8.6 %), edit py 71.0 against 56.9 (+24.8 %), edit md 72.45 against 58.8 (+23.2 %), long read unchanged within noise (459.9 against 462.3), writing after it 45.1 against 42.5; greedy 48-token answers the same text on 6 of 8 test prompts (one differs only in its last token at the length cap, one changes a word after five tokens). =2 standalone check on Q4_K/Q5_K/Q6_KH (T = 4 and 1): relative rms error 3.4e-3-4.8e-3, T=4 rows 1.41-2.79x and T=1 rows 1.28-1.87x faster than the f32 row kernel; mode 1 leaves those three types on f32 with 0 error. Unset/0 is the exact f32 path |
+| `FNX_P5000_DENSE` | on for sm_61 | the sm_61 dense prompt products (the shared expert, the routing/hc matrices, the dense layers' Q8_0 matrices) through the direct Q8_0 f32 tile kernel (`engine/src/p5000_dense.cuh`): a block decodes a TM-row x 32-value step of the weights straight into f32 shared tiles and multiplies against the token rows (f16 or f32 read directly), sums in f32 in ascending k order, no activation quantization and no whole-matrix expansion to f32. Rounding-level equal to the expand + cuBLAS SGEMM path, not bit-identical (real activations on two prompts: 1,178 products, max rel 3.7e-6, median 5.9e-7; large matrices bit-identical). Products with short columns or too few blocks fall back to the old expand + SGEMM path per call. IQ3_S model, P5000 profile: long read 463.4 → 484.3 tok/s (+4.5 %), fresh 45.2 against 45.5 and edits 57.0/58.8 against 56.9/58.8 (within noise), writing after the read 43.0. 0: the old expand + cuBLAS SGEMM path (the shared expert's down product then still runs in f32 through it instead of the old f16 weights + `pf_gemm`). Only the sm_61 build has it |
+| `FNX_P5000_DENSE_DP4A` | 0 (off) | 1: the sm_61 dense Q8_0 prompt products also quantize the activations once per call to int8 (f32 scale per 32 values, padded rows zeroed into the prefill workspace) and run the native DP4A tile kernel (`k_q8s_dp4a`, 64 x 256 or 64 x 128 tiles) instead of the f32 tile kernel. **Lossy** against the exact f32 dense path (the default stays f32); falls back to f32 when the workspace capacity is too small. Standalone checks: relative rms error 3.7e-3-3.8e-3, exact-q case 1.7e-7; standalone peak 16 TMAC/s (32 TOPS) against 8 TFLOP/s f32. IQ3_S model, P5000 profile: 10,509-token read 676.5 tok/s against 511.4 f32 (+32 %), short prompt unchanged (1,277.3 against 1,274.8 ms), generation 38.5 against 41.4 tok/s (variance), same VRAM. Only the sm_61 build has it |
+| `FNX_P5000_PF_DP4A` | 0 (off) | 1: the sm_61 prompt-path expert kernel's table types (IQ2_XXS, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, Q4_0, Q2_0) run on int8 activations (q8 per 32 values) and native sm_61 DP4A; IQ2_S, Q4_K, Q5_K and Q6_KH stay f32. 2: also routes IQ2_S, Q4_K, Q5_K and Q6_KH through DP4A. **Lossy** against the f32 prompt path; separate from `FNX_P5000_DP4A` (decode path). =1 (IQ3_S model, fresh P5000 profile): long read 501.4 tok/s against 462.3 (+8.4 %), fresh 45.6 against 45.5 and edits unchanged within noise, writing after the read 45.7 against 42.5; first-token logits unchanged on 6 of 8 test prompts, on the other two KL 5.4e-4 / 1.1e-3 with argmax the same in 8 of 8; greedy 48-token answers the same text on 7 of 8. =2 standalone check with 8 concurrent prompt jobs (640 x 2560 and 1280 x 640): relative rms error 3.6e-3-4.0e-3, speed-up 1.10/1.07x (IQ2_S), 1.17/1.14x (Q4_K), 1.18/1.15x (Q5_K), 1.13/1.11x (Q6_KH) over f32; mode 1 leaves those four types on f32 with 0 error. Unset/0 is the exact f32 path |
 | `FNX_MEMO`, `FNX_MEMO_CAP` | off | routing memory for edits (edits −7 to −14 %) |
 | `FNX_ROWS_BT`, `FNX_ROWS_BT2`, `FNX_ROWS_G2`, `FNX_ROWS_LDCG` | 256, 256, 0, 0 | row-kernel block sizes, lanes per row in phase 2, weights past L1 (none faster in the engine) |
 | `FNX_RR_FAST`, `FNX_RR_ORDER`, `FNX_RR_RQ4`, `FNX_PRIO` | off | router variants and stream priority (same bits, no gain) |
@@ -181,6 +188,50 @@ Off, or at the value the engine picks, unless you set them. None is needed to re
 | `FNX_LAT_CHECK` | off | 1, with `FNX_LATENT`: after each step of the prompt path's latent MoE, check that every value is finite and below 60,000, and say the layer, chunk and step that is not |
 | `FNX_LAT_DUMP`, `FNX_LAT_DUMP_L` | off, 20 | with `FNX_LATENT`: the first prompt chunk to reach layer `FNX_LAT_DUMP_L` writes each card's input rows, picks, weights and U output into the folder `FNX_LAT_DUMP` (we recomputed the layer from them in NumPy in FP64) |
 | `FNX_RR_TIMES`, `FNX_PA_CHECK`, `FNX_QSA_DUMP`, `FNX_QSA_DUMP_EVERY`, `FNX_QSA_DUMP_MAX`, `FNX_NVPROF_PASS`, `FNX_NVPROF_WIN`, `FNX_NVPROF_WINS` | off | diagnostics: router timings, kernel cross-checks, score dumps, `nvprof` capture of one prompt pass or a run of windows |
+
+## Other engines' P5000 switches
+
+Each engine has its own `--p5000` build (`engine-q4e/build-p5000/`, `engine-mg/build-p5000/`, `engine-m5n/build-p5000/`,
+`engine-inkling2/build-p5000/`, `engine-ds4/build-p5000/`, `engine-hy41/build-p5000/`); the sm_60 builds and their
+defaults are unchanged. New P5000 code is behind explicit guards (`Q4E_P5000`, `MG_P5000`, `M5N_P5000`, `INK2_P5000`,
+`DS4_P5000`, `HY41_P5000`, set to 1 by each `--p5000`; defaults 0). Every new DP4A switch defaults off and is lossy;
+exact f32 remains the default.
+
+| Switch | Default | What it does |
+|---|---|---|
+| `Q4E_PF_DP4A` | 0 (off) | q4e P5000 build: 1 runs Dense8, HcUp, MoeGU and MoeDown on int8 activations + DP4A; 2 runs only MoeGU/MoeDown on DP4A and keeps Dense8/HcUp f32 (recommended first). `fill_profile.py --q4e-pf-dp4a {0,1,2}` (or `setup.sh --q4e-pf-dp4a`) writes it with `--engine q4e --p5000`. Read 8192 in 4096-chunks: 865 → 1185 tok/s (`=1`) or 951 (`=2`); **lossy** ([Q4E.md](Q4E.md#two-quadro-p5000-16-gb)) |
+| `MG_PF_DP4A` | 0 (off) | engine-mg P5000 build: the Q4_K prompt products (`k_gemm32_dp4a`) on int8 activations + DP4A instead of `k_gemm32`; only when `MG_PF_HALF=0`. **Lossy**: relative rms 3.6e-3-4.2e-3; standalone 19968 x 6656 x 1024: 64.22 ms f32 vs 53.53 ms DP4A (~1.2x). `MG_PF_HALF` still wins when set |
+| `MG_PF_F16` | 0 (f32 `k_gemm32`) | engine-mg sm_61 only: 1 runs the P100's f16 `k_gemm` for the prompt product (slow on GP104, comparison only) |
+| `MG_GEMM` | sm_60: 4; sm_61: 2 | engine-mg reading tile. On sm_61 with the f32 path: 0 = 128 x 32, 1 = 64 x 32, 2 = 64 x 64 (default); on sm_60 (or with `MG_PF_F16=1`) the old 0..5 shapes. The three f32 tiles give bit-identical logits; on the P5000, 64 x 64 reads 3,635 tokens at 112-130 tok/s against 90-92 for 128 x 32 |
+| `MG_FA` | sm_60: 1; sm_61: 0 | engine-mg reading attention: 0 = f32 `k_attn_part<2>` + `k_attn_comb` (the sm_61 default), 1 = f16 `k_fa` (the sm_60 default; comparison only on sm_61) |
+| `MG_DOT`, `MG_MV_*` | f32 defaults on sm_61 | engine-mg mat-vec tiles and dot: sm_61 defaults 16,2,1 / 8,4,1 / 32,4,1 / 32,4,1 / 32,8,1 (f32 DT 1); `MG_DOT=2` selects the f16 `k_mv16` (slow on GP104) |
+| `M5N_PF_DP4A` | 0 (off) | engine-m5n P5000 build: the chunk's dense Q8_0 GEMMs (`k_m5n_q8_dp4a`) and MXFP4 experts (`k_m5n_moe_dp4a`, UP and DOWN, column or row layout) on int8 activations + DP4A; only when `M5N_PF_HALF=0` and `M5N_PF_GEMM=2`; `router16`/`iqb` stay f32. **Lossy**: relative rms 3.7e-3-4.3e-3; real-engine long reads +3.2 % / +7.7 % / +5.6 % (4,212 / 4,313 / 8,611 tokens: 680.2→702.0, 656.1→706.8, 696.1→735.0 tok/s), short prompts mixed, decode unchanged; some long-prompt reasoning text differs ([engine-m5n/README.md](../engine-m5n/README.md#quadro-p5000-16-gb-sm_61)) |
+| `INK2_PF_DP4A` | 0 (off) | engine-inkling2 P5000 build: dense Q8S GEMMs (`L.cat`, `L.wo`) and Q8 / NVFP4 expert tiles on int8 activations + DP4A; `L.gate_inp`, conv/gate rows and `catm` stay f32, and the existing `INK2_DP4A=1` decode GEMV path is unchanged. **Lossy**: relative rms 5.3e-3-5.4e-3; long reads +28-31 % (32,358 tokens: 508.9→668.7 tok/s, 14,901: 553.5→709.9), fresh writing unchanged, 6/6 short prompts bit-identical; a 47k-token edit prompt read +24-30 % faster but produced a short refusal instead of the baseline edit ([INKLING2-P5000.md](INKLING2-P5000.md)) |
+
+engine-mg's sm_61 build sets `MG_ARCH=61` (`MG_F32=1`) at compile time; the sm_60 build's defaults and bits are unchanged.
+On the P5000 (full model, 22 Dec 2026): `MG_PF_F16=1` reads 18 tokens at 1.8 tok/s and `MG_DOT=2` writes at 3.0 tok/s (the
+1/64-rate f16 paths, comparison only); both give the same KL (0.00093) and tokens as the f32 defaults. `engine-mg/build.sh
+--p5000` keeps `MG_SASSFIX=1` and patches 28 kernels (`k_fa`, `k_fa2`, `k_gemm3`, `k_gemm<DenseKT<true>>`, bank conflicts
+13,829 → 3,252); the f32/DP4A prompt kernels have no HFMA2 loops and need no patching, and the sm_60 tool/default is
+unchanged. The dense DP4A 64 x 256 tile kernels (main engine, m5n, inkling2) spill 16 B a thread (64 x 128 is 0 spills),
+and the main prompt K-quant BN=96 DP4A kernels use 255 registers with 104 B stack/204-220 B spills for Q4_K/Q5_K (0-4 B
+for the other table types); the checks and timings above include those spills. Details:
+[engine-mg/README.md](../engine-mg/README.md#quadro-p5000-16-gb-sm_61),
+[engine-m5n/README.md](../engine-m5n/README.md#quadro-p5000-16-gb-sm_61).
+
+`ds4` and `hy41` have `--p5000` builds with **no runtime switches** (no DP4A or activation quantization; all new P5000
+paths widen to f32 shared tiles and accumulate with `fmaf`): `engine-ds4/build.sh --p5000` (`MODEL=v41` for V4.1) builds
+`build-p5000/ds4` or `build-p5000/ds41`, and `engine-hy41/build.sh --p5000` builds `build-p5000/hy41` (skipping the sm_60
+sassfix step and compiling the CPU experts for AVX2/FMA/F16C instead of AVX-512; the sm_60 build still requires
+AVX-512). Real-model results (26 Dec 2026): `ds4` V4 Flash (`UD-Q2_K_XL`, 93.2 GB page-locked) read 512 tokens at
+186.3 tok/s against 7.0 tok/s on sm_60, wrote 21.6 tok/s (23.3 with MTP) against 9.3, same 16 ids and next token, logits
+KL mean 3.55e-3 (top-1 12/13); `hy41` (official INT4 shards + Engram GGUF) read 512 tokens at 285.5 tok/s against
+8.2 tok/s on sm_60, wrote 31.6 tok/s with drafts against 4.4, identical 16 ids and draft acceptance, logits KL mean
+3.56e-3 (top-1 13/14). `ds4` tiny synthetic models match the sm_60 build's top-1 at 16/16 positions (V4 logits KL mean
+1.8e-6, V4.1 9.1e-7; real V4.1 files are not present in `models/ds41` yet); `hy41` kernel benches validate the prompt,
+expert, attention, band and mat-vec paths. This host's page-lock limit is 200 GiB (`ulimit -Sl`/`-Hl`), enough for one
+model at a time (`ds4`'s ~115 GB or `hy41`'s 77 GB), not both together. See
+[engine-ds4/README.md](../engine-ds4/README.md) and [engine-hy41/README.md](../engine-hy41/README.md).
 
 ## Pictures on a card (`--vram-elastic`)
 

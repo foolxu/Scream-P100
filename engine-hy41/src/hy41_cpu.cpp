@@ -1,4 +1,5 @@
-// hy41_cpu.cpp (24 Dec 2026): see hy41_cpu.hpp. Built with -mavx512f -mavx512bw -mavx512dq -mavx512vl -mfma -mprefer-vector-width=256
+// hy41_cpu.cpp (24 Dec 2026): see hy41_cpu.hpp. Built with -mavx512f -mavx512bw -mavx512dq -mavx512vl -mfma -mprefer-vector-width=256, or for
+// AVX2 with -mavx2 -mfma -mf16c -mbmi2: the same results, bit for bit
 #include "hy41_cpu.hpp"
 #include <immintrin.h>
 #include <pthread.h>
@@ -10,6 +11,23 @@
 
 // All of it in 256-bit steps on purpose: this processor (Xeon Bronze 3106) falls to 0.8 GHz under 512-bit products and holds 1.3 GHz under 256-bit ones
 namespace {
+// what differs between a build with AVX-512 VL and one with AVX2 and FMA only
+#ifdef __AVX512VL__
+inline __m128i low8(__m256i v) { return _mm256_cvtepi32_epi8(v); }
+inline __m256 times2n(__m256 p, __m256 n) { return _mm256_scalef_ps(p, n); }
+inline unsigned same(__m256i a, __m256i b) { return _mm256_cmpeq_epi32_mask(a, b); }
+inline unsigned above(__m256 a, __m256 b) { return _mm256_cmp_ps_mask(a, b, _CMP_GT_OQ); }
+#else
+inline __m128i low8(__m256i v) {          // (-127 .. 127: nothing saturates)
+    const __m128i w = _mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+    return _mm_packs_epi16(w, w);
+}
+inline __m256 times2n(__m256 p, __m256 n) {   // n in -126 .. 127 (vexp's limits)
+    return _mm256_mul_ps(p, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127)), 23)));
+}
+inline unsigned same(__m256i a, __m256i b) { return (unsigned) _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(a, b))); }
+inline unsigned above(__m256 a, __m256 b) { return (unsigned) _mm256_movemask_ps(_mm256_cmp_ps(a, b, _CMP_GT_OQ)); }
+#endif
 struct Qx {                               // a token's input in 8 bits, every 128 columns with a scale of their own; each block of 8 columns as columns 0 2 4 6 | 1 3 5 7
     alignas(64) int8_t v[LAT];
     int sum[LAT / 128];                   // 8 times the sum of a group's numbers
@@ -33,7 +51,7 @@ void quant(const float* x, int n, Qx& q) {
         for (int i = g * 128; i < g * 128 + 128; i += 8) {
             const __m256i v = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + i), k));
             a = _mm256_add_epi32(a, v);
-            _mm_storel_epi64((__m128i*) (q.v + i), _mm_shuffle_epi8(_mm256_cvtepi32_epi8(v), ord));
+            _mm_storel_epi64((__m128i*) (q.v + i), _mm_shuffle_epi8(low8(v), ord));
         }
         const __m128i t = _mm_add_epi32(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1)), u = _mm_add_epi32(t, _mm_shuffle_epi32(t, 0x4e));
         q.sum[g] = 8 * _mm_cvtsi128_si32(_mm_add_epi32(u, _mm_shuffle_epi32(u, 0xb1)));
@@ -109,7 +127,7 @@ inline __m256 vexp(__m256 x) {
     r = _mm256_fnmadd_ps(n, _mm256_set1_ps(-2.12194440e-4f), r);
     __m256 p = _mm256_set1_ps(1.f / 720);
     for (float c : {1.f / 120, 1.f / 24, 1.f / 6, .5f, 1.f, 1.f}) p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(c));
-    return _mm256_scalef_ps(p, n);
+    return times2n(p, n);
 }
 void swiglu(const float* g, const float* u, float* h, int n) {
     const __m256 c = _mm256_set1_ps(CLAMP), nc = _mm256_set1_ps(-CLAMP), one = _mm256_set1_ps(1.f), z = _mm256_setzero_ps();
@@ -137,7 +155,13 @@ struct CpuExperts::Work {
     alignas(64) float h[MAXJ][FEC];
     Qx* hq = nullptr;
 };
-bool CpuExperts::supported() { return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vl"); }
+bool CpuExperts::supported() {
+#ifdef __AVX512VL__
+    return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vl");
+#else
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c") && __builtin_cpu_supports("bmi2");
+#endif
+}
 std::vector<int> helper_cpus;
 void pin_to(const std::vector<int>& cpus) {
     if (cpus.empty()) return;
@@ -303,14 +327,14 @@ int least(const float* v, int n) {
 }
 bool likely(float* logit, const float* bias, int n, int k, int* out) {
     const __m256i no = _mm256_set1_epi32(NOT_YET);
-    for (int i = 0; i < n; i += 8) if (_mm256_cmpeq_epi32_mask(_mm256_load_si256((const __m256i*) (logit + i)), no)) return false;
+    for (int i = 0; i < n; i += 8) if (same(_mm256_load_si256((const __m256i*) (logit + i)), no)) return false;
     const __m256 one = _mm256_set1_ps(1.f), z = _mm256_setzero_ps();
     float best[33];   // the k best so far, the best first
     for (int i = 0; i <= k; ++i) best[i] = -1e30f;
     for (int i = 0; i < n; i += 8) {
         const __m256 v = _mm256_add_ps(_mm256_div_ps(one, _mm256_add_ps(one, vexp(_mm256_sub_ps(z, _mm256_load_ps(logit + i))))), _mm256_loadu_ps(bias + i));
         _mm256_store_si256((__m256i*) (logit + i), no);
-        unsigned m = _mm256_cmp_ps_mask(v, _mm256_set1_ps(best[k - 1]), _CMP_GT_OQ);
+        unsigned m = above(v, _mm256_set1_ps(best[k - 1]));
         if (!m) continue;
         alignas(32) float x[8];
         _mm256_store_ps(x, v);

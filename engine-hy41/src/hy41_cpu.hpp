@@ -1,5 +1,5 @@
 // hy41_cpu.hpp (24 Dec 2026): a processor computes the experts its card does not hold (hy41_shapes.h's halves, straight from RAM). AVX-512
-// (F, BW, DQ, VL). Inputs as 13-bit integers a token, the sums of 128 columns exact in int32, scaled and added in FP32
+// (F, BW, DQ, VL) or AVX2 (with FMA, F16C, BMI2). Inputs as 13-bit integers a token, the sums of 128 columns exact in int32, scaled and added in FP32
 #pragma once
 #include <atomic>
 #include <condition_variable>

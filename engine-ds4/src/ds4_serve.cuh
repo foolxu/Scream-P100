@@ -264,6 +264,7 @@ struct Serve : q4e::ServeEngine {
         int next = -1, nx[TW];
         const int TC = E.cards[0].pf.TC;
         if ((int) E.toks.size() + n > E.ctx) throw std::runtime_error("the prompt is longer than the context");
+        ReadPower::Hold more(TC && n >= chunk_min ? n : 0);
         for (int i = 0; i < n;) {
             const int left = n - i, T = TC && left >= chunk_min ? std::min(left, TC) : std::min(left, wmax);
             if (T > wmax) {
@@ -297,19 +298,19 @@ struct Serve : q4e::ServeEngine {
     const float* logits(int r) override {
         for (Card& K : E.cards) {
             CK(cudaSetDevice(K.dev));
-            CK(cudaMemcpy(row.data() + (size_t) E.VH * K.c, lrow(K.c, r), (size_t) E.VH * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(row.data() + (size_t) E.v0(K.c), lrow(K.c, r), (size_t) E.vr(K.c) * 4, cudaMemcpyDeviceToHost));
         }
         return row.data();
     }
     static constexpr int TK_MAX = 1024;
     unsigned long long *tk_d[NC][2] = {}, *tk_h[NC] = {};
     int top_logits(int r, int k, float* vals, int* ids) override {
-        if (k < 1 || k > TK_MAX || k > E.VH) return -1;
+        if (k < 1 || k > TK_MAX || k > E.vr(NC - 1)) return -1;
         for (Card& K : E.cards) {
             const int c = K.c;
             CK(cudaSetDevice(K.dev));
-            int n = E.VH, blocks = (n + 2047) / 2048, cur = 0;
-            k_top_keys<<<blocks, 1024, 0, K.s>>>(lrow(c, r), nullptr, n, E.VH * c, k, tk_d[c][cur]);
+            int n = E.vr(c), blocks = (n + 2047) / 2048, cur = 0;
+            k_top_keys<<<blocks, 1024, 0, K.s>>>(lrow(c, r), nullptr, n, E.v0(c), k, tk_d[c][cur]);
             while (blocks > 1) {
                 n = blocks * k, blocks = (n + 2047) / 2048;
                 k_top_keys<<<blocks, 1024, 0, K.s>>>(nullptr, tk_d[c][cur], n, 0, k, tk_d[c][1 - cur]);
@@ -318,9 +319,13 @@ struct Serve : q4e::ServeEngine {
             CK(cudaMemcpyAsync(tk_h[c], tk_d[c][cur], (size_t) k * 8, cudaMemcpyDeviceToHost, K.s));
         }
         for (Card& K : E.cards) CK(cudaSetDevice(K.dev)), CK(cudaStreamSynchronize(K.s));
-        int a = 0, b = 0;
+        int idx[NC] = {};
         for (int i = 0; i < k; ++i) {
-            const unsigned long long key = (b >= k || (a < k && tk_h[0][a] > tk_h[1][b])) ? tk_h[0][a++] : tk_h[1][b++];
+            int best = -1;
+            unsigned long long key = 0;
+            for (int c = 0; c < NC; ++c)
+                if (idx[c] < k && (best < 0 || tk_h[c][idx[c]] > key)) best = c, key = tk_h[c][idx[c]];
+            ++idx[best];
             const uint32_t o = (uint32_t) (key >> 32), u = (o & 0x80000000u) ? (o & 0x7fffffffu) : ~o;
             std::memcpy(&vals[i], &u, 4);
             ids[i] = (int) ~(uint32_t) key;

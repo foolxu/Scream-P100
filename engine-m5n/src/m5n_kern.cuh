@@ -11,6 +11,10 @@
 
 namespace m5n {
 
+#ifndef M5N_P5000
+#define M5N_P5000 0   // build.sh --p5000: the Quadro P5000 (sm_61) path and its opt-in DP4A kernels
+#endif
+
 // ------------------------------------------------------------------ the model's shapes (checked against the GGUF at load)
 constexpr int N = 3072;                 // the embedding
 constexpr int HCS = 3;                  // HC streams
@@ -1641,6 +1645,7 @@ struct Xch {
     unsigned long long* send;
     const unsigned long long* recv;
     unsigned* cnt;
+    unsigned *send4 = nullptr, *recv4 = nullptr;   // 27 Dec night: slots of 4-byte words for k_join2 (P2P only; empty: X4_NONE)
 };
 __device__ __forceinline__ float x_wait(const volatile unsigned long long* o, int i, unsigned k) {
     unsigned long long w = o[i];
@@ -1712,6 +1717,98 @@ __global__ void __launch_bounds__(1024) k_join(const float* __restrict__ part, X
     __syncthreads();
     if (t == 0) X.cnt[0] = k + 1;
 }
+// k_join and k_join_w (T tokens, a block each) once more, the same bits (27 Dec night, bench/mb_join.cu): one SM does a token's whole join, and
+// there each load waited for the one before it (the count, the partials, then a word of the other card and three stream values, three
+// times). Now they go out together, the streams' loads behind the send, and the HC constants come as arguments (18 loads a thread less).
+// W4: 4-byte words, half the bytes over the bus: a slot holds X4_NONE until the other card's float arrives, and the reader puts it back.
+// (No arithmetic gives that NaN. A slot is written again four exchanges later: the other card gets there only after a word this card
+// sent once this kernel had ended.) The last block to have read the count moves it on: no k_cnt_inc
+constexpr unsigned X4_NONE = 0x7fc5a5a5u;
+struct JoinC {
+    float m[9], h[3], w1[3], w2[3];   // mix, write, the two reads
+};
+template <int W4>
+__device__ __forceinline__ void x_send(const Xch& X, unsigned k, int i, float v) {
+    if (W4) X.send4[(size_t) (k % XR8) * XS + i] = __float_as_uint(v);
+    else X.send[(size_t) (k % XR8) * XS + i] = ((unsigned long long) (k + 1) << 32) | __float_as_uint(v);
+}
+template <int W4, int M>
+__device__ __forceinline__ void x_get(const Xch& X, unsigned k, const int (&i)[M], float (&v)[M]) {
+    const volatile unsigned long long* o = X.recv + (size_t) (k % XR8) * XS;
+    volatile unsigned* o4 = X.recv4 + (size_t) (k % XR8) * XS;
+    long long t0 = 0;
+    for (;;) {
+        bool in = true;
+        if (W4) {
+            unsigned w[M];
+#pragma unroll
+            for (int j = 0; j < M; ++j) w[j] = o4[i[j]];
+#pragma unroll
+            for (int j = 0; j < M; ++j) in = in && w[j] != X4_NONE, v[j] = __uint_as_float(w[j]);
+        } else {
+            unsigned long long w[M];
+#pragma unroll
+            for (int j = 0; j < M; ++j) w[j] = o[i[j]];
+#pragma unroll
+            for (int j = 0; j < M; ++j) in = in && (unsigned) (w[j] >> 32) == k + 1, v[j] = __uint_as_float((unsigned) w[j]);
+        }
+        if (in) break;
+        if (!t0) t0 = clock64();
+        else if (clock64() - t0 > 30000000000LL) {
+            printf("m5n: exchange %u waits too long\n", k);
+            __trap();
+        }
+    }
+    if (W4)
+#pragma unroll
+        for (int j = 0; j < M; ++j) o4[i[j]] = X4_NONE;
+}
+__device__ __forceinline__ void x_next(const Xch& X, unsigned k) {   // one thread a block, behind a barrier: every thread of the block has its k
+    if (gridDim.x == 1) X.cnt[0] = k + 1;
+    else if (atomicAdd(X.cnt + 1, 1u) == gridDim.x - 1) X.cnt[1] = 0, X.cnt[0] = k + 1;
+}
+template <int W4>
+__global__ void __launch_bounds__(1024) k_join2(const float* __restrict__ part, Xch X, int c, float* __restrict__ st0, const JoinC q, const float* __restrict__ nw1,
+                                                float* __restrict__ y1, const float* __restrict__ nw2, float* __restrict__ y2, float eps) {
+    __shared__ float red[32];
+    const int t = threadIdx.x, r = blockIdx.x * N, i[3] = {r + t, r + t + 1024, r + t + 2048};
+    float* st = st0 + (size_t) blockIdx.x * (HCS - 1) * N;   // (stream s of token b at st0[(3 b + s) N])
+    float mine[3], a[3], b[3], cc[3], n1[3], n2[3], theirs[3];
+    const unsigned k = X.cnt[0];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) mine[j] = part[i[j]];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) x_send<W4>(X, k, i[j], mine[j]);
+#pragma unroll
+    for (int j = 0; j < 3; ++j) a[j] = st[i[j]], b[j] = st[N + i[j]], cc[j] = st[2 * N + i[j]], n1[j] = nw1[t + 1024 * j];
+    if (y2)
+#pragma unroll
+        for (int j = 0; j < 3; ++j) n2[j] = nw2[t + 1024 * j];
+    x_get<W4>(X, k, i, theirs);
+    float sv[3][HCS];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const float full = c == 0 ? mine[j] + theirs[j] : theirs[j] + mine[j];
+        sv[j][0] = fmaf(q.h[0], full, fmaf(q.m[2], cc[j], fmaf(q.m[1], b[j], q.m[0] * a[j])));
+        sv[j][1] = fmaf(q.h[1], full, fmaf(q.m[5], cc[j], fmaf(q.m[4], b[j], q.m[3] * a[j])));
+        sv[j][2] = fmaf(q.h[2], full, fmaf(q.m[8], cc[j], fmaf(q.m[7], b[j], q.m[6] * a[j])));
+        st[i[j]] = sv[j][0], st[N + i[j]] = sv[j][1], st[2 * N + i[j]] = sv[j][2];
+    }
+    float v1[3], v2[3], s1 = 0.f, s2 = 0.f;
+#pragma unroll
+    for (int j = 0; j < 3; ++j) v1[j] = fmaf(q.w1[2], sv[j][2], fmaf(q.w1[1], sv[j][1], q.w1[0] * sv[j][0])), s1 = fmaf(v1[j], v1[j], s1);
+    const float r1 = rsqrtf(block_sum(s1, red) / N + eps);
+    if (t == 0) x_next(X, k);
+#pragma unroll
+    for (int j = 0; j < 3; ++j) y1[i[j]] = v1[j] * r1 * n1[j];
+    if (y2) {
+#pragma unroll
+        for (int j = 0; j < 3; ++j) v2[j] = fmaf(q.w2[2], sv[j][2], fmaf(q.w2[1], sv[j][1], q.w2[0] * sv[j][0])), s2 = fmaf(v2[j], v2[j], s2);
+        const float r2 = rsqrtf(block_sum(s2, red) / N + eps);
+#pragma unroll
+        for (int j = 0; j < 3; ++j) y2[i[j]] = v2[j] * r2 * n2[j];
+    }
+}
 // the token's start: streams = the embedding three times, then the first HC read (one block of 1024)
 __global__ void __launch_bounds__(1024) k_start(const float* __restrict__ emb, float* __restrict__ st, HcRd r1, float eps) {
     __shared__ float red[32];
@@ -1741,6 +1838,28 @@ __global__ void __launch_bounds__(768) k_join_lat(const float* __restrict__ y, X
     latn[t] = full * sc * rn[t];
     __syncthreads();
     if (t == 0) X.cnt[0] = k + 1;
+}
+// k_join_lat and k_join_lat_w the same way
+template <int W4>
+__global__ void __launch_bounds__(768) k_join_lat2(const float* __restrict__ y, Xch X, int c, const float* __restrict__ rn, float* __restrict__ latn,
+                                                   float eps) {
+    __shared__ float red[32];
+    const int t = threadIdx.x, i[1] = {(int) blockIdx.x * N + t};
+    const unsigned k = X.cnt[0];
+    const float* yt = y + (size_t) blockIdx.x * TK * LAT;
+    float v[TK], theirs[1];
+#pragma unroll
+    for (int p = 0; p < TK; ++p) v[p] = yt[(size_t) p * LAT + t];
+    const float n = rn[t];
+    float mine = v[0];
+#pragma unroll
+    for (int p = 1; p < TK; ++p) mine += v[p];
+    x_send<W4>(X, k, i[0], mine);
+    x_get<W4>(X, k, i, theirs);
+    const float full = c == 0 ? mine + theirs[0] : theirs[0] + mine;
+    const float sc = rsqrtf(block_sum(fmaf(full, full, 0.f), red) / LAT + eps);
+    if (t == 0) x_next(X, k);
+    latn[(size_t) blockIdx.x * LAT + t] = full * sc * n;
 }
 // the GDP conv (k_gdp_conv) and the l2 norm of the q and k rows (k_l2n128) in one launch: a warp a row of 128 channels (66 rows:
 // q 12, k 36, v 18 unnormalized); lane l the channels l + 32 j as k_l2n128 reads them: the same bits
@@ -1869,6 +1988,29 @@ __global__ void __launch_bounds__(1024) k_top_keys(const float* __restrict__ x, 
             __syncthreads();
         }
     for (int j = threadIdx.x; j < k; j += 1024) kout[(size_t) blockIdx.x * k + j] = s[j];
+}
+// ... of T rows at once (28 Dec; blockIdx.y): row r's floats at x + r * ld or its keys at kin + r * ld; its lists at kout + r * (blocks a row) * k
+__global__ void __launch_bounds__(1024) k_top_keys_T(const float* __restrict__ x, const unsigned long long* __restrict__ kin, int ld, int n,
+                                                     int base, int k, unsigned long long* __restrict__ kout) {
+    __shared__ unsigned long long s[2048];
+    const int b0 = blockIdx.x * 2048;
+    const size_t r0 = (size_t) blockIdx.y * ld;
+    for (int j = threadIdx.x; j < 2048; j += 1024) {
+        const int i = b0 + j;
+        unsigned long long key = 0ull;
+        if (i < n) key = x ? ((unsigned long long) ord_key(x[r0 + i]) << 32) | (unsigned long long) (~(uint32_t) (base + i)) : kin[r0 + i];
+        s[j] = key;
+    }
+    __syncthreads();
+    for (int size = 2; size <= 2048; size <<= 1)
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const int t = threadIdx.x, i = 2 * t - (t & (stride - 1)), j = i + stride;
+            const bool desc = (i & size) == 0;
+            const unsigned long long a = s[i], b = s[j];
+            if (desc ? a < b : a > b) s[i] = b, s[j] = a;
+            __syncthreads();
+        }
+    for (int j = threadIdx.x; j < k; j += 1024) kout[((size_t) blockIdx.y * gridDim.x + blockIdx.x) * k + j] = s[j];
 }
 // out[i] = x[ids[i] - base] for the ids in [base, base + n), others untouched
 __global__ void k_gather_row(const float* __restrict__ x, int base, int n, const int* __restrict__ ids, int m, float* __restrict__ out) {

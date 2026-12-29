@@ -13,8 +13,8 @@
 namespace ds4 {
 
 struct CpuExpert {
-    const HalfFmt* f[2];      // the halves' formats
-    const uint8_t* half[2];   // card 0's and card 1's half
+    const HalfFmt* f[NCARD];      // the shares' formats
+    const uint8_t* half[NCARD];   // each card's share
     const float* x;           // the token's FFN input [EN]
     float w;                  // its weight
     int t;                    // its token's place in the window

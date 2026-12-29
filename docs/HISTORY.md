@@ -1,7 +1,7 @@
 # How the port came about
 
-This is the story of `strata-split-2`, our P100 port of Strata's split engine. The engines we wrote from scratch have their
-own: `q4e` for Qwen4-35B-A3B and several conversations at once in [Q4E.md](Q4E.md), `ink2` for Inkling 2 Mini in
+This is the story of `strata-split-2`, our P100 port of [Strata](https://github.com/Niko1221/Strata)'s split engine, and of how
+this project began. The engines we wrote later, from scratch, have their own: `q4e` for Qwen4-35B-A3B and several conversations at once in [Q4E.md](Q4E.md), `ink2` for Inkling 2 Mini in
 [INKLING2.md](INKLING2.md), `mg` for Muse Glimmer 1.5 in [engine-mg](../engine-mg/README.md), `m5n` for Mistral 5 Nano in
 [engine-m5n](../engine-m5n/README.md), `ds4` for DeepSeek V4 Flash and V4.1 Flash in [engine-ds4](../engine-ds4/README.md) and `hy41` for
 Hy4.1 flash in [engine-hy41](../engine-hy41/README.md).
@@ -106,6 +106,15 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **28 Dec 2026:** 🌀 **Mistral 5 Nano: the MTP head pays, and prompts are read up to 10 % faster.** At 125 W.
+    - **Writing**, every reply the same to the last character. The head offers a draft only when its own certainty is worth the longer window (`M5N_MTP_SURE`), drafts from the 65,536 most common tokens
+      (`M5N_MTP_TOKENS`, half the cost), and four waits between the windows are gone. Through the server, without the head -> now: new code 110 / 112 -> **138 / 140 tok/s**, prose 102 / 111 -> 111 / 127, a file edited
+      157 / 155 -> 164 / 163; 16 sampled replies +20 % on average. After a 223,936-token document 91 -> **107**, after 465,811 85 -> **100**.
+    - **Reading.** 33,577 tokens from empty expert slots 1,540 -> **1,700 tok/s**, 4,198 tokens 1,100 -> **1,160**, a 223,936-token document 163 -> **157 s**. The experts' DOWN walks along each pick's list of hidden units above 0
+      (`M5N_LISTS`: a chunk 10.7 -> 7.5 ms), GDP computes 8 tokens at a time (`M5N_GDPB`), the cards wait less for each other (`M5N_PICKS_AHEAD`, `M5N_HTILE`, `M5N_OWN_FIRST`, `M5N_PF_PARTS`, `M5N_ROWSV`), and
+      `engine-mg/tools/sassperm.py` renumbers the registers of whole kernels behind ptxas.
+    - The first two change the last bits of the FP16 read. Over seven texts (57,337 positions) the loss against FP32 stays 0.0000 ± 0.0002 nats, and of 960 passwords hidden in four long documents it finds 939 (FP32: 939).
+      `M5N_LISTS=0 M5N_GDPB=0` gives the earlier bits; the FP32 read keeps its own.
 - **26 Dec 2026:** 🔧 **A repair of `tools/sassfix.py`: rebuild the engines that use it** (SentientSun, [#103](https://github.com/Megla123/Scream-P100/issues/103)). On sm_60 `HFMA2` and `HADD2` can read their sources many cycles after issue
   and say so with a barrier; the tool did not wait for it. A checker of our own found 2,432 such writes in q4e, 1,315 in m5n, 4,844 in mg and 3,776 in hy41, and none after the repair. A register that ptxas itself uses against the rule is now left
   alone, so most of the savings stay (m5n: 7,905 bank conflicts in its `HFMA2` kernels, 7,843 before). At 125 W the repaired m5n (33,584 tokens and 64 written) and q4e (13 prompts of 33 to 137,446 tokens, 48 written each) give the same bits as before.

@@ -38,6 +38,8 @@ node and bridge) asks: /health (loaded: false while the engine loads), /props, /
   by the tool's schema). <|eot|> or <|end_of_text|> ends the turn.
 - Effort: reasoning_effort or chat_template_kwargs.reasoning_effort; none / minimal / low -> low, medium -> medium, high -> high,
   xhigh / max -> xhigh; none given: MG_EFFORT (high; the template's own default is xhigh).
+- Date: chat_template_kwargs.current_date, else MG_CURRENT_DATE (YYYY-MM-DD) for the whole server; none given: the template's
+  strftime_now (today's local date, re-stamped on every render).
 - Sampling: the request's temperature, top_p, top_k, min_p, penalties and seed; none given: the GGUF's (temperature 1.0, top_p 0.95,
   top_k 64; MG_TEMP, MG_TOP_P, MG_TOP_K).
 - One generation at a time; the others wait (SSE comments while they do). A client that leaves stops its generation.
@@ -73,6 +75,7 @@ src = src[:a] + '''EOS, T_EOM, T_EOT, T_START, T_MESSAGE = 200001, 200007, 20000
 EFFORT = {"none": "low", "off": "low", "minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh",
           "max": "xhigh", "maximum": "xhigh"}
 EFFORT_DEFAULT = os.environ.get("MG_EFFORT", "high")
+CURRENT_DATE_DEFAULT = os.environ.get("MG_CURRENT_DATE", "")
 TEMP_DEFAULT = float(os.environ.get("MG_TEMP", "1.0"))
 TOP_P_DEFAULT = float(os.environ.get("MG_TOP_P", "0.95"))
 TOP_K_DEFAULT = int(os.environ.get("MG_TOP_K", "64"))
@@ -85,7 +88,9 @@ sub('TEMPLATE = bytes(tf.parts[tf.data[0]]).decode("utf-8")',
 sub('_env.globals["raise_exception"] = _raise',
     '_env.globals["raise_exception"] = _raise\n_env.globals["strftime_now"] = lambda f: time.strftime(f)')
 sub('return EFFORT.get(str(v).lower(), EFFORT_DEFAULT) if v is not None else EFFORT.get(EFFORT_DEFAULT, "high")',
-    'return EFFORT.get(str(v).lower(), EFFORT_DEFAULT) if v is not None else EFFORT.get(EFFORT_DEFAULT, "high")')
+    'return EFFORT.get(str(v).lower(), EFFORT_DEFAULT) if v is not None else EFFORT.get(EFFORT_DEFAULT, "high")\n\n\n'
+    'def date_of(body):\n    v = (body.get("chat_template_kwargs") or {}).get("current_date")\n'
+    '    return v if isinstance(v, str) and v.strip() else None')
 # tool calls' arguments as mappings (the template refuses strings)
 sub('''                calls.append({"id": tc.get("id") or f"call_{i}", "type": "function",
                               "function": {"name": fn.get("name") or "", "arguments": fn.get("arguments") or {}}})''',
@@ -99,10 +104,14 @@ sub('''                calls.append({"id": tc.get("id") or f"call_{i}", "type": 
                     args = {"value": args}
                 calls.append({"id": tc.get("id") or f"call_{i}", "type": "function",
                               "function": {"name": fn.get("name") or "", "arguments": args}})''')
-sub('''def render(messages, tools, effort, bos=""):''', '''def render(messages, tools, effort, bos="", response_format=None):''')
+sub('''def render(messages, tools, effort, bos=""):''', '''def render(messages, tools, effort, bos="", response_format=None, current_date=None):''')
 sub('''    return TMPL.render(messages=clean_messages(messages), tools=tl or None, reasoning_effort=effort, bos_token=bos,
                        eos_token="</s>", add_generation_prompt=True)''',
-    '''    kw = {"response_format": response_format} if isinstance(response_format, dict) else {}
+    '''    if current_date is None:
+        current_date = CURRENT_DATE_DEFAULT
+    kw = {"response_format": response_format} if isinstance(response_format, dict) else {}
+    if isinstance(current_date, str) and current_date.strip():
+        kw["current_date"] = current_date.strip()
     return TMPL.render(messages=clean_messages(messages), tools=tl or None, reasoning_effort=effort, bos_token=bos,
                        add_generation_prompt=True, **kw)''')
 
@@ -313,10 +322,10 @@ sub('''    if body.get("temperature") is None:
         if body.get("top_k") is None:
             kv.append(f"top_k={TOP_K_DEFAULT}")''')
 sub('''ids, emb, keys = prompt_ids(render(msgs, tools, effort_of(body)), pics)''',
-    '''ids, emb, keys = prompt_ids(render(msgs, tools, effort_of(body), "", body.get("response_format")), pics)''')
+    '''ids, emb, keys = prompt_ids(render(msgs, tools, effort_of(body), "", body.get("response_format"), date_of(body)), pics)''')
 sub('''            pp = Parts()''', '''            pp = Parts(tools)''')
 sub('''render(body.get("messages") or [], body.get("tools"), effort_of(body), "<s>")''',
-    '''render(body.get("messages") or [], body.get("tools"), effort_of(body), "<|begin_of_text|>", body.get("response_format"))''')
+    '''render(body.get("messages") or [], body.get("tools"), effort_of(body), "<|begin_of_text|>", body.get("response_format"), date_of(body))''')
 sub('"build_info": "m5n"', '"build_info": "mg"')
 sub('"owned_by": "m5n"', '"owned_by": "mg"')
 src = src.replace("m5n_server", "mg_server").replace("M5N_", "MG_")
