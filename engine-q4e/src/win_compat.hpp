@@ -96,6 +96,10 @@ inline std::string exe_path() {
 #undef MAP_ANONYMOUS
 #endif
 #define MAP_ANONYMOUS 0x20
+#ifdef MAP_NORESERVE
+#undef MAP_NORESERVE
+#endif
+#define MAP_NORESERVE 0x40   // pageable park pool (ccache_alloc); ignored by mmap_impl
 #ifdef MAP_FAILED
 #undef MAP_FAILED
 #endif
