@@ -4,7 +4,9 @@
 // word before the copied experts' rows. mikro/over_dma_test.cu measured it on one layer: 36-52 us less with 1-4 experts missing, the same bits.
 #pragma once
 #include <cuda.h>
+#ifndef _WIN32
 #include <sched.h>
+#endif
 
 #include <cctype>
 #include <cstring>
@@ -150,6 +152,9 @@ __global__ void __launch_bounds__(32) k_dma_wait_gu(DmaDev* d, int second) {
 }
 
 void dma_pin(int dev) {   // the card's own CPU (its NUMA node), as the engine's card threads
+#ifdef _WIN32
+    (void) dev;
+#else
     char id[64] = {};
     if (cudaDeviceGetPCIBusId(id, sizeof id, dev) != cudaSuccess) {
         cudaGetLastError();
@@ -172,6 +177,7 @@ void dma_pin(int dev) {   // the card's own CPU (its NUMA node), as the engine's
         i = j + 1;
     }
     sched_setaffinity(0, sizeof set, &set);
+#endif
 }
 
 // FNX_PF_REFILL=1, between the lists: once the last batch has landed its counts go to the engine (Engine::pf_refill_tick) and the next few

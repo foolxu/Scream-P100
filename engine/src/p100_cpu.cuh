@@ -9,6 +9,9 @@
 // FNX_CPU_CHECK=1: the copy engine and phase 2 run as without the switch and the CPU's rows are only compared with theirs.
 // Included by p100_moe.cu, after p100_dma.cuh (its includes and dma_pin).
 #pragma once
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 #include "cpu_experts.hpp"
 
 namespace fnx {
@@ -527,7 +530,9 @@ int cpu_node_of(int dev) {   // the card's NUMA node from sysfs, -1 unknown
 }
 
 inline void cpu_pause() {
-#if defined(__x86_64__)
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_pause();
+#elif defined(__x86_64__)
     __builtin_ia32_pause();
 #endif
     cpux::warm256();

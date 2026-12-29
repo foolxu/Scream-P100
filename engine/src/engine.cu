@@ -8,8 +8,7 @@
 #include "p100_over.hpp"
 
 #include <cuda_runtime.h>
-#include <sys/mman.h>
-#include <unistd.h>
+#include "platform.hpp"
 
 #include <algorithm>
 #include <chrono>

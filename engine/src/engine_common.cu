@@ -6,7 +6,12 @@
 #include <cuda_runtime.h>
 #include <cuda_profiler_api.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#include <malloc.h>
+#else
 #include <sched.h>
+#endif
 
 #include <array>
 #include <atomic>
@@ -74,6 +79,12 @@ void install_graph(CardBuf::GraphSlot& s, cudaGraph_t g, const std::vector<int>&
 }
 
 long host_available_mib() {
+#ifdef _WIN32
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (!GlobalMemoryStatusEx(&status)) return -1;
+    return static_cast<long>(status.ullAvailPhys >> 20);
+#else
     std::FILE* f = std::fopen("/proc/meminfo", "r");
     if (!f) return -1;
     char line[256];
@@ -82,10 +93,14 @@ long host_available_mib() {
         if (std::sscanf(line, "MemAvailable: %ld kB", &kb) == 1) break;
     std::fclose(f);
     return kb < 0 ? -1 : kb / 1024;
+#endif
 }
 
 // this thread on the CPU the card hangs from (each P100 of the DL380 has its own)
 void pin_to_card(int dev) {
+#ifdef _WIN32
+    (void) dev;
+#else
     char id[64] = {};
     if (cudaDeviceGetPCIBusId(id, sizeof id, dev) != cudaSuccess) {
         cudaGetLastError();
@@ -115,6 +130,7 @@ void pin_to_card(int dev) {
         if (*p == ',') ++p;
     }
     if (CPU_COUNT(&set) > 0) sched_setaffinity(0, sizeof set, &set);
+#endif
 }
 
 struct CardPool {
@@ -543,7 +559,13 @@ size_t Engine::SeqState::total() const {
 }
 
 Engine::SeqState::~SeqState() {
-    for (void* p : host) std::free(p);
+    for (void* p : host) {
+#ifdef _WIN32
+        _aligned_free(p);
+#else
+        std::free(p);
+#endif
+    }
 }
 
 void stage_copy(CardBuf& b, const std::vector<std::pair<char*, size_t>>& pieces, char* host, size_t total, bool to_host) {
@@ -648,7 +670,11 @@ std::shared_ptr<Engine::SeqState> Engine::save_state(bool kv) {
         pieces[(size_t) c] = state_pieces(*cb_[c], m_.cards[c], mtp_ != nullptr, pos_, kv, half, lanes_[(size_t) cur_].pages);
         size_t n = 0;
         for (const auto& p : pieces[(size_t) c]) n += p.second;
+#ifdef _WIN32
+        s->host[c] = _aligned_malloc((n + 4095) / 4096 * 4096, 4096);
+#else
         s->host[c] = std::aligned_alloc(4096, (n + 4095) / 4096 * 4096);
+#endif
         if (!s->host[c])
             throw std::runtime_error("save_state: host memory for " + std::to_string(n >> 20) + " MiB (" + std::to_string(host_available_mib()) +
                                      " MiB available)");

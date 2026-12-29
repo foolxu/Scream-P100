@@ -8,9 +8,11 @@
 // UD-Q4_K_XL (29-30 Nov: a read that rose with it rose as much without it, from the page cache), so it stays off
 #pragma once
 
+#ifndef _WIN32
 #include <sched.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#endif
 
 #include <cuda_runtime.h>
 
@@ -39,6 +41,10 @@ inline int& ring_numa_node() {
 
 // the NUMA node of a card's PCI slot, -1 when sysfs names none
 inline int dev_numa_node(int dev) {
+#ifdef _WIN32
+    (void) dev;
+    return -1;
+#else
     char bus[32];
     if (cudaDeviceGetPCIBusId(bus, sizeof bus, dev) != cudaSuccess) {
         cudaGetLastError();
@@ -52,6 +58,7 @@ inline int dev_numa_node(int dev) {
         n = -1;
     }
     return n;
+#endif
 }
 
 // before a card's buffers: the card on device dev, the next card of its ring on next_dev
@@ -61,6 +68,7 @@ inline void ring_numa_for(int dev, int next_dev) {
 }
 
 // a node's CPUs from /sys/devices/system/node/node<n>/cpulist ("0-3,8-11"); false when it cannot be read
+#ifndef _WIN32
 inline bool node_cpus(int node, cpu_set_t& set) {
     std::ifstream f("/sys/devices/system/node/node" + std::to_string(node) + "/cpulist");
     std::string s;
@@ -78,10 +86,14 @@ inline bool node_cpus(int node, cpu_set_t& set) {
     }
     return count > 0;
 }
+#endif
 
 // for one exchange buffer's allocation and zeroing: this thread on ring_numa_node()'s CPUs with MPOL_PREFERRED to it; nothing
 // when it is -1
 struct RingNumaScope {
+#ifdef _WIN32
+    RingNumaScope() = default;
+#else
     bool pol = false, aff = false;
     cpu_set_t old;
     RingNumaScope() {
@@ -96,15 +108,21 @@ struct RingNumaScope {
         if (pol) syscall(SYS_set_mempolicy, 0 /* MPOL_DEFAULT */, nullptr, 0);
         if (aff) sched_setaffinity(0, sizeof old, &old);
     }
+#endif
     RingNumaScope(const RingNumaScope&) = delete;
     RingNumaScope& operator=(const RingNumaScope&) = delete;
 };
 
 // the NUMA node of the page at p (-1: unknown)
 inline int page_numa_node(const void* p) {
+#ifdef _WIN32
+    (void) p;
+    return -1;
+#else
     int node = -1;
     if (!p || syscall(SYS_get_mempolicy, &node, nullptr, 0, p, 3 /* MPOL_F_NODE | MPOL_F_ADDR */) != 0) return -1;
     return node;
+#endif
 }
 
 }  // namespace fnx

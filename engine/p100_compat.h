@@ -1,6 +1,9 @@
 // p100_compat.h: what the split engine's kernels ask of a card and sm_60 does not have (force-included in every CUDA source).
 // On sm_61 (Quadro P5000, build.sh --p5000) DP4A is a hardware instruction and both forms below compile to it.
 #pragma once
+#if defined(_WIN32) && !defined(NOMINMAX)
+#define NOMINMAX
+#endif
 #include <cuda_runtime.h>
 
 // the four-way signed byte dot product, instruction from sm_61 on, in two forms that give the same sums (on sm_61 both are

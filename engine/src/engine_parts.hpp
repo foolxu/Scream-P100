@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "platform.hpp"
 #include "engine.hpp"
 #if FNX_27B
 #include "s27_impl.hpp"
@@ -54,7 +55,7 @@ long host_available_mib();
 
 // n zeroed values on the current card, released by ~Engine
 void dalloc_note(const char* file, int line, size_t bytes);
-template <typename T> T* dalloc(size_t n, const char* file_ = __builtin_FILE(), int line_ = __builtin_LINE()) {
+template <typename T> T* dalloc(size_t n, const char* file_ = FNX_SOURCE_FILE, int line_ = FNX_SOURCE_LINE) {
     void* p = nullptr;
     const cudaError_t e = cudaMalloc(&p, n * sizeof(T));
     if (e != cudaSuccess) {

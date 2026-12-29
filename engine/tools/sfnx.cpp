@@ -19,7 +19,6 @@
 // cancel, then BADM <slot> 0), and so does a STOP for the request decoding in a slot; BYIELD <slot> ends its prompt
 // read at the next chunk (YIELDED <slot> <read>). STOP, BSTOP and BYIELD act on the requests whose lines came before
 // them (sfnx_input.hpp).
-#include <sys/resource.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -47,6 +46,7 @@
 #include "../src/dflash2.hpp"
 #include "../src/engine.hpp"
 #include "../src/env.hpp"
+#include "../src/platform.hpp"
 #include "../src/session.hpp"
 #include "sfnx_input.hpp"
 
@@ -58,6 +58,14 @@ using sfnx::Input;
 using sfnx::MAX_SLOTS;
 using sfnx::Running;
 const std::vector<int> EOS{248044, 248046};
+
+#ifdef _WIN32
+void __cdecl report_invalid_parameter(const wchar_t* expression, const wchar_t* function, const wchar_t* file, unsigned int line, uintptr_t) {
+    std::fwprintf(stderr, L"sfnx: invalid CRT parameter in %ls at %ls:%u: %ls\n",
+                  function ? function : L"(unknown)", file ? file : L"(unknown)", line, expression ? expression : L"(unknown)");
+    std::fflush(stderr);
+}
+#endif
 
 std::mutex out_mu;
 void say(const std::string& line) {
@@ -104,19 +112,22 @@ Args parse_args(int argc, char** argv) {
             const std::string s = val();
             if (const char* e = std::getenv("FNX_ROPE_SCALE"); e && s != e)
                 throw std::runtime_error("--rope-scale " + s + " and FNX_ROPE_SCALE=" + e + " disagree");
-            ::setenv("FNX_ROPE_SCALE", s.c_str(), 1);
+            if (fnx_platform::set_env("FNX_ROPE_SCALE", s.c_str(), 1) != 0)
+                throw std::runtime_error("could not set FNX_ROPE_SCALE");
         }
         else if (k == "--vision") a.vision = true;
         else if (k == "--vram-elastic") {   // Strata's server adds it for "vram_elastic": true; the engine reads FNX_VRAM_ELASTIC
             if (const char* e = std::getenv("FNX_VRAM_ELASTIC"); e && std::strcmp(e, "1"))
                 throw std::runtime_error(std::string("--vram-elastic and FNX_VRAM_ELASTIC=") + e + " disagree");
-            ::setenv("FNX_VRAM_ELASTIC", "1", 1);
+            if (fnx_platform::set_env("FNX_VRAM_ELASTIC", "1", 1) != 0)
+                throw std::runtime_error("could not set FNX_VRAM_ELASTIC");
         }
         else if (k == "--vram-segment-mib") {   // Strata's server adds it for "vram_segment_mib": the chunk size (FNX_VRAM_CHUNK_MIB)
             const std::string v = val();
             if (const char* e = std::getenv("FNX_VRAM_CHUNK_MIB"); e && v != e)
                 throw std::runtime_error("--vram-segment-mib " + v + " and FNX_VRAM_CHUNK_MIB=" + e + " disagree");
-            ::setenv("FNX_VRAM_CHUNK_MIB", v.c_str(), 1);
+            if (fnx_platform::set_env("FNX_VRAM_CHUNK_MIB", v.c_str(), 1) != 0)
+                throw std::runtime_error("could not set FNX_VRAM_CHUNK_MIB");
         }
         else throw std::runtime_error("unknown argument " + k);
     }
@@ -909,6 +920,7 @@ struct Server {
                      st.decode_ms / std::max(1, st.rounds));
         {
             const double r = std::max(1, st.rounds);
+#ifndef _WIN32
             struct rusage ru {};
             getrusage(RUSAGE_SELF, &ru);
             static long flt0 = 0;
@@ -916,6 +928,11 @@ struct Server {
                          st.verify_ms / r, st.verify_gpu_ms / r, st.embed_ms / r, st.launch_ms / r, st.draft_ms / r, st.draft_gpu_ms / r, st.draft_calls / r, st.commit_ms / r,
                          (st.decode_ms - st.verify_ms - st.draft_ms - st.commit_ms) / r, (double) (ru.ru_majflt - flt0) / r);
             flt0 = ru.ru_majflt;
+#else
+            std::fprintf(stderr, "sfnx: a round: verify %.1f ms (gpu %.1f, embed %.1f, launch %.1f), draft %.1f ms (gpu %.1f, %.2f calls), commit %.1f ms, the rest %.1f ms\n",
+                         st.verify_ms / r, st.verify_gpu_ms / r, st.embed_ms / r, st.launch_ms / r, st.draft_ms / r, st.draft_gpu_ms / r, st.draft_calls / r, st.commit_ms / r,
+                         (st.decode_ms - st.verify_ms - st.draft_ms - st.commit_ms) / r);
+#endif
         }
         // FNX_PREFETCH_PROBE: how well the next layer's router guesses its picks from this layer's rows, the run so far
         if (const std::vector<unsigned long long> pc = e.probe_counts(); !pc.empty() && pc[3] > 0 && pc[0] > 0)
@@ -1140,6 +1157,9 @@ void check_test_prompt() {
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    _set_invalid_parameter_handler(report_invalid_parameter);
+#endif
     Args a;
     try {
         a = parse_args(argc, argv);

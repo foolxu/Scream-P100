@@ -15,7 +15,7 @@
 #include <string>
 #include <thread>
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
 #define FNX_CPUX_X86 1
 #include <immintrin.h>
 #include <pthread.h>
@@ -387,7 +387,46 @@ void f16_to_f32(const uint16_t* src, float* dst, size_t n) {
 
 // ---- FNX_CPU_EXACT (cpu_experts.hpp): the oracle, on the integers
 namespace {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
 typedef unsigned __int128 u128;
+#else
+struct u128 {
+    uint64_t hi, lo;
+    u128(uint64_t value = 0) : hi(0), lo(value) {}
+    u128(uint64_t high, uint64_t low) : hi(high), lo(low) {}
+    explicit operator unsigned() const { return (unsigned) lo; }
+};
+inline u128 operator<<(u128 x, unsigned shift) {
+    if (shift >= 128) return u128();
+    if (shift >= 64) return u128(x.lo << (shift - 64), 0);
+    if (shift == 0) return x;
+    return u128((x.hi << shift) | (x.lo >> (64 - shift)), x.lo << shift);
+}
+inline u128 operator>>(u128 x, unsigned shift) {
+    if (shift >= 128) return u128();
+    if (shift >= 64) return u128(x.hi >> (shift - 64));
+    if (shift == 0) return x;
+    return u128(x.hi >> shift, (x.lo >> shift) | (x.hi << (64 - shift)));
+}
+inline u128 operator+(u128 a, u128 b) {
+    u128 out(a.lo + b.lo);
+    out.hi = a.hi + b.hi + (out.lo < a.lo);
+    return out;
+}
+inline u128 operator-(u128 a, u128 b) {
+    u128 out(a.lo - b.lo);
+    out.hi = a.hi - b.hi - (a.lo < b.lo);
+    return out;
+}
+inline bool operator&(u128 a, uint64_t b) { return (a.lo & b) != 0; }
+inline bool operator==(u128 a, u128 b) { return a.hi == b.hi && a.lo == b.lo; }
+inline bool operator!=(u128 a, u128 b) { return !(a == b); }
+inline bool operator>(u128 a, u128 b) { return a.hi != b.hi ? a.hi > b.hi : a.lo > b.lo; }
+inline u128& operator++(u128& x) {
+    if (++x.lo == 0) ++x.hi;
+    return x;
+}
+#endif
 struct H16 {   // cls 0: finite, (-1)^sign * m * 2^e; 1: infinite; 2: NaN
     int sign, cls;
     uint32_t m;
@@ -402,8 +441,16 @@ inline H16 h16_dec(uint16_t h) {
     return v;
 }
 inline int bitlen(u128 x) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
     const uint64_t hi = (uint64_t) (x >> 64), lo = (uint64_t) x;
     return hi ? 128 - __builtin_clzll(hi) : lo ? 64 - __builtin_clzll(lo) : 0;
+#else
+    uint64_t part = x.hi;
+    int bits = 64;
+    if (!part) part = x.lo, bits = 0;
+    while (part) ++bits, part >>= 1;
+    return bits;
+#endif
 }
 // sign * mag * 2^L (exact) to binary16: to nearest, ties to even, overflow to infinity
 uint16_t h16_round(int sign, u128 mag, int L) {

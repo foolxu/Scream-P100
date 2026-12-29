@@ -11,11 +11,7 @@
 
 #include <cuda_runtime.h>
 
-#include <sys/mman.h>
-#include <sys/stat.h>
-
-#include <fcntl.h>
-#include <unistd.h>
+#include "platform.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -31,7 +27,9 @@
 #include <thread>
 #include <atomic>
 #include <malloc.h>
+#ifndef _WIN32
 #include <sys/syscall.h>
+#endif
 #include <map>
 #include <mutex>
 
@@ -66,6 +64,10 @@ int card_numa_node(int dev) {
 // (/proc/zoneinfo's cma, pages): pinned pages never come from those (ai-streznik: 8.6 GiB of node 1, 2.5 of node 0), so without
 // them MPOL_BIND could reclaim the node and still come up short (Strata PR #5436 met the same)
 size_t numa_node_room(int node) {
+#ifdef _WIN32
+    (void) node;
+    return 0;
+#else
     std::ifstream f("/sys/devices/system/node/node" + std::to_string(node) + "/meminfo");
     std::string line;
     size_t kb = 0;
@@ -87,6 +89,7 @@ size_t numa_node_room(int node) {
     }
     const size_t bytes = kb << 10, cma = cma_pages * 4096;
     return bytes > cma ? bytes - cma : 0;
+#endif
 }
 size_t g_numa_bound[2], g_numa_pref[2];   // per card: bytes allocated under MPOL_BIND, under MPOL_PREFERRED
 // the ring stores straight into the next card's memory: with translated IOMMU domains every such write faults
@@ -94,6 +97,7 @@ size_t g_numa_bound[2], g_numa_pref[2];   // per card: bytes allocated under MPO
 // Each card's IOMMU group must be identity (boot with iommu=pt); a card whose iommu_group link is absent has no IOMMU
 // in the way. Only absent: a link that cannot be read or points nowhere (iommu_groups hidden from this process) is
 // refused, as a translated domain behind it would look the same
+#ifndef _WIN32
 void require_identity_iommu(int dev, const std::string& dir) {
     if (access(dir.c_str(), F_OK) != 0)
         throw std::runtime_error("card " + std::to_string(dev) + ": no " + dir + " to read its IOMMU group from");
@@ -129,6 +133,7 @@ void check_bar1(int dev, const std::string& bdf, const std::string& dir, const c
     if (bad) throw std::runtime_error("card " + std::to_string(dev) + ": cannot read " + path);
     require_bar1_covers(dev, bdf, prop.name, bar1_bytes(text, path), prop.totalGlobalMem, NCARD);
 }
+#endif
 // the Makefile passes the arch the kernels were compiled for (ARCH): a default here would let a card of another one
 // run them through the driver's PTX compiler unchecked
 #ifndef FNX_ARCH
@@ -161,10 +166,12 @@ void check_cards() {
 #endif
 #if FNX_HOSTRING
         (void) skip_bar1;   // no card writes into another: the identity-domain and BAR1 requirements do not apply
-#else
+#elif !defined(_WIN32)
         const std::string bdf = card_bdf(dev), dir = "/sys/bus/pci/devices/" + bdf;
         require_identity_iommu(dev, dir);
         if (!skip_bar1) check_bar1(dev, bdf, dir, prop);
+#else
+        (void) skip_bar1;
 #endif
     }
 #if FNX_HIP
@@ -250,7 +257,7 @@ void lock_in_ram(const Gguf& g, const Tensor& t) {
     if (m == MAP_FAILED) throw std::runtime_error("fnx: RAM for " + t.name + ": " + std::strerror(errno));
     madvise(m, t.nbytes, MADV_NOHUGEPAGE);   // loaded last, into RAM the pinned experts have fragmented: huge pages took 309 s of compaction instead of 55 s
     // the file's pages go as soon as they are copied: the copy and its page cache together filled RAM, and reclaim then sent the new copy to swap until swap was full
-    const int fd = ::open(g.shard_path(t.shard).c_str(), O_RDONLY);
+    const int fd = fnx_platform::open_file(g.shard_path(t.shard).c_str(), O_RDONLY);
     const bool at_offset = g.shard_base(t.shard) + t.offset == t.data;
     std::atomic<size_t> next{0};
     std::vector<std::thread> th;
@@ -264,7 +271,8 @@ void lock_in_ram(const Gguf& g, const Tensor& t) {
                 if (e0 <= a0) continue;
                 madvise((void*) a0, e0 - a0, MADV_DONTNEED);
                 if (fd >= 0 && at_offset && !env_flag("FNX_KEEP_PAGE_CACHE"))
-                    posix_fadvise(fd, (off_t) (t.offset + (a0 - (uintptr_t) t.data)), (off_t) (e0 - a0), POSIX_FADV_DONTNEED);
+                    posix_fadvise(fd, (fnx_platform::offset_t) (t.offset + (a0 - (uintptr_t) t.data)),
+                                  (fnx_platform::offset_t) (e0 - a0), POSIX_FADV_DONTNEED);
             }
         });
     for (auto& x : th) x.join();
@@ -312,7 +320,7 @@ struct Up {
     CardW& c;
     Store* store = nullptr;               // the lab's holder: the shared memory instead of cudaMalloc / cudaHostAlloc
     std::vector<void*>* track = nullptr;  // a worker placing its experts: what it allocates (Model::free_experts)
-    template <typename T> T* put(const void* host, size_t bytes, int line = __builtin_LINE()) {
+    template <typename T> T* put(const void* host, size_t bytes, int line = FNX_SOURCE_LINE) {
         {
             std::lock_guard<std::mutex> g(g_put_mu);
             auto& e = g_put_note[line];
@@ -352,12 +360,16 @@ struct Up {
         if (node >= 0 && node < 64) {
             const unsigned long mask = 1ul << node;
             const bool bind = numa_node_room(node) > bytes + ((size_t) 4 << 30);
+#ifndef _WIN32
             if (syscall(SYS_set_mempolicy, bind ? 2 /* MPOL_BIND */ : 1 /* MPOL_PREFERRED */, &mask, 8 * sizeof mask) != 0)
                 throw std::runtime_error(std::string("FNX_NUMA_EXPERTS: set_mempolicy: ") + std::strerror(errno));
             (bind ? g_numa_bound : g_numa_pref)[c.dev & 1] += bytes;
+#endif
         }
         const cudaError_t err = store ? (hp = store->host(c.dev, bytes), cudaSuccess) : cudaHostAlloc(&hp, bytes, cudaHostAllocMapped);
+#ifndef _WIN32
         if (node >= 0 && node < 64) syscall(SYS_set_mempolicy, 0 /* MPOL_DEFAULT */, nullptr, 0);
+#endif
         if (err != cudaSuccess)
             throw std::runtime_error("place: " + std::to_string(bytes >> 20) + " MiB of page-locked host memory for experts: " +
                                      cudaGetErrorString(err));
@@ -1129,9 +1141,9 @@ struct MtpFiles {
     uint32_t etype = T_Q4_0;
     Tensor gate, up, down;
     explicit MtpFiles(const std::string& dir) {
-        const int fd = ::open((dir + "/dense.bin").c_str(), O_RDONLY);
+        const int fd = fnx_platform::open_file((dir + "/dense.bin").c_str(), O_RDONLY);
         if (fd < 0) throw std::runtime_error("mtp: cannot open " + dir + "/dense.bin");
-        size = (size_t) lseek(fd, 0, SEEK_END);
+        size = (size_t) fnx_platform::file_size(fd);
         base = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
         ::close(fd);
         if (base == MAP_FAILED) throw std::runtime_error("mtp: cannot map dense.bin");
@@ -1439,7 +1451,7 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
         std::FILE* f = std::fopen(vocab_file.c_str(), "rb");
         if (!f) throw std::runtime_error("mtp: cannot open " + vocab_file);
         struct stat stb{};
-        if (fstat(fileno(f), &stb) != 0 || stb.st_size % 4 != 0) {
+        if (fnx_platform::file_stat(fileno(f), &stb) != 0 || stb.st_size % 4 != 0) {
             std::fclose(f);
             throw std::runtime_error("mtp: " + vocab_file + " is not whole int32 token ids (" + std::to_string((long long) stb.st_size) + " bytes)");
         }
@@ -1487,7 +1499,7 @@ Mtp::Mtp(const Model& m, const std::string& dir, const std::string& vocab_file) 
         std::FILE* f = std::fopen(vf.c_str(), "rb");
         if (!f) throw std::runtime_error("mtp: cannot open " + vf);
         struct stat stb{};
-        if (fstat(fileno(f), &stb) != 0 || stb.st_size % 4 != 0) {
+        if (fnx_platform::file_stat(fileno(f), &stb) != 0 || stb.st_size % 4 != 0) {
             std::fclose(f);
             throw std::runtime_error("mtp: " + vf + " is not whole int32 token ids (" + std::to_string((long long) stb.st_size) + " bytes)");
         }
@@ -1982,7 +1994,7 @@ void model_loaded(Model& m) {
         // FNX_KEEP_PAGE_CACHE=1: the files' pages stay in the page cache (a box with RAM to spare whose model sits on a slow disk
         // loads again from RAM), and the stager reads through it (gguf.cpp)
         static const bool keep_cache = env_flag("FNX_KEEP_PAGE_CACHE");
-        const int fd = keep_cache ? -1 : ::open(m.g.shard_path(s).c_str(), O_RDONLY);
+        const int fd = keep_cache ? -1 : fnx_platform::open_file(m.g.shard_path(s).c_str(), O_RDONLY);
         if (fd >= 0) {
             posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
             ::close(fd);
@@ -1997,14 +2009,17 @@ void model_loaded(Model& m) {
         const std::string path = m.g.shard_path(ple_shard);
         const uint64_t off = (uint64_t) ((uintptr_t) m.ple_table->data - (uintptr_t) m.g.shard_base(ple_shard)), len = m.ple_table->nbytes;
         std::thread([path, off, len] {
+#ifndef _WIN32
             syscall(SYS_ioprio_set, 1 /* IOPRIO_WHO_PROCESS: this thread */, 0, 3 << 13 /* IOPRIO_CLASS_IDLE */);
-            const int fd = ::open(path.c_str(), O_RDONLY);
+#endif
+            const int fd = fnx_platform::open_file(path.c_str(), O_RDONLY);
             if (fd < 0) return;
             std::vector<char> buf((size_t) 16 << 20);
             const auto t0 = std::chrono::steady_clock::now();
             uint64_t done = 0;
             while (done < len) {
-                const ssize_t r = ::pread(fd, buf.data(), (size_t) std::min<uint64_t>(buf.size(), len - done), (off_t) (off + done));
+                const fnx_platform::ssize_type r =
+                    ::pread(fd, buf.data(), (size_t) std::min<uint64_t>(buf.size(), len - done), (fnx_platform::offset_t) (off + done));
                 if (r <= 0) break;
                 done += (uint64_t) r;
             }
@@ -2025,7 +2040,7 @@ void model_loaded(Model& m) {
     for (const Tensor* t : {m.tok_embd, ple_ram ? m.ple_table : nullptr}) {
         if (!t || !t->data) continue;
         for (int i = 0; i < 4; ++i)
-            th.emplace_back([t, i] {
+            th.emplace_back([t, i, PG] {
                 unsigned char sink = 0;
                 const size_t part = t->nbytes / 4 + 1, lo = (size_t) i * part, hi = std::min(t->nbytes, lo + part);
                 for (size_t k = lo; k < hi; k += PG) sink += *(const volatile unsigned char*) (t->data + k);
