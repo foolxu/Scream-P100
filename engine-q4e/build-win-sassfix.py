@@ -13,6 +13,7 @@ build-win.bat to fall back to a plain `nvcc -c` compile.
 """
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -78,10 +79,11 @@ for step in steps:
     if mset:
         env[mset.group(1)] = mset.group(2).strip('"')
         continue
-    # cmd /c strips the first and last quote when the command starts with '"', which breaks cicc's quoted path.
-    # Only those steps need a leading space; adding it to cl.exe's preprocess step breaks its '>' redirect.
+    # cmd /c cannot run cicc's quoted absolute path ("C:\Program Files\...\cicc"): it treats the quotes
+    # as part of the program name. Invoke that step directly with an argv list instead.
     if step.startswith('"'):
-        r = subprocess.run(["cmd", "/d", "/c", " " + step], cwd=str(K), env=env)
+        argv = [tok.strip('"') for tok in shlex.split(step, posix=False)]
+        r = subprocess.run(argv, cwd=str(K), env=env)
     else:
         r = subprocess.run(step, shell=True, cwd=str(K), env=env)
     if r.returncode != 0:
