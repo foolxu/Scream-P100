@@ -85,6 +85,18 @@ for step in steps:
         argv = [tok.strip('"') for tok in shlex.split(step, posix=False)]
         if not argv[0].lower().endswith(".exe"):
             argv[0] += ".exe"   # CreateProcess needs the extension (nvcc dryrun prints %CICC_PATH%\cicc)
+        if not os.path.isfile(argv[0]):
+            cand = shutil.which(os.path.basename(argv[0]))
+            if not cand:
+                for root in [str(nvcc_path.parent), os.environ.get("CUDA_PATH", "")]:
+                    if root and Path(root).is_dir():
+                        hits = list(Path(root).rglob(os.path.basename(argv[0])))
+                        if hits:
+                            cand = str(hits[0]); break
+            if not cand:
+                sys.exit(f"build-win-sassfix: cannot locate {argv[0]}")
+            print("build-win-sassfix: cicc ->", cand, flush=True)
+            argv[0] = cand
         r = subprocess.run(argv, cwd=str(K), env=env)
     else:
         r = subprocess.run(step, shell=True, cwd=str(K), env=env)

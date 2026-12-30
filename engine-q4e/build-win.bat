@@ -51,7 +51,9 @@ if errorlevel 1 exit /b 1
 nvcc %NVFLAGS% -c -o "%B%\q4e_head.obj" "%HERE%src\q4e_head.cu"
 if errorlevel 1 exit /b 1
 
-if "%Q4E_SASSFIX%"=="0" goto plain_q4e
+REM Windows sassfix driver is opt-in (Q4E_SASSFIX=1): +2.5 % reading, but its nvcc dryrun cmd.exe
+REM pipeline is still being validated; the default plain nvcc build is the stable path.
+if not "%Q4E_SASSFIX%"=="1" goto plain_q4e
 where python >nul 2>&1
 if errorlevel 1 goto plain_q4e
 echo q4e build: compiling src\q4e.cu with sassfix register pass (12-20 minutes the first time)
