@@ -21,7 +21,7 @@
 #include <string>
 #include <thread>
 #include <vector>
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(_M_X64)
 #include <emmintrin.h>   // (nvcc 12.4 does not read all of immintrin.h of GCC 13)
 #endif
 namespace q4e {
@@ -58,7 +58,7 @@ struct ParkPool {
 
 // n bytes past the caches: a conversation's rows are read next by the cards or not at all
 inline void park_stream(uint8_t* d, const uint8_t* s, size_t n) {
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(_M_X64)
     if (n >= 4096) {
         const size_t h = (size_t) (0 - (uintptr_t) d) & 63;
         if (h) std::memcpy(d, s, h), d += h, s += h, n -= h;

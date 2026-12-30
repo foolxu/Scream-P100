@@ -10,8 +10,9 @@
 #include <exception>
 #include <mutex>
 #include <thread>
-#if defined(__x86_64__)
-#include <emmintrin.h>   // (_mm_pause; nvcc 12.4 does not read all of immintrin.h of GCC 13)
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#include <intrin.h>   // _mm_pause on MSVC   // (_mm_pause; nvcc 12.4 does not read all of immintrin.h of GCC 13)
 #endif
 namespace q4e {
 class Second {
@@ -50,7 +51,7 @@ class Second {
 
   private:
     static void relax() {
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(_M_X64)
         _mm_pause();
 #endif
     }

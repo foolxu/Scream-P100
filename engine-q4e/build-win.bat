@@ -51,9 +51,18 @@ if errorlevel 1 exit /b 1
 nvcc %NVFLAGS% -c -o "%B%\q4e_head.obj" "%HERE%src\q4e_head.cu"
 if errorlevel 1 exit /b 1
 
+if "%Q4E_SASSFIX%"=="0" goto plain_q4e
+where python >nul 2>&1
+if errorlevel 1 goto plain_q4e
+echo q4e build: compiling src\q4e.cu with sassfix register pass (12-20 minutes the first time)
+python "%HERE%\build-win-sassfix.py" "%HERE%" "%B%"
+if errorlevel 1 exit /b 1
+goto after_q4e
+:plain_q4e
 echo q4e build: compiling src\q4e.cu (6-10 minutes, ~3 GB RAM)
 nvcc %NVFLAGS% -c -o "%B%\q4e.obj" "%HERE%src\q4e.cu"
 if errorlevel 1 exit /b 1
+:after_q4e
 
 echo q4e build: linking
 nvcc %NVFLAGS% -o "%B%\q4e.exe" "%B%\q4e.obj" "%B%\gguf_min.obj" "%B%\q4e_serve.obj" "%B%\q4e_d2.obj" "%B%\q4e_leap.obj" "%B%\q4e_long.obj" "%B%\q4e_head.obj"
