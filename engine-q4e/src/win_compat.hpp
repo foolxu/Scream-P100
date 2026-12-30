@@ -108,6 +108,12 @@ inline std::string exe_path() {
 #ifndef SYS_mbind
 #define SYS_mbind 0
 #endif
+// 30 Dec 2026: node_count() (q4e.cu, Q4E_NUMA=1) passes SYS_move_pages to syscall();
+// syscall_impl is a no-op stub on Windows and the call returns 0 -> node_count returns early.
+// The macro only has to exist so the translation unit compiles.
+#ifndef SYS_move_pages
+#define SYS_move_pages 1
+#endif
 
 namespace q4e_win {
 

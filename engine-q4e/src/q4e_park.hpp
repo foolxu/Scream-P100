@@ -14,7 +14,9 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
-#include <sched.h>
+#ifndef _WIN32
+#include <sched.h>   // sched_setaffinity: the copy threads on a card's NUMA node (POSIX only; Windows has no /sys)
+#endif
 #include <sstream>
 #include <string>
 #include <thread>
@@ -129,6 +131,9 @@ class ParkCopy {
         return v;
     }
     static void bind(int node) {
+#ifdef _WIN32
+        (void) node;   // no sched_setaffinity on Windows: the copy threads run on any core
+#else
         if (node < 0) return;
         std::ifstream f("/sys/devices/system/node/node" + std::to_string(node) + "/cpulist");
         std::string part;
@@ -143,6 +148,7 @@ class ParkCopy {
                 if (i >= 0 && i < CPU_SETSIZE) CPU_SET(i, &s), ++n;
         }
         if (n) sched_setaffinity(0, sizeof s, &s);
+#endif
     }
     void loop(int c) {
         bind(nodes[c]);

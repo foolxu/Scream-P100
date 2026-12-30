@@ -43,12 +43,20 @@ echo q4e build: compiling src\q4e_d2.cu (DFlash 2 drafter, P100 sm_60 build)
 nvcc %NVFLAGS% -c -o "%B%\q4e_d2.obj" "%HERE%src\q4e_d2.cu"
 if errorlevel 1 exit /b 1
 
+echo q4e build: compiling src\q4e_leap.cu, src\q4e_long.cu, src\q4e_head.cu (404 Engine kernels, 30 Dec)
+nvcc %NVFLAGS% -c -o "%B%\q4e_leap.obj" "%HERE%src\q4e_leap.cu"
+if errorlevel 1 exit /b 1
+nvcc %NVFLAGS% -c -o "%B%\q4e_long.obj" "%HERE%src\q4e_long.cu"
+if errorlevel 1 exit /b 1
+nvcc %NVFLAGS% -c -o "%B%\q4e_head.obj" "%HERE%src\q4e_head.cu"
+if errorlevel 1 exit /b 1
+
 echo q4e build: compiling src\q4e.cu (6-10 minutes, ~3 GB RAM)
 nvcc %NVFLAGS% -c -o "%B%\q4e.obj" "%HERE%src\q4e.cu"
 if errorlevel 1 exit /b 1
 
 echo q4e build: linking
-nvcc %NVFLAGS% -o "%B%\q4e.exe" "%B%\q4e.obj" "%B%\gguf_min.obj" "%B%\q4e_serve.obj" "%B%\q4e_d2.obj"
+nvcc %NVFLAGS% -o "%B%\q4e.exe" "%B%\q4e.obj" "%B%\gguf_min.obj" "%B%\q4e_serve.obj" "%B%\q4e_d2.obj" "%B%\q4e_leap.obj" "%B%\q4e_long.obj" "%B%\q4e_head.obj"
 if errorlevel 1 exit /b 1
 
 echo q4e build: done: %B%\q4e.exe
