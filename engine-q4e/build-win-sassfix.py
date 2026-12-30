@@ -83,6 +83,8 @@ for step in steps:
     # as part of the program name. Invoke that step directly with an argv list instead.
     if step.startswith('"'):
         argv = [tok.strip('"') for tok in shlex.split(step, posix=False)]
+        if not argv[0].lower().endswith(".exe"):
+            argv[0] += ".exe"   # CreateProcess needs the extension (nvcc dryrun prints %CICC_PATH%\cicc)
         r = subprocess.run(argv, cwd=str(K), env=env)
     else:
         r = subprocess.run(step, shell=True, cwd=str(K), env=env)
