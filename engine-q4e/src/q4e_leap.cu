@@ -147,7 +147,6 @@ bool leap_att_out(int T, const AttCall& a, cudaStream_t st) {
         else run(std::false_type{}, t);
     });
 }
-}  // namespace
 
 // MSVC C2131: TG and TD must be template parameters, not constexpr locals captured by the nested with_rows() lambda
 template <int TG, int TD> static void moe_run(int T, const MoeCall& m, int sms, cudaStream_t st) {
