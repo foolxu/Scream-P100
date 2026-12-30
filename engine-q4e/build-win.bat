@@ -55,7 +55,7 @@ if "%Q4E_SASSFIX%"=="0" goto plain_q4e
 where python >nul 2>&1
 if errorlevel 1 goto plain_q4e
 echo q4e build: compiling src\q4e.cu with sassfix register pass (12-20 minutes the first time)
-python "%HERE%\build-win-sassfix.py" "%HERE%" "%B%"
+python "%HERE%\build-win-sassfix.py"
 if errorlevel 1 exit /b 1
 goto after_q4e
 :plain_q4e

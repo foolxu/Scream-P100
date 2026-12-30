@@ -18,8 +18,8 @@ import subprocess
 import sys
 from pathlib import Path
 
-HERE = Path(sys.argv[1]).resolve()   # engine-q4e
-B = Path(sys.argv[2]).resolve()      # build dir
+HERE = Path(__file__).resolve().parent   # engine-q4e (no args: cmd.exe quotes with trailing backslashes are fragile)
+B = HERE / "build"
 ROOT = HERE.parent
 K = B / "keep"
 NVCC = os.environ.get("NVCC", "nvcc")
