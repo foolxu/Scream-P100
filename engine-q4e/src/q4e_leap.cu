@@ -44,6 +44,13 @@ template <class F> bool with_rows(int T, F f) {   // f<T>() for 1 .. 8
     }
     return true;
 }
+template <int TG, int TD, class F> bool with_moe_rows(int T0, F f) {   // MSVC C2131: keep TG/TD as template params, not captured locals
+    return with_rows(T0, [&](auto t) {
+        constexpr int TS = decltype(t)::value;
+        if constexpr (TS <= 4) { f(std::integral_constant<int, TS>{}); return true; }
+        return false;
+    });
+}
 constexpr size_t MIX5_X = (size_t) lk::M2_T * (lk::M5_PW + 2 * lk::M5_TW);   // the words that are XNONE at first
 static_assert(MIX5_T == lk::M2_T && MIX5_WORDS == MIX5_X + (size_t) lk::M2_T * lk::D + 128 && lk::M2_T * lk::HC <= 64, "q4e_leap.hpp: k_w_mix5's words");
 lk::Mix5Next mix_next(const lk::NextDenseArgs& a) { return {{a.q, a.d, a.Y, a.ldy, a.M, nullptr, nullptr, 0, nullptr, nullptr, nullptr, nullptr}, lk::m5_warps(a.M)}; }
@@ -153,10 +160,9 @@ bool leap_moe(int T, const MoeCall& m, int sms, cudaStream_t st) {
         constexpr int TG = decltype(g)::value, TD = decltype(d)::value;
         if (m.hz && sms == 56) {
             const lk::MoezPlan p = lk::moez_plan(T, sms);
-            with_rows(p.T0, [&](auto t) {
+            with_moe_rows<TG, TD>(p.T0, [&](auto t) {
                 constexpr int TS = decltype(t)::value;
-                if constexpr (TS <= 4)
-                    lk::k_moe_z<TG, TD, TS><<<sms, 17 * 32, lk::moez_sm(p), st>>>(m.G, m.U, m.Dw, m.sel, m.wsel, m.x, m.hz, m.y, m.shq, (const __half*) m.shd, m.shh, m.gs, m.gstride, T, p, 0u, m.mz);
+                lk::k_moe_z<TG, TD, TS><<<sms, 17 * 32, lk::moez_sm(p), st>>>(m.G, m.U, m.Dw, m.sel, m.wsel, m.x, m.hz, m.y, m.shq, (const __half*) m.shd, m.shh, m.gs, m.gstride, T, p, 0u, m.mz);
             });
         } else if (m.merge && m.hx && T > 1 && sms >= lk::LEAP_T * lk::N / 512 && sms <= 56)
             lk::k_moe_m<TG, TD><<<sms, 512, lk::moem_sm(T), st>>>(m.G, m.U, m.Dw, m.sel, m.wsel, m.x, m.hx, m.y, m.shq, (const __half*) m.shd, m.shh, m.gs, m.gstride, T, lk::xp_inv(T),
