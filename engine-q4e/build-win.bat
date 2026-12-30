@@ -51,8 +51,8 @@ if errorlevel 1 exit /b 1
 nvcc %NVFLAGS% -c -o "%B%\q4e_head.obj" "%HERE%src\q4e_head.cu"
 if errorlevel 1 exit /b 1
 
-REM Windows sassfix driver is opt-in (Q4E_SASSFIX=1): +2.5 % reading, but its nvcc dryrun cmd.exe
-REM pipeline is still being validated; the default plain nvcc build is the stable path.
+REM Windows sassfix driver is opt-in (Q4E_SASSFIX=1): +2.5 % reading. build-win-sassfix.py replays
+REM nvcc's dryrun steps as argv lists with no shell involved; default is the plain nvcc build.
 if not "%Q4E_SASSFIX%"=="1" goto plain_q4e
 where python >nul 2>&1
 if errorlevel 1 goto plain_q4e

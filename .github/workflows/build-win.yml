@@ -5,6 +5,11 @@ on:
     branches: [main, master, '**']
   pull_request:
   workflow_dispatch:
+    inputs:
+      sassfix:
+        description: 'Compile q4e.cu through build-win-sassfix.py (Q4E_SASSFIX=1)'
+        type: boolean
+        default: false
 
 jobs:
   build:
@@ -35,6 +40,8 @@ jobs:
 
       - name: Build q4e.exe
         shell: cmd
+        env:
+          Q4E_SASSFIX: ${{ inputs.sassfix && '1' || '0' }}
         run: engine-q4e\build-win.bat
 
       - name: Check the binary exists
