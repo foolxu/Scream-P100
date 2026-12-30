@@ -179,7 +179,7 @@ Session::Session(Engine& e, int K, int lookup_k, std::vector<int> eos, int turn,
 
 bool Session::is_eos(int t) const { return std::find(eos_.begin(), eos_.end(), t) != eos_.end(); }
 
-void Session::read(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress, const ReadHints& hints) {
+void Session::read(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int, int)>& progress, const ReadHints& hints) {
     if (prompt.empty()) throw std::runtime_error("session: an empty prompt");
     e_.use_lane(lane_);
     if ((int) prompt.size() + 1 > e_.max_ctx()) throw Refused("session: the prompt does not fit the context");
@@ -292,7 +292,7 @@ void Session::read(const std::vector<int>& prompt, GenStats& st, const std::func
         if (end > pos) {
             std::vector<int> seg(prompt.begin() + pos, prompt.begin() + end);
             e_.on_prefill_chunk = [&, pos](int done) {
-                if (progress) progress((int) pos + done, n);
+                if (progress) progress((int) pos + done, n, (int) at);
             };
             try {   // progress may end the read at a chunk boundary (by throwing): the engine holds what was read
                 e_.prefill(seg, prompt[end]);

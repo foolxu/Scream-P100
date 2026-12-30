@@ -791,11 +791,12 @@ struct Server {
     // a prompt read's progress for request seq: PP, the end of the read on STOP, on BYIELD or BSTOP for this slot (a
     // batch read; slot -1, a solo read, ends on a BYIELD it can give way to), the decoding slots' windows. A decoding
     // window that finds no room is no failure of the read's request: it ends the engine, as it does outside a read
-    std::function<void(int, int)> progress(int slot, long seq) {
+    std::function<void(int, int, int)> progress(int slot, long seq) {
         const auto t0 = std::chrono::steady_clock::now();
-        return [this, slot, seq, t0](int done, int total) {
+        return [this, slot, seq, t0](int done, int total, int reused) {
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-            const double rate = ms > 0.0 ? 1000.0 * (double) done / ms : 0.0;
+            const int fresh = std::max(0, done - reused);
+            const double rate = ms > 0.0 ? 1000.0 * (double) fresh / ms : 0.0;
             char buf[128];
             std::snprintf(buf, sizeof buf, "PP %d %d %.1f %.1f", done, total, ms, rate);
             say(buf);

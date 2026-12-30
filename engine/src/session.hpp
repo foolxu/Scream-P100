@@ -109,9 +109,10 @@ public:
     int lane() const { return lane_; }
     // the prompt (at least one token): every token but the last is read, starting from the longest usable cached state
     // (the live sequence when the prompt extends it, else a checkpoint at a message boundary, of the live sequence or
-    // of a parked one); the last goes through generate()'s first window. progress(done, total) after each read chunk.
+    // of a parked one); the last goes through generate()'s first window. progress(done, total, reused) after each read
+    // chunk (reused: tokens already held at the start of this read, excluded from the read rate).
     // Refused (no pool pages or context for it): the engine holds the rows read so far, as after a progress that throws
-    void read(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int)>& progress = {},
+    void read(const std::vector<int>& prompt, GenStats& st, const std::function<void(int, int, int)>& progress = {},
               const ReadHints& hints = {});
     CacheStats cache_stats() const;
     // the conversation to host memory (when the cache has room and it is long enough) and the lane emptied: its K/V
