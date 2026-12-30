@@ -125,6 +125,30 @@ def display_cards(cards):
     return {int(c) for c in cards if c.strip().isdigit()} & on
 
 
+def other_cards(cards):
+    """The names of the listed cards that are not a Tesla P100 (none if nvidia-smi cannot be asked)."""
+    if not shutil.which("nvidia-smi"):
+        return []
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=index,name", "--format=csv,noheader"],
+                             capture_output=True, text=True, timeout=10, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    names = dict(x.split(", ", 1) for x in out.splitlines() if ", " in x)
+    return [names[c] for c in (c.strip() for c in cards) if c in names and "P100" not in names[c]]
+
+
+def writing_before_30_dec(cfg, one_chat):
+    """q4e's two templates write with 404 Engine's kernels and up to seven drafts since 30 Dec 2026 (docs/Q4E.md, "The writing kernels of 404 Engine").
+    That was checked on two P100 with UD-Q4_K_XL (the abliterated one too): other cards and weights keep the settings they were measured with."""
+    for k in ("Q4E_ON", "Q4E_COUPLE", "Q4E_DRAFT_RATE"):
+        cfg["env"].pop(k, None)
+    for k, v in (("--spec", "2"), ("--lookup", "15")):
+        cfg["args"][cfg["args"].index(k) + 1] = v
+    if one_chat:
+        cfg["env"]["Q4E_KV_KEEP_TIER_MIB"] = "1870"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--models", required=True)
@@ -237,6 +261,13 @@ def main():
         return x
 
     cfg = fill(json.loads(Path(a.template or HERE / template).read_text(encoding="utf-8")))
+    if a.engine == "q4e" and not a.template:
+        others = other_cards(cards)
+        if a.p5000 or others or a.quant in ("q3_k_xl", "q5_k_xl"):
+            writing_before_30_dec(cfg, "-one." in template)
+            if others and not a.p5000:
+                print(f"fill_profile: {', '.join(sorted(set(others)))}: written with the settings from before 30 Dec 2026 "
+                      "(the new writing kernels are checked on two Tesla P100 only)", file=sys.stderr)
     if a.engine == "q4e" and a.quant != "q4_k_xl":
         name, cfg["model_name"] = QWEN4_QUANTS[a.quant]
         files = [name.format(i) for i in (1, 2)]

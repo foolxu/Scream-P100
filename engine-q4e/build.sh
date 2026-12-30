@@ -140,6 +140,12 @@ NOD2=()   # the DFlash 2 drafter (Q4E_DFLASH2) multiplies in f16: the P100 build
 [ "$ARCH" = sm_60 ] || NOD2=(-DQ4E_NO_D2)
 "${NVC[@]}" "${NOD2[@]}" -c -o "$B/q4e_d2.o" "$HERE/src/q4e_d2.cu" &
 P3=$!
+"${NVC[@]}" ${LEAP_FLAGS:-} -c -o "$B/q4e_leap.o" "$HERE/src/q4e_leap.cu" &
+P4=$!
+"${NVC[@]}" -c -o "$B/q4e_long.o" "$HERE/src/q4e_long.cu" &
+P5=$!
+"${NVC[@]}" -c -o "$B/q4e_head.o" "$HERE/src/q4e_head.cu" &
+P6=$!
 FIX="$ROOT/engine-mg/tools/sassfix.py"
 if [ "$ARCH" = sm_60 ] && [ "${Q4E_SASSFIX:-1}" != 0 ] && [ -f "$FIX" ] && command -v python3 > /dev/null; then
   say "compiling src/q4e.cu, then its registers (12-20 minutes the first time)"
@@ -163,11 +169,14 @@ fi
 wait "$P1" || die "src/gguf_min.cpp did not compile"
 wait "$P2" || die "src/q4e_serve.cpp did not compile"
 wait "$P3" || die "src/q4e_d2.cu did not compile"
-"${NVC[@]}" -o "$B/q4e" "$B/q4e.o" "$B/gguf_min.o" "$B/q4e_serve.o" "$B/q4e_d2.o" "${LIBS[@]}"
+wait "$P4" || die "src/q4e_leap.cu did not compile"
+wait "$P5" || die "src/q4e_long.cu did not compile"
+wait "$P6" || die "src/q4e_head.cu did not compile"
+"${NVC[@]}" -o "$B/q4e" "$B/q4e.o" "$B/gguf_min.o" "$B/q4e_serve.o" "$B/q4e_d2.o" "$B/q4e_leap.o" "$B/q4e_long.o" "$B/q4e_head.o" "${LIBS[@]}"
 say "done: $B/q4e"
 
 if [ "${BENCH:-0}" = 1 ]; then
   say "compiling bench/pf_bench.cu (the chunked read against the windows; MAXPOS 40960 for its 36k read)"
-  nice -n 5 "${NVC[@]}" -DQ4E_MAXPOS=40960 -o "$B/pf_bench" "$HERE/bench/pf_bench.cu" "$B/gguf_min.o" "$B/q4e_serve.o" "$B/q4e_d2.o" "${LIBS[@]}"
+  nice -n 5 "${NVC[@]}" -DQ4E_MAXPOS=40960 -o "$B/pf_bench" "$HERE/bench/pf_bench.cu" "$B/gguf_min.o" "$B/q4e_serve.o" "$B/q4e_d2.o" "$B/q4e_leap.o" "$B/q4e_long.o" "$B/q4e_head.o" "${LIBS[@]}"
   say "done: $B/pf_bench"
 fi

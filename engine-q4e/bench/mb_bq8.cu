@@ -1,7 +1,9 @@
 // mb_bq8.cu: q4e's microbenchmark of the window's Q8_0 matrix kernels (4 Dec 2026): k_bq8 against k_gq8 (q4e_win.cuh). Times each kernel alone, 200 launches in a
 // CUDA graph, on card 0, for the matrix shapes of the model (rows x 2048 columns) and windows of T = 1..5 tokens; checks that
 // every variant gives the same bits as k_bq8. Build: nvcc -O3 -std=c++17 -arch=sm_60 -I../src -o mb_bq8 mb_bq8.cu
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <type_traits>
@@ -114,6 +116,11 @@ int main() {
                 CK(cudaMemcpy(r1.data(), y1, r1.size() * 4, cudaMemcpyDeviceToHost));
                 const bool same = std::memcmp(r0.data(), r1.data(), r0.size() * 4) == 0;
                 std::printf(" | %s %5.1f%s", nm, t1, same ? "" : " DIFF");
+                if (!same && std::getenv("SHOW")) {
+                    double mr = 0; long nd = 0; int f = -1;
+                    for (size_t i = 0; i < r0.size(); ++i) if (r0[i] != r1[i]) { ++nd; if (f < 0) f = (int) i; mr = std::max(mr, (double) std::fabs(r0[i] - r1[i]) / (std::fabs(r0[i]) + 1e-12)); }
+                    std::printf(" [%ld of %zu differ, worst rel %.2g, first %d: %.9g / %.9g]", nd, r0.size(), mr, f, f < 0 ? 0.f : r0[f], f < 0 ? 0.f : r1[f]);
+                }
                 if (M == 6176 && !persist) std::printf("(%d/SM)", bps);
             };
             cand("g1", k_gq8<1, 2048, T>, 1, true);

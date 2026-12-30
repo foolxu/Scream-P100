@@ -121,7 +121,8 @@ constexpr int TS = 16, TG = 5;   // TS: every window size has its own graph (4 D
 // issued at once; the grid may be smaller than the rows (the warps loop). Dynamic shared memory: TT * (KK + KK / 8) floats.
 // WPB (8 Dec, Q4E_ON=gq8w): warps a block; 16 for T >= 3, where x leaves room for one or two blocks an SM (T 4: 37 KB, 8 warps)
 // and the warps wait on their rows. A row is still one warp's, its sums the same
-template <int RPW, int KK, int TT, bool ZG = false, int WPB = 8>
+// DC (28 Dec, Q4E_ON=i2f): how its bytes become floats (s8x4d)
+template <int RPW, int KK, int TT, bool ZG = false, int WPB = 8, int DC = 0>
 __global__ void __launch_bounds__(WPB * 32) k_gq8(const int8_t* __restrict__ q, const __half* __restrict__ d, const float* __restrict__ X, int ldx,
                                              float* __restrict__ Y, int ldy, int M, float scale, int acc, const float* __restrict__ gs,
                                              int gstride, int ldw = 0, size_t ysplit = 0) {
@@ -168,7 +169,7 @@ __global__ void __launch_bounds__(WPB * 32) k_gq8(const int8_t* __restrict__ q, 
                 const uint32_t u[4] = {(uint32_t) w[i][j].x, (uint32_t) w[i][j].y, (uint32_t) w[i][j].z, (uint32_t) w[i][j].w};
 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
-                    const float4 f = s8x4(u[k]);
+                    const float4 f = s8x4d<DC>(u[k]);
                     wf[i][4 * k] = f.x, wf[i][4 * k + 1] = f.y, wf[i][4 * k + 2] = f.z, wf[i][4 * k + 3] = f.w;
                 }
             }
@@ -858,6 +859,7 @@ __global__ void __launch_bounds__(256) k_bk(const uint8_t* __restrict__ W, size_
 }
 
 // ---------------------------------------------------------------- per-token pieces over the window (blockIdx.y = t)
+__global__ void k_w_nop() {}   // a launch that does nothing (Engine::beside)
 __global__ void k_w_init(const float* __restrict__ e, float* __restrict__ res, float* __restrict__ sqp, const int* __restrict__ pT) {
     const int t = blockIdx.y;
     if (t >= pT[0]) return;
@@ -1092,7 +1094,8 @@ __global__ void __launch_bounds__(256) k_w_hc2c(const float* __restrict__ res, c
 // each 256-value chunk's sum of squares as k_w_combine's blocks make it; block x 0 leaves them in sqp_w and the inject in injp
 // PW (7 Dec): a warp's first rows of di loaded before the staging (in flight while xs is made; the same sums). mb_hc: slower (T 1
 // 8.9 against 7.2 us), the windows do not use it
-template <int RPW, int TT, bool CB = false, int WPB = 8, bool ZG = false, bool PW = false>
+// DC (28 Dec, Q4E_ON=i2f): how its bytes become floats (s8x4d)
+template <int RPW, int TT, bool CB = false, int WPB = 8, bool ZG = false, bool PW = false, int DC = 0>
 __global__ void __launch_bounds__(WPB * 32) k_hcA(const float* __restrict__ res, const float* __restrict__ w, const float* __restrict__ sqp, float eps,
                                              const int8_t* __restrict__ q, const __half* __restrict__ d, int M, float* __restrict__ lip,
                                              const float* __restrict__ out = nullptr, const float* __restrict__ li = nullptr,
@@ -1208,7 +1211,7 @@ __global__ void __launch_bounds__(WPB * 32) k_hcA(const float* __restrict__ res,
                 const uint32_t u[4] = {(uint32_t) wq[i][j].x, (uint32_t) wq[i][j].y, (uint32_t) wq[i][j].z, (uint32_t) wq[i][j].w};
 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
-                    const float4 f = s8x4(u[k]);
+                    const float4 f = s8x4d<DC>(u[k]);
                     wf[i][4 * k] = f.x, wf[i][4 * k + 1] = f.y, wf[i][4 * k + 2] = f.z, wf[i][4 * k + 3] = f.w;
                 }
             }
@@ -1262,7 +1265,8 @@ __global__ void __launch_bounds__(WPB * 32) k_hcA(const float* __restrict__ res,
 // (CB: res = res + out 2 sigmoid(injp) made here, the same bits as k_w_combine, and written back: one lane a (t, stream, column))
 // (lo_g: silu(li) made by k_hcA's last block, 36 floats a 32 (float4 reads); nullptr: made here from the 4 partials)
 // PW (7 Dec): the rows of up loaded before lo is staged (in flight while it is made; the same sums; mb_hc: no faster, not used)
-template <int TT, int CPB, bool CB = false, bool ZG = false, bool PW = false>
+// DC (28 Dec, Q4E_ON=i2f): how its bytes become floats (s8x4d)
+template <int TT, int CPB, bool CB = false, bool ZG = false, bool PW = false, int DC = 0>
 __global__ void __launch_bounds__(CPB * 8) k_hcB(float* __restrict__ res, const float* __restrict__ w, const float* __restrict__ sqp, float eps,
                                                  const float* __restrict__ lip, float* __restrict__ li, const int8_t* __restrict__ q,
                                                  const __half* __restrict__ d, float* __restrict__ mixed, const float* __restrict__ out = nullptr,
@@ -1337,7 +1341,7 @@ __global__ void __launch_bounds__(CPB * 8) k_hcB(float* __restrict__ res, const 
 #pragma unroll
         for (int u = 0; u < 2; ++u) {
             const int4 w4 = wv[s4][u];
-            const float4 f0 = s8x4((uint32_t) w4.x), f1 = s8x4((uint32_t) w4.y), f2 = s8x4((uint32_t) w4.z), f3 = s8x4((uint32_t) w4.w);
+            const float4 f0 = s8x4d<DC>((uint32_t) w4.x), f1 = s8x4d<DC>((uint32_t) w4.y), f2 = s8x4d<DC>((uint32_t) w4.z), f3 = s8x4d<DC>((uint32_t) w4.w);
             wf[16 * u + 0] = f0.x, wf[16 * u + 1] = f0.y, wf[16 * u + 2] = f0.z, wf[16 * u + 3] = f0.w;
             wf[16 * u + 4] = f1.x, wf[16 * u + 5] = f1.y, wf[16 * u + 6] = f1.z, wf[16 * u + 7] = f1.w;
             wf[16 * u + 8] = f2.x, wf[16 * u + 9] = f2.y, wf[16 * u + 10] = f2.z, wf[16 * u + 11] = f2.w;
@@ -4096,8 +4100,8 @@ __device__ __forceinline__ float kq_dot(const KQ<TY>& r, int q, const float* xq,
         float a00 = 0.f, a01 = 0.f, a10 = 0.f, a11 = 0.f;
 #pragma unroll
         for (int wi = 0; wi < 8; ++wi) {
-            const float4 f0 = u8x4((r.wl[wi] & 0x0F0F0F0Fu) | (((r.wh[wi] >> sh0) & 0x03030303u) << 4), 32.f);
-            const float4 f1 = u8x4(((r.wl[wi] >> 4) & 0x0F0F0F0Fu) | (((r.wh[wi] >> sh1) & 0x03030303u) << 4), 32.f);
+            const float4 f0 = u8x4v32((r.wl[wi] & 0x0F0F0F0Fu) | (((r.wh[wi] >> sh0) & 0x03030303u) << 4));
+            const float4 f1 = u8x4v32(((r.wl[wi] >> 4) & 0x0F0F0F0Fu) | (((r.wh[wi] >> sh1) & 0x03030303u) << 4));
             const float4 xa = *(const float4*) (xq + 4 * wi), xb = *(const float4*) (xq + 32 + 4 * wi);
             if (wi < 4) {
                 a00 += f0.x * xa.x, a10 += f1.x * xb.x;
@@ -4114,7 +4118,7 @@ __device__ __forceinline__ float kq_dot(const KQ<TY>& r, int q, const float* xq,
         const int r0 = 8 * n + 2 * o, r1 = 8 * n + 2 * (o + 2);
         const int c0 = (int8_t) byte_u4(r.sv, r0), c1 = (int8_t) byte_u4(r.sv, r0 + 1), c2 = (int8_t) byte_u4(r.sv, r1),
                   c3 = (int8_t) byte_u4(r.sv, r1 + 1);
-        return r.d * (c0 * a00 + c1 * a01 + c2 * a10 + c3 * a11);
+        return (r.d * HCV) * (c0 * a00 + c1 * a01 + c2 * a10 + c3 * a11);
     } else {
         int sc0, m0, sc1, m1;
         kq_scale_min(2 * q, r.hd, sc0, m0);
@@ -4131,14 +4135,14 @@ __device__ __forceinline__ float kq_dot(const KQ<TY>& r, int q, const float* xq,
                 lo |= ((r.hh[wi] >> (2 * q)) & 0x01010101u) << 4;
                 hi |= ((r.hh[wi] >> (2 * q + 1)) & 0x01010101u) << 4;
             }
-            const float4 fl = u8x4(lo, 0.f), fh = u8x4(hi, 0.f);
+            const float4 fl = u8x4v(lo), fh = u8x4v(hi);
             const float4 xa = *(const float4*) (xq + 4 * wi), xb = *(const float4*) (xq + 32 + 4 * wi);
             a0 += fl.x * xa.x, a1 += fh.x * xb.x;
             a0 += fl.y * xa.y, a1 += fh.y * xb.y;
             a0 += fl.z * xa.z, a1 += fh.z * xb.z;
             a0 += fl.w * xa.w, a1 += fh.w * xb.w;
         }
-        return d * (sc0 * a0 + sc1 * a1) - dm * (m0 * s0 + m1 * s1);
+        return (d * HCV) * (sc0 * a0 + sc1 * a1) - dm * (m0 * s0 + m1 * s1);
     }
 }
 // gate|up: blocks (t, row group), RPW rows a warp. GS (IQ3_S only, 12 Dec): the block copies IQ3_S's grid (2 KB) into shared

@@ -3,6 +3,7 @@
 // kernels keep k_mv_bf16's lanes, chunks and tree for each vector; the rest is phase 3's per-token kernels (m5n_pf.cuh) and the
 // 8-byte exchange of k_join for each token's row.
 #pragma once
+#include "m5n_noise.hpp"
 #include "m5n_pf.cuh"
 
 namespace m5n {
@@ -590,6 +591,76 @@ __global__ void k_keep(const KeepE* __restrict__ tab, int a) {
     const float4* const from = st ? e.ss + (size_t) a * KEEP_S : e.cs + (size_t) a * KEEP_C;
     float4* const to = st ? e.S : e.cv;
     for (int i = i0 + (int) threadIdx.x; i < min(n, i0 + 1024); i += blockDim.x) to[i] = from[i];
+}
+
+// 30 Dec, Q4E_COUPLE (after 404 Engine's couple): the draft of a reply at a temperature T: the highest of l(i) + T G(i) over a card's half of the logits, G the reply's
+// noise at the draft's place in the conversation (m5n_noise.hpp): out[0] its value, [1] its row (base + row without ids), [2] the second highest, for the lead between them
+// says how sure the draft is. ids: the rows' tokens (M5N_MTP_TOKENS)
+__device__ __forceinline__ void top2_join(float& v, int& i, float& s, float v2, int i2, float s2) {
+    if (v2 > v || (v2 == v && i2 < i)) s = fmaxf(v, s2), v = v2, i = i2;
+    else s = fmaxf(s, v2);
+}
+__global__ void __launch_bounds__(256) k_top2_p(const float* __restrict__ l, const int* __restrict__ ids, int base, int n, q4e::NoiseRow z, float* __restrict__ part) {
+    __shared__ float bv[8], bs[8];
+    __shared__ int bi[8];
+    const int per = (n + AMB - 1) / AMB, i0 = blockIdx.x * per, i1 = min(n, i0 + per);
+    float v = -INFINITY, s = -INFINITY;
+    int idx = i0;
+    for (int i = i0 + (int) threadIdx.x; i < i1; i += blockDim.x) {
+        const float x = l[i] + z.temp * q4e::gumbel(z, ids ? ids[i] : base + i);
+        if (x > v) s = v, v = x, idx = i;
+        else if (x > s) s = x;
+    }
+    for (int o = 16; o; o >>= 1) {
+        const float v2 = __shfl_xor_sync(0xffffffffu, v, o), s2 = __shfl_xor_sync(0xffffffffu, s, o);
+        const int i2 = __shfl_xor_sync(0xffffffffu, idx, o);
+        top2_join(v, idx, s, v2, i2, s2);
+    }
+    const int w = threadIdx.x >> 5;
+    if ((threadIdx.x & 31) == 0) bv[w] = v, bs[w] = s, bi[w] = idx;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int i = 1; i < (int) (blockDim.x >> 5); ++i) top2_join(v, idx, s, bv[i], bi[i], bs[i]);
+        float* const p = part + 3 * blockIdx.x;
+        p[0] = v, p[1] = __int_as_float(idx), p[2] = s;
+    }
+}
+__global__ void k_top2_f(const float* __restrict__ part, int base, float* __restrict__ out) {
+    const float* p = part + 3 * threadIdx.x;
+    float v = p[0], s = p[2];
+    int idx = __float_as_int(p[1]);
+    for (int j = (int) threadIdx.x + 32; j < AMB; j += 32) p = part + 3 * j, top2_join(v, idx, s, p[0], __float_as_int(p[1]), p[2]);
+    for (int o = 16; o; o >>= 1) {
+        const float v2 = __shfl_xor_sync(0xffffffffu, v, o), s2 = __shfl_xor_sync(0xffffffffu, s, o);
+        const int i2 = __shfl_xor_sync(0xffffffffu, idx, o);
+        top2_join(v, idx, s, v2, i2, s2);
+    }
+    if (threadIdx.x == 0) out[0] = v, out[1] = __int_as_float(base + idx), out[2] = s;
+}
+
+// ... and log(sum of exp((l - am[0]) / T)) over the half, behind k_top2_f: out[3]. The host then knows the drafted token's own probability at the temperature
+__global__ void __launch_bounds__(256) k_lset_p(const float* __restrict__ l, int n, const float* __restrict__ am, float inv_t, float* __restrict__ part) {
+    __shared__ float bv[8];
+    const int per = (n + AMB - 1) / AMB, i0 = blockIdx.x * per, i1 = min(n, i0 + per);
+    const float m = am[0];
+    float v = 0.f;
+    for (int i = i0 + (int) threadIdx.x; i < i1; i += blockDim.x) {
+        const float x = (l[i] - m) * inv_t;
+        if (x > -30.f) v += expf(x);
+    }
+    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    if ((threadIdx.x & 31) == 0) bv[threadIdx.x >> 5] = v;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int i = 1; i < (int) (blockDim.x >> 5); ++i) v += bv[i];
+        part[blockIdx.x] = v;
+    }
+}
+__global__ void k_lset_f(const float* __restrict__ part, float* __restrict__ out) {
+    float v = part[threadIdx.x];
+    for (int j = (int) threadIdx.x + 32; j < AMB; j += 32) v += part[j];
+    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    if (threadIdx.x == 0) out[3] = logf(v);
 }
 
 // 27 Dec night: how sure the MTP head is of its draft. AMB blocks add up exp(l - max) over a card's half of the logits, one warp adds the

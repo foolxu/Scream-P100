@@ -140,3 +140,78 @@ struct Rank {
         for (const auto& [x, s] : v) L.lru.splice(L.lru.end(), L.lru, L.it[(size_t) s]);
     }
 };
+
+// 29 Dec 2026 (M5N_COLD): which half goes when a WRITTEN token or window needs one that is not in VRAM. The longest unused one went until now. A half used often, but not lately, comes back sooner than
+// one used once a moment ago: p = the uses decayed with a half-life of 64 tokens / the block's such tokens + the same with 1,024. Recorded picks of five texts, 7,400 slots, windows of 3: code
+// and manuals 31 - 37 missing halves a window -> 25 - 29 (Belady's bound, which knows the future: 13), an encyclopedia 19 - 24 -> 17 - 23; longer half-lives lose where the subject changes. front(): the M halves with the lowest p go to the front of the Lru's list, where every taker starts;
+// once a token or window, while the cards compute its first blocks. Where a half is read from, not what: the same bits
+struct Cold {
+    static constexpr int M = 128, S = 4;
+    int nb = 0, ne = 0, tk = 0, mode = 1;
+    double g[S] = {std::exp2(1. / 16.), std::exp2(1. / 64.), std::exp2(1. / 256.), std::exp2(1. / 1024.)};   // use counts with half-lives of 16, 64, 256 and 1,024 tokens
+    // their weights: M5N_COLD=1 (29 Dec) and 2 (30 Dec: fitted on the picks of 20 replies, checked on the ones after them: 9 % fewer missing halves)
+    static constexpr float MIX[2][S] = {{0.f, 1.f, 0.f, 1.f}, {.6f, 1.f, 2.f, 0.f}};
+    std::vector<float> f, inv;       // [key][S] use counts in units that grow with every token, [block][S] 1 / the sum of the tokens' weights
+    std::vector<double> w, W;        // [block][S]
+    float th = 0.f;                  // a bit above the M-th lowest p of the last time
+    std::vector<float> q;            // [key] p
+    std::vector<std::pair<float, int>> v;
+    void init(int blocks, int experts, int picks) {
+        nb = blocks, ne = experts, tk = picks, th = 0.f;
+        f.assign((size_t) nb * ne * S, 0.f), q.assign((size_t) nb * ne, 0.f), inv.assign((size_t) nb * S, 0.f), w.assign((size_t) nb * S, 1.), W.assign((size_t) nb * S, 0.);
+    }
+    void use(int b, const int* picks, int T) {
+        float* const s = f.data() + (size_t) b * ne * S;
+        double* const x = w.data() + S * b, *const X = W.data() + S * b;
+        for (int t = 0; t < T; ++t, picks += tk) {
+            float a[S];
+            for (int j = 0; j < S; ++j) x[j] *= g[j], X[j] += x[j], a[j] = (float) x[j];
+            for (int k = 0; k < tk; ++k)
+                for (int j = 0; j < S; ++j) s[S * picks[k] + j] += a[j];
+            for (int j = 0; j < S; ++j)
+                if (x[j] > 1e12) {   // the units back to 1
+                    const float z = (float) (1. / x[j]);
+                    for (int e = 0; e < ne; ++e) s[S * e + j] = s[S * e + j] > x[j] * 1e-24 ? s[S * e + j] * z : 0.f;
+                    X[j] /= x[j], x[j] = 1.;
+                }
+        }
+        for (int j = 0; j < S; ++j) inv[(size_t) (S * b + j)] = (float) (1. / X[j]);
+    }
+    struct Later {   // Rank::Later
+        Cold& r;
+        int b;
+        const int* picks;
+        int T;
+        ~Later() { r.use(b, picks, T); }
+    };
+    template <class LRU, class OFF>
+    void front(LRU& L, const OFF& off, int slots, int under_way) {   // under_way: slots without an owner whose copy runs; more of them than that are empty: nothing has to go
+        for (int b = 0; b < nb; ++b) {
+            const float *const s = f.data() + (size_t) b * ne * S, *const i = inv.data() + (size_t) b * S, *const m = MIX[mode ? 1 : 0];
+            const float a = i[0] * m[0], c = i[1] * m[1], h = i[2] * m[2], l = i[3] * m[3];
+            float* const d = q.data() + (size_t) b * ne;
+            for (int e = 0; e < ne; ++e) d[e] = s[S * e] * a + s[S * e + 1] * c + s[S * e + 2] * h + s[S * e + 3] * l;
+        }
+        const int* const own = L.owner.data();
+        const char* const no = off.empty() ? nullptr : off.data();
+        for (int turn = 0; turn < 2; ++turn) {
+            v.clear();
+            int empty = 0;
+            const float lim = turn || th <= 0.f ? 1e30f : th;
+            for (int s = 0; s < slots; ++s) {
+                if (no && no[s]) continue;
+                const int k = own[s];
+                if (k < 0) { ++empty; continue; }
+                const float p = q[(size_t) k];
+                if (p < lim) v.push_back({p, s});
+            }
+            if (empty > under_way) return;
+            if ((int) v.size() >= M || lim >= 1e30f) break;
+        }
+        const size_t n = std::min<size_t>((size_t) M, v.size());
+        if (!n) return;
+        std::partial_sort(v.begin(), v.begin() + (long) n, v.end());   // (equal p: by the slot, the same on both cards)
+        th = v[n - 1].first * 1.5f + 1e-12f;
+        for (size_t i = n; i-- > 0;) L.lru.splice(L.lru.begin(), L.lru, L.it[(size_t) v[i].second]);
+    }
+};

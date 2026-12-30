@@ -144,6 +144,7 @@ public:
         return row_.data();
     }
 
+    bool plans_drafts() const override { return env_int("Q4E_MOCK_PLANS", 0) != 0; }
     int draft(int last, int k, int* out) override {
         if (!mtp_) return 0;
         std::vector<int> h = toks_;

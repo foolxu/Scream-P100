@@ -106,6 +106,23 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **30 Dec 2026:** 🌀 **Mistral 5 Nano writes 11 % faster at the same 125 W, with what we learned from Junk GPU Lab's [404 Engine](https://github.com/junkgpulab/404-engine).** Server, two P100, context 512k: new code 138 / 140 ->
+  **153 / 156 tok/s**, prose 111 / 127 -> 119 / 133, another language 122 / 124 -> 131 / 132, a file edited 164 / 163 -> **185 / 174**, 16 sampled replies +11 % on average. Every greedy reply and all 360 logit vectors of our test are the same
+  as before; a sampled reply has other words for the same seed. Reading stays at 1,700. Half of this model's experts are in RAM and its layers are others, so no kernel of 404 Engine fits here, but their ideas do:
+    - **From 404 Engine, written anew for this model:** the next round's weights asked for before this round's are multiplied, 32 rows of an expert in one warp, GDP's recurrence in one launch, a router that sorts instead of
+      searching, no more kernel code a layer than an SM keeps (128 KB), a handover without a common wait. And the noise a sampled reply shares with its drafts, which is their file: 59 % of the first drafts stand instead of 54.
+    - **Ours:** the expert half that leaves the VRAM is the one with the lowest share of the recent picks, not the one unused for the longest time; and a better rule for how many drafts go into a window.
+    - [How it works](../engine-m5n/README.md#how-it-works), [what is whose](../NOTICE.md). Thank you, **Junk GPU Lab**!
+- **30 Dec 2026:** ⚡ **q4e writes 1.6 to 1.8 times as fast, with the kernels of Junk GPU Lab's [404 Engine](https://github.com/junkgpulab/404-engine).** At 125 W, two P100, UD-Q4_K_XL. On 28 December **Junk GPU Lab**
+  published a changed copy of our q4e (commit `462854e`) whose writing half is rewritten for the P100, with a [paper](https://zenodo.org/records/25764960) on how: one chat, 64k of context, code at 341-380 tok/s with 175 W a card.
+  We brought their kernels back into q4e, MIT as they are, and made them run with everything else it does. Thank you!
+    - **One chat:** fresh answers 153 -> **250 tok/s**, new programs 175 -> **312**, code edits 300 / 312 -> **357 / 360**, after a 38.8k read 128 -> **213**, at 122k 123-140 -> **201-220**, at 249k **198-211**. Sampled at 0.7 with the noise
+      the drafts share with the model (theirs, too): 122-153 -> **209-291**. Reading is unchanged.
+    - **Several at once:** four chats 220 -> **274** in all, four code edits 285 -> **333**, each answer bit for bit the one it gets alone.
+    - **Agents that take turns** (three conversations of 55-76k tokens, ~1,000 new tokens read and 600 written a step): 6.9 -> **3.9 s a step**. A conversation that goes on is parked in 3-5 ms and one of 41k tokens is back in 67 ms (143 before): ours.
+    - **The same answers:** 44 checksums of windows, long contexts and the reader without a difference, all greedy test replies the ones the kernels before wrote.
+    - 80 HumanEval+ tasks, one chat, 64k: 365 tok/s in the middle at 125 W, 390 at 175 W; 404 Engine's own page gives 403 at 175 W on its machine.
+    - What is whose, the switches and the way back: [Q4E.md](Q4E.md#the-writing-kernels-of-404-engine-30-dec-2026).
 - **28 Dec 2026:** 🌀 **Mistral 5 Nano: the MTP head pays, and prompts are read up to 10 % faster.** At 125 W.
     - **Writing**, every reply the same to the last character. The head offers a draft only when its own certainty is worth the longer window (`M5N_MTP_SURE`), drafts from the 65,536 most common tokens
       (`M5N_MTP_TOKENS`, half the cost), and four waits between the windows are gone. Through the server, without the head -> now: new code 110 / 112 -> **138 / 140 tok/s**, prose 102 / 111 -> 111 / 127, a file edited

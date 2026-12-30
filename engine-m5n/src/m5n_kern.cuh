@@ -19,7 +19,10 @@ namespace m5n {
 constexpr int N = 3072;                 // the embedding
 constexpr int HCS = 3;                  // HC streams
 constexpr int NC = 2;                   // cards
-constexpr int VOCAB = 262144, VH = VOCAB / NC;
+#ifndef M5N_VOCAB
+#define M5N_VOCAB 262144   // (a test of a few blocks beside a loaded model: the first rows of the token table and the head)
+#endif
+constexpr int VOCAB = M5N_VOCAB, VH = VOCAB / NC;
 // GDP (gated delta product): 24 heads, k/q 128, v 64, 3 Householder steps a token, conv 4
 constexpr int GH = 24, GHC = GH / NC, GK = 128, GV = 64, GR = 3, GCONV = 4;
 constexpr int GQ_C = GHC * GK;                 // a card's q channels (1536)
@@ -1769,7 +1772,7 @@ __device__ __forceinline__ void x_next(const Xch& X, unsigned k) {   // one thre
 }
 template <int W4>
 __global__ void __launch_bounds__(1024) k_join2(const float* __restrict__ part, Xch X, int c, float* __restrict__ st0, const JoinC q, const float* __restrict__ nw1,
-                                                float* __restrict__ y1, const float* __restrict__ nw2, float* __restrict__ y2, float eps) {
+                                                float* __restrict__ y1, const float* __restrict__ nw2, float* __restrict__ y2, float eps, const float* __restrict__ part2 = nullptr) {
     __shared__ float red[32];
     const int t = threadIdx.x, r = blockIdx.x * N, i[3] = {r + t, r + t + 1024, r + t + 2048};
     float* st = st0 + (size_t) blockIdx.x * (HCS - 1) * N;   // (stream s of token b at st0[(3 b + s) N])
@@ -1777,6 +1780,13 @@ __global__ void __launch_bounds__(1024) k_join2(const float* __restrict__ part, 
     const unsigned k = X.cnt[0];
 #pragma unroll
     for (int j = 0; j < 3; ++j) mine[j] = part[i[j]];
+    if (part2) {   // M5N_LATX: the routed experts' part from a buffer of its own (k_mvTp's own last addition)
+        float p[3];
+#pragma unroll
+        for (int j = 0; j < 3; ++j) p[j] = part2[i[j]];
+#pragma unroll
+        for (int j = 0; j < 3; ++j) mine[j] += p[j];
+    }
 #pragma unroll
     for (int j = 0; j < 3; ++j) x_send<W4>(X, k, i[j], mine[j]);
 #pragma unroll

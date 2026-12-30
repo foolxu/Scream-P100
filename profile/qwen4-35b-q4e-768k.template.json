@@ -27,9 +27,9 @@
   "--max-context",
   "786432",
   "--spec",
-  "2",
+  "7",
   "--lookup",
-  "15",
+  "7",
   "--conversation-cache-mib",
   "0",
   "--batch",
@@ -45,6 +45,9 @@
   "Q4E_PF_TSKIP": "1",
   "Q4E_PF_GDNSIDE": "2",
   "Q4E_SELR": "2",
-  "Q4E_PF_QSA2": "1"
+  "Q4E_PF_QSA2": "1",
+  "Q4E_ON": "qhead,rec,att1,joint,gdns,leap,leapflow@1-5,mix5,moez,solo,ehw,khead,dhead,kdense,kple,i2f@2-8,routerw,ehtwo,couple",
+  "Q4E_COUPLE": "1",
+  "Q4E_DRAFT_RATE": "1"
  }
 }

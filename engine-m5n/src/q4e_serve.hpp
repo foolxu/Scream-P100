@@ -88,6 +88,12 @@ public:
         (void) last, (void) k, (void) out;
         return 0;
     }
+    // Q4E_COUPLE (after 404 Engine; m5n_noise.hpp): the draft head picks with this noise from the next draft on, as the reply's own picks do (temp 0: greedy again);
+    // false: this engine's head does not know it
+    virtual bool noise(float temp, uint64_t seed) {
+        (void) temp, (void) seed;
+        return false;
+    }
     // a line for the server's monitor (INFO key=value ...), optional
     virtual std::string info() const { return ""; }
     // the conversation cache's budget in MiB as it is (q4e: the park pool's, after --conversation-cache-mib and Q4E_PARK_MIB
@@ -220,6 +226,7 @@ struct GenRequest {
     // GENI: the pictures (rows null) and their rows, image after image; with_rows() points them in
     std::vector<Image> images;
     std::vector<float> img_rows;
+    std::optional<uint64_t> couple;   // the reply's noise (Q4E_COUPLE, a temperature)
     std::vector<Image> with_rows(int width) const {
         std::vector<Image> v = images;
         size_t o = 0;

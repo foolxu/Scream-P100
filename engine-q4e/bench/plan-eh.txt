@@ -1,0 +1,6 @@
+# 28 Dec 12:35: ehw (the draft layer's input matrix, k_w_eh) and solo (mixers without an exchange and the head mixers in k_w_mix5) on top of moez
+base  T=1,2,3,4,5,6,8 R=30 N=9 G=512 Q4E_MTP=2
+moez  +att1 +joint +gdns +leap +leapflow@1-5 +mix5 +moez +khead +dhead +kdense +kple +i2f@2-8 +routerw +ehtwo T=1,2,3,4,5,6,8 R=30 N=9 G=512 Q4E_MTP=2
+ehw   +att1 +joint +gdns +leap +leapflow@1-5 +mix5 +moez +khead +dhead +kdense +kple +i2f@2-8 +routerw +ehtwo +ehw T=1,2,3,4,5,6,8 R=30 N=9 G=512 Q4E_MTP=2
+solo  +att1 +joint +gdns +leap +leapflow@1-5 +mix5 +moez +khead +dhead +kdense +kple +i2f@2-8 +routerw +ehtwo +ehw +solo T=1,2,3,4,5,6,8 R=30 N=9 G=512 Q4E_MTP=2
+rate  +att1 +joint +gdns +leap +leapflow@1-5 +mix5 +moez +khead +dhead +kdense +kple +i2f@2-8 +routerw +ehtwo +ehw +solo +couple T=1,2,3 R=30 N=9 G=512 Q4E_COUPLE=1 Q4E_DRAFT_RATE=1

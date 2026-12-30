@@ -88,11 +88,21 @@ public:
         (void) r, (void) j;
         return 0.f;
     }
+    // one noise for the windows, the draft layer and the sampler (q4e_noise.hpp, 28 Dec 2026): from now on next[] and the drafts are guesses at the token drawn at this temperature
+    // with this seed (0: the greedy ones again). false: not here; the picker draws the same way all the same
+    virtual bool noise(float temp, uint64_t seed) {
+        (void) temp, (void) seed;
+        return false;
+    }
     // the draft layer (MTP), optional: up to k tokens after `last` (the token the next verify starts with); 0: none
     virtual int draft(int last, int k, int* out) {
         (void) last, (void) k, (void) out;
         return 0;
     }
+    // draft() ends its chain by itself where a further draft does not pay (Q4E_DRAFT_RATE): the loop's growing cap on a window's
+    // drafts then holds for prompt lookup only
+    virtual bool plans_drafts() const { return false; }
+    bool copied = false;   // the coming window's drafts are prompt lookup's (default_drafts sets it)
     // a line for the server's monitor (INFO key=value ...), optional
     virtual std::string info() const { return ""; }
     // the conversation cache's budget in MiB as it is (q4e: the park pool's, after --conversation-cache-mib and Q4E_PARK_MIB
@@ -241,6 +251,7 @@ struct GenRequest {
     long long pin = 0;
     Sampling s;
     std::vector<int> ids;
+    std::optional<uint64_t> couple;   // the reply's noise (Q4E_COUPLE=1, a temperature)
     // GENI: the pictures (rows null) and their rows, image after image; with_rows() points them in
     std::vector<Image> images;
     std::vector<float> img_rows;
@@ -260,10 +271,12 @@ GenRequest parse_gen(const std::string& line, int vocab, int img_pad = -1, int w
 // k of the tokens that followed it there; matched: the n-gram's length (0: none)
 std::vector<int> lookup_drafts(const std::vector<int>& ctx, int k, int nmin = 2, int nmax = 4, int* matched = nullptr);
 
-// the drafts for the window after ctx (its last token is the window's first): ctx, the most drafts the window takes -> drafts
-using DraftHook = std::function<std::vector<int>(const std::vector<int>& ctx, int room)>;
+// the drafts for the window after ctx (its last token is the window's first): ctx, the most drafts the window takes, the loop's cap
+// (it grows while drafts stand; an engine that plans its chain's drafts is bound by room alone) -> drafts
+using DraftHook = std::function<std::vector<int>(const std::vector<int>& ctx, int room, int cap)>;
 // q4e's policy: prompt lookup (--lookup, n-grams of 3..16), taken when it matched Q4E_LOOKUP_MIN (6) tokens or more, or when
-// there is no draft layer; else the draft layer (--spec), and the lookup's drafts when the layer offers none
+// there is no draft layer; else the draft layer (--spec), and the lookup's drafts when the layer offers none (Q4E_LOOKUP_WEAK=0:
+// no drafts then: after 3 to 5 matching tokens the copied one stood 0.55 of the time in code, 27 Dec)
 DraftHook default_drafts(ServeEngine& e, const ServeArgs& a);
 
 enum class Finish { stop, length, cancel };

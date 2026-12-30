@@ -129,6 +129,69 @@ __device__ __forceinline__ float4 u8x4(uint32_t u, float off) {
                        __int_as_float(__byte_perm(u, 0x4B000000u, 0x7652)) - b, __int_as_float(__byte_perm(u, 0x4B000000u, 0x7653)) - b);
 }
 __device__ __forceinline__ float4 s8x4(uint32_t w) { return u8x4(w ^ 0x80808080u, 128.f); }
+// 28 Dec 2026, 404 Engine: a signed byte as a float in ONE issue slot: I2F with a byte selector (I2F.F32.S8 R, R.B1). The converter is a unit of its
+// own, a quarter as fast, but other instructions go out beside it at the full rate (bench/mb_isa.cu: I2F + 3 others 62.7 a clock and SM); s8x4's PRMT
+// (half rate) and FADD take 3 slots a weight. ptxas makes the selector from bfe.s32 + cvt.f32.s32 only: (float) (int8_t) (w >> 8) comes out as BFE,
+// SHR, I2F. Exact both ways, so every product and sum keeps its bits
+template <int K>
+__device__ __forceinline__ float i8f(uint32_t w) {
+    float f;
+    asm("{\n\t.reg .b32 t;\n\tbfe.s32 t, %1, %2, 8;\n\tcvt.rn.f32.s32 %0, t;\n\t}" : "=f"(f) : "r"(w), "n"(8 * K));
+    return f;
+}
+// 4 signed bytes. DC 0: s8x4. 1: four I2F, 16 clocks of the converter: hidden from 3 products a weight on. 2: three, and the top byte by SHR, IADD and FADD:
+// 12 clocks, for 1 and 2 products a weight
+template <int DC>
+__device__ __forceinline__ float4 s8x4d(uint32_t w) {
+    if constexpr (DC == 0) return s8x4(w);
+    else if constexpr (DC == 1) return make_float4(i8f<0>(w), i8f<1>(w), i8f<2>(w), i8f<3>(w));
+    else return make_float4(i8f<0>(w), i8f<1>(w), i8f<2>(w), __int_as_float(((int) w >> 24) + 0x4B400000) - 12582912.f);
+}
+__host__ __device__ constexpr int dc_of(int products) { return products >= 3 ? 1 : 2; }
+// 8 six-bit values of Q6_K, less 32 and times 4, an I2F each: u's low nibbles (l) and its high ones (f), their upper two bits in hb at bits q2 and q2 + 4 of
+// every byte (sl = 6 - q2, sh = 2 - q2). The value sits in a byte's upper six bits with its top bit turned round: that is 4 (v - 32) as an int8
+__device__ __forceinline__ void q6x4(uint32_t u, uint32_t hb, int sl, int sh, float4& l, float4& f) {
+    uint32_t a, b;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 500   // Kepler has no LOP3
+    a = (((u << 2) & 0x3C3C3C3Cu) | ((hb << sl) & 0xC3C3C3C3u)) & 0xFCFCFCFCu ^ 0x80808080u;
+    b = (((u >> 2) & 0x3C3C3C3Cu) | ((hb << sh) & 0xC3C3C3C3u)) & 0xFCFCFCFCu ^ 0x80808080u;
+#else
+    asm("lop3.b32 %0, %1, %2, 0x3C3C3C3C, 0xE4;" : "=r"(a) : "r"(u << 2), "r"(hb << sl));   // (x & c) | (y & ~c)
+    asm("lop3.b32 %0, %1, %2, 0x3C3C3C3C, 0xE4;" : "=r"(b) : "r"(u >> 2), "r"(hb << sh));
+    asm("lop3.b32 %0, %0, %1, 0x80808080, 0x6A;" : "+r"(a) : "r"(0xFCFCFCFCu));             // (x & y) ^ c
+    asm("lop3.b32 %0, %0, %1, 0x80808080, 0x6A;" : "+r"(b) : "r"(0xFCFCFCFCu));
+#endif
+    l = s8x4d<1>(a), f = s8x4d<1>(b);
+}
+// Q4E_HCVT (27 Dec, 404 Engine): bytes to f32 through f16. PRMT runs at half rate on the P100 (31 a clock and SM against 61 for FADD / FFMA),
+// so u8x4 costs 12 issue slots for 4 values. A byte masked into a half is an f16 subnormal, value * 2^-24 exactly, and HADD2.F32 widens it at full
+// rate. The callers put the 2^24 back into a scale: every sum is the old one times a power of two, so the bits after it are the same.
+#ifdef Q4E_HCVT
+constexpr float HCV = 16777216.f;   // 2^24
+__device__ __forceinline__ float2 h2x(uint32_t v) {   // two halves -> two floats
+    return __half22float2(*(const __half2*) &v);
+}
+__device__ __forceinline__ float2 h2xb(uint32_t v, uint32_t bias) {   // (halves + bias), exact below 2^11 units
+    return __half22float2(__hadd2(*(const __half2*) &v, *(const __half2*) &bias));
+}
+__device__ __forceinline__ float4 u8x4v(uint32_t u) {   // u8x4(u, 0) * 2^-24
+    const float2 e = h2x(u & 0x00FF00FFu), o = h2x((u >> 8) & 0x00FF00FFu);
+    return make_float4(e.x, o.x, e.y, o.y);
+}
+__device__ __forceinline__ float4 u8x4v32(uint32_t u) {   // u8x4(u, 32) * 2^-24 (-32 units: 0x8020)
+    const float2 e = h2xb(u & 0x00FF00FFu, 0x80208020u), o = h2xb((u >> 8) & 0x00FF00FFu, 0x80208020u);
+    return make_float4(e.x, o.x, e.y, o.y);
+}
+__device__ __forceinline__ float4 s8x4v(uint32_t w) {   // s8x4(w) * 2^-24 (-128 units: 0x8080)
+    const float2 e = h2xb((w ^ 0x80808080u) & 0x00FF00FFu, 0x80808080u), o = h2xb(((w >> 8) ^ 0x80808080u) & 0x00FF00FFu, 0x80808080u);
+    return make_float4(e.x, o.x, e.y, o.y);
+}
+#else
+constexpr float HCV = 1.f;
+__device__ __forceinline__ float4 u8x4v(uint32_t u) { return u8x4(u, 0.f); }
+__device__ __forceinline__ float4 u8x4v32(uint32_t u) { return u8x4(u, 32.f); }
+__device__ __forceinline__ float4 s8x4v(uint32_t w) { return s8x4(w); }
+#endif
 // Q4E_CHK builds (-DQ4E_CHK): bounds checks in the K/V and QSA kernels, a message and a trap on the first wrong index
 #ifdef Q4E_CHK
 #define Q4E_ASSERT(c, ...) do { if (!(c)) { printf(__VA_ARGS__); __trap(); } } while (0)
