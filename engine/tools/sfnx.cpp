@@ -5,7 +5,7 @@
 //        [--spec K] [--lookup K]
 //        [--conversation-cache-mib M] [--batch SLOTS]
 //
-// One request alone: GEN <max_new> [key=value ...] <ids>, answered with PP <done> <total> per prompt chunk, RESUME
+// One request alone: GEN <max_new> [key=value ...] <ids>, answered with PP <done> <total> <ms> <tok/s> per prompt chunk, RESUME
 // <reused>, T <id> per token (speculative: the draft layer's chain and n-gram lookups, verified a window at a time),
 // DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish> <drafts_accepted> <drafts_offered> <reused>, or ERR
 // (prompt_tokens: the prompt's tokens the lane holds, reused ones included; on a cancelled read as far as it got).
@@ -792,8 +792,13 @@ struct Server {
     // batch read; slot -1, a solo read, ends on a BYIELD it can give way to), the decoding slots' windows. A decoding
     // window that finds no room is no failure of the read's request: it ends the engine, as it does outside a read
     std::function<void(int, int)> progress(int slot, long seq) {
-        return [this, slot, seq](int done, int total) {
-            say("PP " + std::to_string(done) + " " + std::to_string(total));
+        const auto t0 = std::chrono::steady_clock::now();
+        return [this, slot, seq, t0](int done, int total) {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            const double rate = ms > 0.0 ? 1000.0 * (double) done / ms : 0.0;
+            char buf[128];
+            std::snprintf(buf, sizeof buf, "PP %d %d %.1f %.1f", done, total, ms, rate);
+            say(buf);
             if (in.stop_now) throw Interrupted{done};
             if (slot >= 0 ? in.yielded(slot, seq) || in.bstopped(slot, seq) : solo_yield_to(seq) >= 0) throw Interrupted{done};
             if (!any_decoding()) return;
