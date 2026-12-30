@@ -44,13 +44,6 @@ template <class F> bool with_rows(int T, F f) {   // f<T>() for 1 .. 8
     }
     return true;
 }
-template <int TG, int TD, class F> bool with_moe_rows(int T0, F f) {   // MSVC C2131: keep TG/TD as template params, not captured locals
-    return with_rows(T0, [&](auto t) {
-        constexpr int TS = decltype(t)::value;
-        if constexpr (TS <= 4) { f(std::integral_constant<int, TS>{}); return true; }
-        return false;
-    });
-}
 constexpr size_t MIX5_X = (size_t) lk::M2_T * (lk::M5_PW + 2 * lk::M5_TW);   // the words that are XNONE at first
 static_assert(MIX5_T == lk::M2_T && MIX5_WORDS == MIX5_X + (size_t) lk::M2_T * lk::D + 128 && lk::M2_T * lk::HC <= 64, "q4e_leap.hpp: k_w_mix5's words");
 lk::Mix5Next mix_next(const lk::NextDenseArgs& a) { return {{a.q, a.d, a.Y, a.ldy, a.M, nullptr, nullptr, 0, nullptr, nullptr, nullptr, nullptr}, lk::m5_warps(a.M)}; }
@@ -154,31 +147,31 @@ bool leap_att_out(int T, const AttCall& a, cudaStream_t st) {
         else run(std::false_type{}, t);
     });
 }
+}  // namespace
+
+// MSVC C2131: TG and TD must be template parameters, not constexpr locals captured by the nested with_rows() lambda
+template <int TG, int TD> static void moe_run(int T, const MoeCall& m, int sms, cudaStream_t st) {
+    if (m.hz && sms == 56) {
+        const lk::MoezPlan p = lk::moez_plan(T, sms);
+        with_rows(p.T0, [&](auto t) {
+            constexpr int TS = decltype(t)::value;
+            if constexpr (TS <= 4)
+                lk::k_moe_z<TG, TD, TS><<<sms, 17 * 32, lk::moez_sm(p), st>>>(m.G, m.U, m.Dw, m.sel, m.wsel, m.x, m.hz, m.y, m.shq, (const __half*) m.shd, m.shh, m.gs, m.gstride, T, p, 0u, m.mz);
+        });
+    } else if (m.merge && m.hx && T > 1 && sms >= lk::LEAP_T * lk::N / 512 && sms <= 56)
+        lk::k_moe_m<TG, TD><<<sms, 512, lk::moem_sm(T), st>>>(m.G, m.U, m.Dw, m.sel, m.wsel, m.x, m.hx, m.y, m.shq, (const __half*) m.shd, m.shh, m.gs, m.gstride, T, lk::xp_inv(T),
+                                                              lk::moem_n0(T), lk::moem_nb0(T, sms), m.cnt, m.mf);
+    else if (m.hx && sms >= lk::LEAP_T * lk::N / 512 && sms <= 64)
+        lk::k_moe_x<TG, TD, true, true><<<sms, 512, 0, st>>>(m.G, m.U, m.Dw, m.sel, m.wsel, m.x, m.hx, m.y, m.shq, (const __half*) m.shd, m.shh, m.gs, m.gstride, T, lk::xp_inv(T), m.cnt, m.mf);
+    else
+        lk::k_moe_x<TG, TD, true, false><<<sms, 512, 0, st>>>(m.G, m.U, m.Dw, m.sel, m.wsel, m.x, m.h, m.y, m.shq, (const __half*) m.shd, m.shh, m.gs, m.gstride, T, lk::xp_inv(T), m.cnt, m.mb);
+}
 bool leap_moe(int T, const MoeCall& m, int sms, cudaStream_t st) {
     if (T < 1 || T > 8 || sms < T) return false;
-    auto run = [&](auto g, auto d) {
-        constexpr int TG = decltype(g)::value, TD = decltype(d)::value;
-        if (m.hz && sms == 56) {
-            const lk::MoezPlan p = lk::moez_plan(T, sms);
-            with_moe_rows<TG, TD>(p.T0, [&](auto t) {
-                constexpr int TS = decltype(t)::value;
-                lk::k_moe_z<TG, TD, TS><<<sms, 17 * 32, lk::moez_sm(p), st>>>(m.G, m.U, m.Dw, m.sel, m.wsel, m.x, m.hz, m.y, m.shq, (const __half*) m.shd, m.shh, m.gs, m.gstride, T, p, 0u, m.mz);
-            });
-        } else if (m.merge && m.hx && T > 1 && sms >= lk::LEAP_T * lk::N / 512 && sms <= 56)
-            lk::k_moe_m<TG, TD><<<sms, 512, lk::moem_sm(T), st>>>(m.G, m.U, m.Dw, m.sel, m.wsel, m.x, m.hx, m.y, m.shq, (const __half*) m.shd, m.shh, m.gs, m.gstride, T, lk::xp_inv(T),
-                                                                  lk::moem_n0(T), lk::moem_nb0(T, sms), m.cnt, m.mf);
-        else if (m.hx && sms >= lk::LEAP_T * lk::N / 512 && sms <= 64)
-            lk::k_moe_x<TG, TD, true, true><<<sms, 512, 0, st>>>(m.G, m.U, m.Dw, m.sel, m.wsel, m.x, m.hx, m.y, m.shq, (const __half*) m.shd, m.shh, m.gs, m.gstride, T, lk::xp_inv(T), m.cnt, m.mf);
-        else
-            lk::k_moe_x<TG, TD, true, false><<<sms, 512, 0, st>>>(m.G, m.U, m.Dw, m.sel, m.wsel, m.x, m.h, m.y, m.shq, (const __half*) m.shd, m.shh, m.gs, m.gstride, T, lk::xp_inv(T), m.cnt, m.mb);
-    };
-    const std::integral_constant<int, lk::T_Q4_K> g4{};
-    const std::integral_constant<int, lk::T_Q5_K> g5{};
-    const std::integral_constant<int, lk::T_Q6_KX> d6{};
-    if (m.gu_type == lk::T_Q4_K && m.d_type == lk::T_Q6_KX) run(g4, d6);
-    else if (m.gu_type == lk::T_Q4_K && m.d_type == lk::T_Q5_K) run(g4, g5);
-    else if (m.gu_type == lk::T_Q5_K && m.d_type == lk::T_Q6_KX) run(g5, d6);
-    else if (m.gu_type == lk::T_Q5_K && m.d_type == lk::T_Q5_K) run(g5, g5);
+    if (m.gu_type == lk::T_Q4_K && m.d_type == lk::T_Q6_KX) moe_run<lk::T_Q4_K, lk::T_Q6_KX>(T, m, sms, st);
+    else if (m.gu_type == lk::T_Q4_K && m.d_type == lk::T_Q5_K) moe_run<lk::T_Q4_K, lk::T_Q5_K>(T, m, sms, st);
+    else if (m.gu_type == lk::T_Q5_K && m.d_type == lk::T_Q6_KX) moe_run<lk::T_Q5_K, lk::T_Q6_KX>(T, m, sms, st);
+    else if (m.gu_type == lk::T_Q5_K && m.d_type == lk::T_Q5_K) moe_run<lk::T_Q5_K, lk::T_Q5_K>(T, m, sms, st);
     else return false;
     return true;
 }
