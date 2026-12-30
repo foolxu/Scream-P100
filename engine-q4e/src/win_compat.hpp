@@ -179,6 +179,9 @@ inline int setenv_impl(const char* name, const char* value, int overwrite) {
     if (!overwrite && std::getenv(name) != nullptr) return 0;
     return _putenv_s(name, value);
 }
+// 30 Dec 2026: Q4E_SWEEP's sw_more() clears an env var with unsetenv() when a sweep line resets it.
+// _putenv_s with a null value removes the variable from the environment.
+inline int unsetenv_impl(const char* name) { return _putenv_s(name, nullptr); }
 
 // 17 Dec 2026: Q4E_READ_POWER's ReadPower (q4e_pf_read.cuh) uses a few POSIX calls.
 // It is off by default on Windows (Q4E_READ_POWER unset => no thread, no work), but the
@@ -202,6 +205,10 @@ inline int popcount_impl(unsigned int x) {
 }  // namespace q4e_win
 
 #define setenv q4e_win::setenv_impl
+#ifdef unsetenv
+#undef unsetenv
+#endif
+#define unsetenv q4e_win::unsetenv_impl
 #define mmap q4e_win::mmap_impl
 #define munmap q4e_win::munmap_impl
 #define syscall q4e_win::syscall_impl
