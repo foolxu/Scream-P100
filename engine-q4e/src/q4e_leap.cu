@@ -116,8 +116,8 @@ bool leap_eh(int T, const int8_t* q, const void* d, const float* x, float* y, cu
 size_t leap_rec_words() { return (size_t) 2 * lk::RC_OW; }
 bool leap_gdn_out(int T, const GdnCall& g, cudaStream_t st) {
     return with_rows(T, [&](auto t) {
-        constexpr int TT = decltype(t)::value;
-        auto run = [&](auto put) {
+        auto run = [&](auto put, auto tt) {
+            constexpr int TT = decltype(tt)::value;
             constexpr bool PUT = decltype(put)::value;
             if constexpr (PUT && TT > 1 && TT <= lk::RC_T)
                 if (g.oc) {
@@ -132,19 +132,19 @@ bool leap_gdn_out(int T, const GdnCall& g, cudaStream_t st) {
                 lk::k_w_gdn_out<TT, true, PUT, false><<<lk::GO_BLOCKS, lk::GS_THREADS, lk::GoT<TT, PUT>::SM, st>>>(
                     g.qkvz, g.cw, g.cst, g.csnap, g.S, g.dt_bias, g.ssm_a, g.nw, g.o, g.eps, g.snap, g.psnap, g.xw, g.xn, g.q, (const __half*) g.d, g.Y, g.ldy, g.xout, g.gb);
         };
-        if (g.xout) run(std::true_type{});
-        else run(std::false_type{});
+        if (g.xout) run(std::true_type{}, t);
+        else run(std::false_type{}, t);
     });
 }
 bool leap_att_out(int T, const AttCall& a, cudaStream_t st) {
     return with_rows(T, [&](auto t) {
-        constexpr int TT = decltype(t)::value;
-        auto run = [&](auto put) {
+        auto run = [&](auto put, auto tt) {
+            constexpr int TT = decltype(tt)::value;
             constexpr bool PUT = decltype(put)::value;
             lk::k_w_att_out<TT, PUT><<<lk::GO_BLOCKS, lk::GS_THREADS, lk::GoT<TT, PUT>::SM, st>>>(a.part, a.ppos, a.pl, a.pln, a.qkv, a.ax, a.q, (const __half*) a.d, a.Y, a.ldy, a.xout, a.gf);
         };
-        if (a.xout) run(std::true_type{});
-        else run(std::false_type{});
+        if (a.xout) run(std::true_type{}, t);
+        else run(std::false_type{}, t);
     });
 }
 bool leap_moe(int T, const MoeCall& m, int sms, cudaStream_t st) {
