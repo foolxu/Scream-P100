@@ -78,9 +78,11 @@ for step in steps:
     if mset:
         env[mset.group(1)] = mset.group(2).strip('"')
         continue
-    r = subprocess.run(step, shell=True, cwd=str(K), env=env)
+    # cmd /c strips the first and last quote when the command starts with '"', which breaks quoted paths
+    # like "C:\Program Files\...\bin\cicc"; a leading space disables that cmd.exe quoting rule.
+    r = subprocess.run(["cmd", "/d", "/c", " " + step], cwd=str(K), env=env)
     if r.returncode != 0:
-        sys.exit(f"build-win-sassfix: step failed ({r.returncode}): {step[:300]}")
+        sys.exit(f"build-win-sassfix: step failed ({r.returncode}): {step}")
     if "ptxas" in step.lower():
         m = CUBIN.search(step)
         if not m:
