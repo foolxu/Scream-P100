@@ -28,12 +28,17 @@ FIX = ROOT / "engine-mg" / "tools" / "sassfix.py"
 SRC = HERE / "src" / "q4e.cu"
 OBJ = B / "q4e.obj"
 CUBIN = re.compile(r'-o\s+"?([^"\s]+\.cubin)"?', re.IGNORECASE)
+VARDEF = re.compile(r'^[A-Za-z_]\w*=')
 
 if not FIX.is_file():
     sys.exit(f"build-win-sassfix: missing {FIX}")
 if K.exists():
     shutil.rmtree(K)
 K.mkdir(parents=True)
+
+# nvcc.exe's directory also holds cicc.exe, ptxas.exe and fatbinary.exe; Windows dryrun prints "%CICC_PATH%\cicc"
+nvcc_path = Path(shutil.which(NVCC) or NVCC).resolve()
+cicc_dir = str(nvcc_path.parent)
 
 # dryrun from K so that all relative paths in the emitted steps are relative to K (as build.sh's `cd "$K"` does)
 cmd = [NVCC] + NVFLAGS + ["--keep", "--keep-dir", str(K), "--dryrun", "-c", "-o", str(OBJ), str(SRC)]
@@ -44,15 +49,29 @@ if p.returncode != 0:
     print(raw[-6000:])
     sys.exit(p.returncode)
 
-steps = [ln.strip()[4:] for ln in raw.splitlines() if ln.strip().startswith("# $ ")]
-if not steps:
-    steps = [ln.strip()[2:] for ln in raw.splitlines() if ln.strip().startswith("$ ")]
+steps = []
+for ln in raw.splitlines():
+    s = ln.strip()
+    if s.startswith("#$ "):
+        s = s[3:]
+    elif s.startswith("# $ "):
+        s = s[4:]
+    elif s.startswith("$ "):
+        s = s[2:]
+    else:
+        continue
+    if not s or VARDEF.match(s):
+        continue   # #$ INCLUDES=..., LIBRARIES=, CUDAFE_FLAGS=, PTXAS_FLAGS= are variable definitions, not commands
+    # Windows dryrun spells the cicc line with %CICC_PATH% and doubled quotes; normalize for cmd.exe
+    s = s.replace("%CICC_PATH%", cicc_dir).replace('""', '"')
+    steps.append(s)
 if not steps:
     print("build-win-sassfix: no steps in nvcc --dryrun output (saved " + str(K / "dryrun.txt") + ")")
     print(raw[-6000:])
     sys.exit(1)
 
 env = os.environ.copy()
+env["CICC_PATH"] = cicc_dir
 nfix = 0
 for step in steps:
     mset = re.match(r'^set\s+([A-Za-z_]\w*)=(.*)$', step, re.IGNORECASE)
