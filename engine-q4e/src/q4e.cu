@@ -3057,20 +3057,22 @@ struct Engine {
         if (!m.q8) throw std::runtime_error("q4e: the window needs Q8_0 here");
         if (((s_T >= 1 && s_T <= 6) || s_T == 8) && m.ncols == 2048 && m.nrows >= 2048 && !s_side && scale == 1.f && !acc && !gs && on("kdense")) {
             with_T([&](auto tt) {   // Q4E_ON=kdense: a block an SM, the rows spread evenly (the same sums)
+                // MSVC C2672: inner lambdas must derive their constants from their own parameter types, not capture an outer constexpr
+                auto go = [&](auto wpb, auto t) {
+                    constexpr int T = decltype(t)::value;
+                    constexpr int NG = T <= TG ? 1 : 2, TN = T / NG;
+                    constexpr int WPB = decltype(wpb)::value, RPW = 2;
+                    const dim3 g(std::min((m.nrows + WPB * RPW - 1) / (WPB * RPW), nsm() / NG), NG);
+                    const size_t sm = (size_t) TN * (N + N / 8) * 4;
+                    k_w_dense<TN, WPB, RPW, false, dc_of(TN), true><<<g, WPB * 32, sm, kc.st>>>(m.q8, m.q8d, X, ldx, Y, ldy, m.nrows, nullptr);
+                };
                 constexpr int T = decltype(tt)::value;
                 if constexpr (T <= 6 || T == 8) {
-                    constexpr int NG = T <= TG ? 1 : 2, TN = T / NG;
-                    auto go = [&](auto wpb) {
-                        constexpr int WPB = decltype(wpb)::value, RPW = 2;
-                        const dim3 g(std::min((m.nrows + WPB * RPW - 1) / (WPB * RPW), nsm() / NG), NG);
-                        const size_t sm = (size_t) TN * (N + N / 8) * 4;
-                        k_w_dense<TN, WPB, RPW, false, dc_of(TN), true><<<g, WPB * 32, sm, kc.st>>>(m.q8, m.q8d, X, ldx, Y, ldy, m.nrows, nullptr);
-                    };
                     // warps a block so that the rows come out in whole turns on 56 SMs: the output matrices' 2,048 (one turn), the attention's 4,608 (two), the
                     // recurrence's 6,176 (two)
-                    if (m.nrows <= 56 * 38) go(std::integral_constant<int, 19>{});
-                    else if (m.nrows <= 56 * 84) go(std::integral_constant<int, 21>{});
-                    else go(std::integral_constant<int, 28>{});
+                    if (m.nrows <= 56 * 38) go(std::integral_constant<int, 19>{}, tt);
+                    else if (m.nrows <= 56 * 84) go(std::integral_constant<int, 21>{}, tt);
+                    else go(std::integral_constant<int, 28>{}, tt);
                 }
             });
             return;
