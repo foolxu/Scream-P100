@@ -28,14 +28,13 @@ F="-O3 -std=c++17 -arch=$ARCH $P5000_DEF -ccbin $CXX -diag-suppress 177 -lineinf
 O=
 if [ "$MAIN" = src/hy41.cu ]; then
   if [ "$P5000" = 1 ]; then
-    # the P5000 build runs on processors without AVX-512: the same CPU experts with AVX2/FMA/F16C (checked when the engine starts)
-    "$CXX" -O3 -std=c++17 -Wall ${CPUFLAGS:--mavx2 -mfma -mf16c -mbmi2} -c "$D/src/hy41_cpu_avx2.cpp" -o "$W/cpu.o" & P1=$!
-  else
+    AVX2=1   # the P5000 build is for processors without AVX-512
+  elif [ -z "${AVX2:-}" ]; then
     # the processor's experts: AVX-512 code, or AVX2 on a machine without it (AVX2=1 / AVX2=0: a build for another machine). The engine checks at the start
-    if [ -z "${AVX2:-}" ]; then AVX2=0; for f in avx512f avx512bw avx512dq avx512vl; do grep -qw "$f" /proc/cpuinfo || AVX2=1; done; fi
-    [ "$AVX2" = 1 ] && CF="-mavx2 -mfma -mf16c -mbmi2" || CF="-mavx512f -mavx512bw -mavx512dq -mavx512vl -mfma -mf16c -mbmi2 -mprefer-vector-width=256"
-    "$CXX" -O3 -std=c++17 -Wall ${CPUFLAGS:-$CF} -c "$D/src/hy41_cpu.cpp" -o "$W/cpu.o" & P1=$!
+    AVX2=0; for f in avx512f avx512bw avx512dq avx512vl; do grep -qw "$f" /proc/cpuinfo || AVX2=1; done
   fi
+  [ "$AVX2" = 1 ] && CF="-mavx2 -mfma -mf16c -mbmi2" || CF="-mavx512f -mavx512bw -mavx512dq -mavx512vl -mfma -mf16c -mbmi2 -mprefer-vector-width=256"
+  "$CXX" -O3 -std=c++17 -Wall ${CPUFLAGS:-$CF} -c "$D/src/hy41_cpu.cpp" -o "$W/cpu.o" & P1=$!
   "$CXX" -O2 -std=c++17 -c "$D/src/gguf_min.cpp" -o "$W/gguf.o" & P2=$!
   "$CXX" -O2 -std=c++17 -c "$D/src/q4e_serve.cpp" -o "$W/serve.o" & P3=$!
   O="$W/cpu.o $W/gguf.o $W/serve.o"
@@ -65,5 +64,5 @@ K
   grep "^sassfix.*HFMA2" "$W/log" | awk '{a += $(NF-2); b += $NF; n++} END {if (n) print "sassfix: " n " kernels, bank conflicts " a " -> " b}'
 fi
 if [ -n "$O" ]; then wait $P1 && wait $P2 && wait $P3 || exit 1; fi
-[ -n "$O" ] && O="$O -lcublas"
+if [ -n "$O" ] || grep -q "<cublas" "$D/$MAIN"; then O="$O -lcublas"; fi
 nvcc -arch="$ARCH" -ccbin "$CXX" -o "$OUT.new" "$W/main.o" $O -lpthread && mv "$OUT.new" "$OUT" && echo "build: $OUT"

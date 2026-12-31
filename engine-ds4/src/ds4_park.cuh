@@ -72,6 +72,7 @@ struct Park {
     size_t bytes[2] = {}, held = 0, budget = 0, keep_free = 0;
     int min_len = 512, min_gain = 256;
     long tick = 0;
+    std::function<void(const Conv&)> leaves;   // the oldest one, before it goes (ds4_park_disk.cuh)
 
     bool on() const { return budget > 0; }
     static int common(const std::vector<int>& a, const int* ids, int n) {
@@ -109,6 +110,7 @@ struct Park {
         }
         if (best < 0) return false;
         std::fprintf(stderr, "ds4 serve: a parked conversation of %zu tokens goes (%s)\n", conv[(size_t) best]->toks.size(), fam ? "an older form of this one" : "the oldest");
+        if (!fam && leaves) leaves(*conv[(size_t) best]);
         conv.erase(conv.begin() + best);
         return true;
     }

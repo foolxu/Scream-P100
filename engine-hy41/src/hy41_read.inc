@@ -142,6 +142,52 @@ void give_back(bool fill) {                     // the slots to the experts agai
 }
 // Slices go in turn through two streams, each with scratch of its own: a launch of few blocks leaves cores idle, the other lane's fill them. Within a
 // step no slice needs another one's results; between the steps meet() puts each lane behind both
+// ---- what a better guess is learned from (hy41_learn.cuh): the sums of this card's tokens
+struct Lrn { float *sums = nullptr, *x[2], *y, *post; long n = 0; } lrn[NC];
+static constexpr size_t LXX = 300 * 16384, LXY = 96 * 16384;   // tiles of 128 x 128
+float* learn_at(Card& C, int v, int il) { return lrn[C.c].sums + (size_t) ((il - 1) * 2 + v) * (LXX + LXY); }
+void learn_alloc(Card& C) {
+    if (!env_i("HY41_LEARN", 0) || !a.chunk) return;
+    Lrn& L = lrn[C.c];
+    const size_t nr = chunk_up(a.chunk) / 2, all = (size_t) (lim - 1) * 2 * (LXX + LXY) * 4;
+    L.sums = (float*) C.dalloc(all);
+    CK(cudaMemset(L.sums, 0, all));
+    for (float*& x : L.x) x = (float*) C.dalloc(nr * N * 4);
+    L.y = (float*) C.dalloc(nr * NE * 4), L.post = (float*) C.dalloc(nr * HC * 4);
+}
+void learn_x(Card& C, int il, int v, int r, int n) {   // the streams of own rows r .. as layer il's router would read them now
+    Pf& P = P_[C.c];
+    const Layer& l = C.L[il];
+    k_hc_mix<<<dim3(n, HCB), 256, 0, C.s>>>(P.R + (size_t) r * DR, l.hcf.fn, 2 * HC, P.hp);
+    k_hc_fin<><<<n, 256, 0, C.s>>>(P.R + (size_t) r * DR, P.hp, l.hcf, 2 * HC, lrn[C.c].post + (size_t) r * HC, l.fn, lrn[C.c].x[v] + (size_t) r * N, nullptr, nullptr);
+}
+void learn_add(Card& C, int il) {   // behind the router of all slices
+    Lrn& L = lrn[C.c];
+    const Span o = own(C.c, (int) sl.size() - 1);
+    const int n = o.r + o.n();
+    if (il) {
+        for (int v = 0; v < 2; ++v) {
+            float* p = learn_at(C, v, il);
+            k_xty<<<300, 128, 0, C.s>>>(L.x[v], N, L.x[v], N, 0, n, true, p), k_xty<<<96, 128, 0, C.s>>>(L.x[v], N, L.y, NE, 4, n, false, p + LXX);
+        }
+        if (il == 1) L.n += n;
+    }
+    if (il + 1 < lim) for (int i = 0; i < (int) sl.size(); ++i) if (const Span q = own(C.c, i); q.n()) learn_x(C, il + 1, 0, q.r, q.n());
+}
+void learn_save(const std::string& name) {   // both cards' sums added: tokens, layers (two int64), then for each layer and v the tiles of x x^T and x y^T
+    FILE* f = std::fopen(name.c_str(), "wb");
+    if (!f || !lrn[0].sums) { std::printf("nothing learned\n"); return; }
+    const int64_t h[2] = {lrn[0].n + lrn[1].n, lim - 1};
+    std::fwrite(h, 8, 2, f);
+    std::vector<float> a_(LXX + LXY), b_(LXX + LXY);
+    for (int il = 1; il < lim; ++il) for (int v = 0; v < 2; ++v) {
+        CK(cudaMemcpy(a_.data(), learn_at(K[0], v, il), a_.size() * 4, cudaMemcpyDeviceToHost)), CK(cudaMemcpy(b_.data(), learn_at(K[1], v, il), a_.size() * 4, cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < a_.size(); ++i) a_[i] += b_[i];
+        std::fwrite(a_.data(), 4, a_.size(), f);
+    }
+    std::fclose(f);
+    std::printf("learned from %ld tokens: %s\n", (long) h[0], name.c_str());
+}
 int nlanes() const { return std::max(1, std::min(lanes, lanes_max)); }
 int nxs() const { return std::max(1, std::min(xstreams, xs_max)); }
 struct Lane {
@@ -250,6 +296,7 @@ void st_front(Card& C, int il, int i) {
         }
         tk("front engram");
         hc_in(C, l.hca, l.an, o.r, n); tk("front hc");
+        if (lrn[C.c].sums && il) learn_x(C, il, 1, o.r, n);
         wait_on(C.s, P.ev_d[i]);   // (the last layer's inputs have left)
         half_rows(C, P.xn, N, N, n, P.xh + (size_t) o.a * N, N, P.xs + o.a);
         const __half* x = P.xh + (size_t) o.a * N;
@@ -438,6 +485,7 @@ void st_route(Card& C, int il, int i) {
         if (il) {
             tk("route rows");
             gm(C, l.router, x, P.xs + o.a, N, n, P.logit, NE), gm(C, l.rdown, x, P.xs + o.a, N, n, P.lat, LAT); tk("route router rdown");
+            if (lrn[C.c].sums) CK(cudaMemcpyAsync(lrn[C.c].y + (size_t) o.r * NE, P.logit, (size_t) n * NE * 4, cudaMemcpyDeviceToDevice, C.s));
             k_route_pf<<<n, 512, 0, C.s>>>(P.logit, l.bias, P.sel + at, P.w + at);
             tk("route pick");
             half_rows<1>(C, P.lat, LAT, LAT, n, P.lat16 + al, LAT, P.ls + o.a); tk("route rows");
@@ -780,7 +828,7 @@ void chunk_run(Card& C) {
             mark(1);
         }
         // the last layer's output is needed for the last token alone: its other tokens leave their rows and stop there
-        const int i0 = il + 1 == lim && il && !ref ? ns - 1 : 0;
+        const int i0 = il + 1 == lim && il && !ref && !lrn[C.c].sums ? ns - 1 : 0;
         const bool bd = banded(il);
         if (bd) {
             st_turn(C, il);
@@ -803,6 +851,7 @@ void chunk_run(Card& C) {
             if (ref) keep_own(C, i, P.xn, N, out_a[il]);
             st_route(C, il, i);
         }
+        if (lrn[C.c].sums) meet(C), learn_add(C, il), meet(C);
         bar.wait();
         mark(3);
         // the picks first: the host plans the experts' products while the cards compute the shared one

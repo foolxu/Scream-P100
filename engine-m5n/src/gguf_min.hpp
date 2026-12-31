@@ -31,6 +31,7 @@ class GgufMin {
 public:
     explicit GgufMin(const std::string& first_shard);
     ~GgufMin();
+    void rest() const;   // everything is read: the mapped pages go out of this process's page table (they stay in the file cache; a later read brings them back). Mapped, Linux keeps 50 GB of them like memory in use and swaps other memory out
     GgufMin(const GgufMin&) = delete;
     GgufMin& operator=(const GgufMin&) = delete;
     const GTensor& t(const std::string& name) const;   // throws when missing

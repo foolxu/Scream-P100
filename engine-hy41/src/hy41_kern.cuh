@@ -5,6 +5,18 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include "hy41_shapes.h"
+#include "hy41_stamp.cuh"
+// Whoever waits for a word in the card's memory rests between two looks. Many warps that ask without a pause keep a slice of the memory busy, and everything else that
+// has to pass there waits behind them: with 400 of them a copy from RAM took 1300 us instead of 155 (bench/mb_poll.cu)
+#ifdef HY41_BACK_VAR
+__constant__ int g_back = 300;
+#define HY41_REST g_back
+#else
+#ifndef HY41_REST
+#define HY41_REST 300                  // cycles
+#endif
+#endif
+__device__ __forceinline__ void breathe() { for (const unsigned c = (unsigned) clock(); (unsigned) clock() - c < (unsigned) HY41_REST;) {} }
 
 // Explicit guard for the Quadro P5000 (sm_61) paths added for that card only. The default (0) keeps the P100 (sm_60) kernels.
 #ifndef HY41_P5000
@@ -239,12 +251,34 @@ struct Xch {
     unsigned long long* send;
     const unsigned long long* recv;
 };
-__device__ __forceinline__ float x_wait(const volatile unsigned long long* o, int i, unsigned k) {
+#ifdef HY41_WHO   // (tests: which wait never ends: line, block, thread, a word, into mapped memory, and then the trap)
+__device__ unsigned* g_who;
+__device__ __forceinline__ void who(long long t0, unsigned line, unsigned word) {
+    if (clock64() - t0 < 1500000000LL) return;
+    if (atomicAdd(g_who, 1u) < 60) { const unsigned n = atomicAdd(g_who + 1, 4u); if (n < 240) { volatile unsigned* o = g_who + 4 + n; o[0] = line, o[1] = blockIdx.x, o[2] = threadIdx.x, o[3] = word; } }
+    __threadfence_system();
+    const long long t1 = clock64();
+    while (clock64() - t1 < 1500000000LL) {}
+    __trap();
+}
+#endif
+// A warp leaves a waiting loop as one. (On Pascal lanes that left such a loop one by one were not always together again behind it: some passed the next shuffles and the next meeting of the
+// block without the others, and put a word back to NONE that the others still waited for. All 32 lanes have to be there)
+__device__ __forceinline__ bool all_here(bool c) { return __all_sync(0xffffffffu, c); }
+template <bool WARP = false> __device__ __forceinline__ float x_wait(const volatile unsigned long long* o, int i, unsigned k) {
     unsigned long long w = o[i];
+    if (WARP) {
+        for (const long long t0 = clock64(); !all_here((unsigned) (w >> 32) == k); w = o[i]) { if (clock64() - t0 > 60000000000LL) __trap(); breathe(); }
+        return __uint_as_float((unsigned) w);
+    }
     if ((unsigned) (w >> 32) != k) {
         const long long t0 = clock64();
         do {
+            breathe();
             w = o[i];
+#ifdef HY41_WHO
+            who(t0, 1, (unsigned) (w >> 32) - k);
+#endif
             if (clock64() - t0 > 60000000000LL) __trap();
         } while ((unsigned) (w >> 32) != k);
     }
@@ -306,6 +340,18 @@ __device__ __forceinline__ void rope_pair(float& a, float& b, float pos, int i, 
     sincosf(pos * powf(base, -2.0f * i / ROT), &s, &c);
     const float x = a, y = b;
     a = x * c - y * s, b = x * s + y * c;
+}
+// A window's cosines and sines, once for all its layers (k_start): [RP_N][TW][ROT / 2]. 0: the window layers', 1: the sparse layers', 2: theirs at the first
+// position of a token's group of the indexer
+constexpr int RP_N = 3;
+__device__ __forceinline__ void rope_row(float2* rope, int t, int what, int i, int p, float base) {   // (the numbers rope_pair turns with)
+    float s, c;
+    sincosf(rope_at(what == 2 ? p / KPOOL * KPOOL : p, i) * powf(base, -2.0f * i / ROT), &s, &c);
+    rope[(size_t) (what * TW + t) * (ROT / 2) + i] = make_float2(c, s);
+}
+__device__ __forceinline__ void rope_by(float& a, float& b, float2 cs) {
+    const float x = a, y = b;
+    a = x * cs.x - y * cs.y, b = x * cs.y + y * cs.x;
 }
 // block (t, 0): the query latent / its rms * w, in place; (t, 1): the K/V row [rms(c) w (512) | k_pe roped (64)] into the cache; (t, 2): the
 // indexer's key / rms * w
@@ -452,14 +498,18 @@ __global__ void k_sigmul(float* a, const float* g, int n) {   // a *= sigmoid(g)
 struct IxW { const float *cv, *cg, *ape, *nrm; };   // value and gate [128][128], [4][128], [128]
 // token t's value and gate rows into the ring; the groups its window completes are pooled: softmax over the four gates (+ ape) a channel, rms * w,
 // rope of the last 64 at the group's first position. One block a window (tokens in order)
-__global__ void __launch_bounds__(128) k_idx_put(const float* ik, IxW W, const int* pos, int T, float base, float* ivg, __half* pooled) {
+// (rope: the window's table 2)
+__global__ void __launch_bounds__(128) k_idx_put(const float* ik, IxW W, const int* pos, int T, const float2* rope, float* ivg, __half* pooled) {
+    STAMP0(4);
     __shared__ float red[32], v[IXD], x[IXD];
     const int i = threadIdx.x;
+#pragma unroll 1
     for (int t = 0; t < T; ++t) {
         const int p = pos[t];
         x[i] = ik[(size_t) t * IXD + i];
         __syncthreads();
         float a = 0, b = 0;
+#pragma unroll 4
         for (int j = 0; j < IXD; ++j) a = fmaf(W.cv[i * IXD + j], x[j], a), b = fmaf(W.cg[i * IXD + j], x[j], b);
         ivg[(size_t) (p % IVR) * 2 * IXD + i] = a, ivg[(size_t) (p % IVR) * 2 * IXD + IXD + i] = b;
         __syncthreads();
@@ -476,7 +526,7 @@ __global__ void __launch_bounds__(128) k_idx_put(const float* ik, IxW W, const i
         y /= s;
         v[i] = y * rsqrtf(block_sum(y * y, red) / IXD + EPS) * W.nrm[i];
         __syncthreads();
-        if (i < ROT / 2) rope_pair(v[IXD - ROT + 2 * i], v[IXD - ROT + 2 * i + 1], rope_at(g * KPOOL, i), i, base);
+        if (i < ROT / 2) rope_by(v[IXD - ROT + 2 * i], v[IXD - ROT + 2 * i + 1], rope[t * (ROT / 2) + i]);
         __syncthreads();
         pooled[(size_t) g * IXD + i] = __float2half(v[i]);
         __syncthreads();
@@ -484,13 +534,16 @@ __global__ void __launch_bounds__(128) k_idx_put(const float* ik, IxW W, const i
 }
 // scores of the complete groups before each token's own: sum_h w_h relu(q_h . pooled_g) / sqrt(16 * 128). Grid (ng / 8, T): a warp a group
 __global__ void __launch_bounds__(256) k_idx_score(const float* __restrict__ iq, const float* __restrict__ iw, const __half* __restrict__ pooled, const int* __restrict__ pos,
-                                                   int ng, float base, float* __restrict__ acc) {
+                                                   int ng, const float2* __restrict__ rope, float* __restrict__ acc) {   // rope: the window's table 1
     __shared__ float q[IXH][IXD];
+    STAMP0(5);
     const int t = blockIdx.y, g = blockIdx.x * 8 + (threadIdx.x >> 5), l = threadIdx.x & 31;
+#pragma unroll 1
     for (int i = threadIdx.x; i < IXH * IXD; i += 256) q[i / IXD][i % IXD] = iq[(size_t) t * IXH * IXD + i];
     __syncthreads();
+#pragma unroll 1
     for (int i = threadIdx.x; i < IXH * ROT / 2; i += 256)
-        rope_pair(q[i / (ROT / 2)][IXD - ROT + 2 * (i % (ROT / 2))], q[i / (ROT / 2)][IXD - ROT + 2 * (i % (ROT / 2)) + 1], rope_at(pos[t], i % (ROT / 2)), i % (ROT / 2), base);
+        rope_by(q[i / (ROT / 2)][IXD - ROT + 2 * (i % (ROT / 2))], q[i / (ROT / 2)][IXD - ROT + 2 * (i % (ROT / 2)) + 1], rope[t * (ROT / 2) + i % (ROT / 2)]);
     __syncthreads();
     if (g >= pos[t] / KPOOL) return;
     float k[4], s = 0;
@@ -531,6 +584,7 @@ __global__ void __launch_bounds__(1024) k_idx_topk(const float* acc, int ng, con
     __shared__ unsigned hist[256];
     __shared__ int ws[32], tot, base, tb;
     __shared__ unsigned pick, left;
+    STAMP0(6);
     const int t = blockIdx.x, th = threadIdx.x, p = pos ? pos[t] : p0 + t, vis = p / KPOOL;
     if (vis <= TOPPOOL) {
         if (th == 0) nsel[t] = -1;
@@ -671,7 +725,9 @@ struct ExpJobs {
     int* slot;         // [T TK]
     int* first;        // [T TK + 1]
     int* pick;         // [T TK] the picks (t * TK + k), grouped by job
+    int* tick = nullptr;   // [T TK] a pick's: 0, or 1 + the low 16 bits of the ticket of a copy that is still on its way into its slot (hy41_turn.cuh)
 };
+constexpr int SLOT_BITS = 14;   // an entry of the experts' table: the slot, and above it such a ticket
 __global__ void __launch_bounds__(TW * TK) k_route_jobs(const int* sel, int T, ExpJobs J) {
     __shared__ int s[TW * TK], ord[TW * TK], fs[TW * TK];
     const int i = threadIdx.x, n = T * TK;
@@ -713,23 +769,25 @@ __device__ __forceinline__ __half2 word_dot(uint32_t w, const uint4 x, __half2 a
     a = p5_hfma2(p2, as_h2(x.z), a);
     return p5_hfma2(p3, as_h2(x.w), a);
 }
-template <int G>   // rows 4 rq .. + 3 of a strip times JT inputs, added over the strip's groups and the warp's column lanes
-__device__ __forceinline__ void strip_dot(const uint8_t* W, const uint8_t* S, int strip, int lane, const uint4* const (&x)[2], int jn, float (&acc)[2][4]) {
+template <int JT>   // rows 4 rq .. + 3 of a strip times JT inputs, added over the strip's G groups (an even number) and the warp's column lanes
+__device__ __forceinline__ void strip_dot(const int G, const uint8_t* W, const uint8_t* S, int strip, int lane, const uint4* const (&x)[JT], int jn, float (&acc)[JT][4]) {
     const int rq = lane >> 3, cb = lane & 7;
     const uint4* w = (const uint4*) (W + (size_t) strip * G * 1024) + rq;
     const uint2* sc = (const uint2*) (S + (size_t) strip * G * 32) + rq;
 #pragma unroll
-    for (int j = 0; j < 2; ++j)
+    for (int j = 0; j < JT; ++j)
 #pragma unroll
         for (int r = 0; r < 4; ++r) acc[j][r] = 0.f;
-#pragma unroll 2
-    for (int g = 0; g < G; ++g) {
+#pragma unroll 1
+    for (int g0 = 0; g0 < G; g0 += 2)
+#pragma unroll
+    for (int g = g0; g < g0 + 2; ++g) {
         const uint4 a = __ldg(w + g * 64 + cb * 4), b = __ldg(w + g * 64 + (cb + 8) * 4);
         const uint2 s2 = __ldg(sc + g * 4);
         const float s[4] = {bf2f(s2.x), __uint_as_float(s2.x & 0xffff0000u), bf2f(s2.y), __uint_as_float(s2.y & 0xffff0000u)};
         const uint32_t wa[4] = {a.x, a.y, a.z, a.w}, wb[4] = {b.x, b.y, b.z, b.w};
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
+        for (int j = 0; j < JT; ++j) {
             if (j >= jn) break;
             const uint4 xa = __ldg(x[j] + g * 16 + cb), xb = __ldg(x[j] + g * 16 + cb + 8);
 #if HY41_P5000
@@ -752,53 +810,59 @@ __device__ __forceinline__ void strip_dot(const uint8_t* W, const uint8_t* S, in
         }
     }
 #pragma unroll
-    for (int j = 0; j < 2; ++j)
+    for (int j = 0; j < JT; ++j)
 #pragma unroll
         for (int r = 0; r < 4; ++r)
 #pragma unroll
             for (int o = 4; o; o >>= 1) acc[j][r] += __shfl_xor_sync(0xffffffffu, acc[j][r], o);
 }
-// gate and up of a job's strips: h = silu(min(g, 10)) clamp(u, 10) of 768 units, FP16 in x_at's order. Grid (48 / 8, T TK)
-__global__ void __launch_bounds__(256) k_exp_gu(const uint8_t* pool, ExpJobs J, const __half* x16, const float* xs, __half* h16) {
+// An expert's three matrices for the tokens that picked it, in two launches of one code. 0: gate and up of a job's strips, h = silu(min(g, 10)) clamp(u, 10) of
+// 768 units, FP16 in x_at's order: grid (48 / 8, T TK). 1: y[pick] = w * down . h: grid (96 / 8, T TK). JT: tokens at a time (1: a window of one token, where
+// no expert is picked twice)
+struct ExpA { const uint8_t* pool; ExpJobs J; const __half* x16; const float* xs; __half* h16; const float* wp; float* y; int down; unsigned* arrived; };   // arrived: the copies' last ticket (0: every expert is there)
+template <int JT> __global__ void __launch_bounds__(256) k_exp(const ExpA A) {
     const int job = blockIdx.y;
-    if (job >= *J.n) return;
-    const uint8_t* E = pool + (size_t) J.slot[job] * HALF_EXP;
-    const int strip = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31, rq = lane >> 3, cb = lane & 7, j0 = J.first[job], j1 = J.first[job + 1];
-    for (int j = j0; j < j1; j += 2) {
-        const int jn = min(2, j1 - j), pk[2] = {J.pick[j], J.pick[jn > 1 ? j + 1 : j]};
-        const uint4* const x[2] = {(const uint4*) (x16 + (size_t) (pk[0] / TK) * LAT), (const uint4*) (x16 + (size_t) (pk[1] / TK) * LAT)};
-        float g[2][4], u[2][4];
-        strip_dot<12>(E + OFF_G, E + OFF_GS, strip, lane, x, jn, g);
-        strip_dot<12>(E + OFF_U, E + OFF_US, strip, lane, x, jn, u);
-        if (cb >= 4) continue;   // lanes 0 .. 3 of a row quad: a row each
-        const int c = strip * 16 + rq * 4 + cb;
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            if (i >= jn) break;
-            const float s = xs[pk[i] / TK];
-            float a = cb == 0 ? g[i][0] : cb == 1 ? g[i][1] : cb == 2 ? g[i][2] : g[i][3], b = cb == 0 ? u[i][0] : cb == 1 ? u[i][1] : cb == 2 ? u[i][2] : u[i][3];
-            a = fminf(a * s, CLAMP), b = fmaxf(fminf(b * s, CLAMP), -CLAMP);
-            h16[(size_t) pk[i] * FEC + x_at(c)] = __float2half(a * sigm(a) * b);
-        }
+    if (blockIdx.x + job + threadIdx.x == 0) STAMP((A.J.tick ? 9 : 14) + A.down, *A.J.n);
+    if (job >= *A.J.n) return;
+    if (A.arrived) if (const unsigned k = (unsigned) A.J.tick[A.J.pick[A.J.first[job]]]) {   // (an expert on its way: one thread asks for its block)
+        if (threadIdx.x == 0)
+            for (const long long t0 = clock64(); ((*(const volatile unsigned*) A.arrived + 1u - k) & 0xffffu) >= 0x8000u; breathe()) if (clock64() - t0 > 60000000000LL) __trap();
+        __syncthreads();
+        if (blockIdx.x + threadIdx.x == 0 && !A.down) STAMP(20, k);
     }
-}
-// y[pick] = w * down . h; grid (96 / 8, T TK)
-__global__ void __launch_bounds__(256) k_exp_down(const uint8_t* pool, ExpJobs J, const __half* h16, const float* wp, float* y) {
-    const int job = blockIdx.y;
-    if (job >= *J.n) return;
-    const uint8_t* E = pool + (size_t) J.slot[job] * HALF_EXP;
-    const int strip = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31, rq = lane >> 3, cb = lane & 7, j0 = J.first[job], j1 = J.first[job + 1];
-    for (int j = j0; j < j1; j += 2) {
-        const int jn = min(2, j1 - j), pk[2] = {J.pick[j], J.pick[jn > 1 ? j + 1 : j]};
-        const uint4* const x[2] = {(const uint4*) (h16 + (size_t) pk[0] * FEC), (const uint4*) (h16 + (size_t) pk[1] * FEC)};
-        float d[2][4];
-        strip_dot<6>(E + OFF_D, E + OFF_DS, strip, lane, x, jn, d);
-        if (cb >= 4) continue;
-        const int r = strip * 16 + rq * 4 + cb;
+    const uint8_t* E = A.pool + (size_t) A.J.slot[job] * HALF_EXP;
+    const int strip = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31, rq = lane >> 3, cb = lane & 7, j0 = A.J.first[job], j1 = A.J.first[job + 1], c = strip * 16 + rq * 4 + cb;
+#pragma unroll 1
+    for (int j = j0; j < j1; j += JT) {
+        const int jn = min(JT, j1 - j);
+        int pk[JT];
+        const uint4* x[JT];
+        float g[JT][4], u[JT][4];
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < JT; ++i) {
+            pk[i] = A.J.pick[i < jn ? j + i : j], x[i] = (const uint4*) (A.down ? A.h16 + (size_t) pk[i] * FEC : A.x16 + (size_t) (pk[i] / TK) * LAT);
+#pragma unroll
+            for (int r = 0; r < 4; ++r) u[i][r] = 0.f;
+        }
+#pragma unroll 1
+        for (int m = A.down ? 2 : 0; m < (A.down ? 3 : 2); ++m) {   // gate, up | down: the code once
+#pragma unroll
+            for (int i = 0; i < JT; ++i)
+#pragma unroll
+                for (int r = 0; r < 4; ++r) g[i][r] = u[i][r];
+            strip_dot<JT>(m == 2 ? 6 : 12, E + (m == 0 ? OFF_G : m == 1 ? OFF_U : OFF_D), E + (m == 0 ? OFF_GS : m == 1 ? OFF_US : OFF_DS), strip, lane, x, jn, u);
+        }
+        if (cb >= 4) continue;   // lanes 0 .. 3 of a row quad: a row each
+#pragma unroll
+        for (int i = 0; i < JT; ++i) {
             if (i >= jn) break;
-            y[(size_t) pk[i] * LAT + r] = wp[pk[i]] * (cb == 0 ? d[i][0] : cb == 1 ? d[i][1] : cb == 2 ? d[i][2] : d[i][3]);
+            float a = cb == 0 ? g[i][0] : cb == 1 ? g[i][1] : cb == 2 ? g[i][2] : g[i][3], b = cb == 0 ? u[i][0] : cb == 1 ? u[i][1] : cb == 2 ? u[i][2] : u[i][3];
+            if (A.down) A.y[(size_t) pk[i] * LAT + c] = A.wp[pk[i]] * b;
+            else {
+                const float s = A.xs[pk[i] / TK];
+                a = fminf(a * s, CLAMP), b = fmaxf(fminf(b * s, CLAMP), -CLAMP);
+                A.h16[(size_t) pk[i] * FEC + x_at(c)] = __float2half(a * sigm(a) * b);
+            }
         }
     }
 }
@@ -876,10 +940,12 @@ __global__ void __launch_bounds__(1024) k_engram_apply(float* R, const float* kv
 }
 
 // ------------------------------------------------------------------ the ends
-__global__ void k_start(const float* emb, float* R, const int* hpos, int* pos) {   // the embedding (mapped memory) into every stream, the positions; grid (N / 256, T)
+// the embedding (mapped memory) into every stream, the positions and the table of their turns (b0, b1: the bases of the window and the sparse layers); grid (N / 256, T)
+__global__ void k_start(const float* emb, float* R, const int* hpos, int* pos, float2* rope, float b0, float b1) {
     const int t = blockIdx.y, i = blockIdx.x * 256 + threadIdx.x;
     const float v = emb[(size_t) t * N + i];
     if (i == 0) pos[t] = hpos[t];
+    if (i < RP_N * ROT / 2) rope_row(rope, t, i / (ROT / 2), i % (ROT / 2), hpos[t], i < ROT / 2 ? b0 : b1);
 #pragma unroll
     for (int c = 0; c < HC; ++c) R[(size_t) t * DR + c * N + i] = v;
 }
@@ -912,6 +978,7 @@ __global__ void __launch_bounds__(TW * TK) k_late(const volatile int* list, cons
     __shared__ int l[LN];
     const int i = threadIdx.x;
     const long long t0 = clock64();
+    STAMP0(11);
     if (i == 0)
         while (*told != seq)
             if (clock64() - t0 > 60000000000LL) __trap();
@@ -920,6 +987,7 @@ __global__ void __launch_bounds__(TW * TK) k_late(const volatile int* list, cons
     for (int j = 0; j < 2; ++j) if (i + j * TW * TK < LN) l[i + j * TW * TK] = list[i + j * TW * TK];   // (all of it in one trip over PCIe)
     __syncthreads();
     const int n = l[0];
+    if (i == 0) STAMP(12, n);
     if (i == 0) *J.n = n;
     const int np = n ? l[2 + LATE + n] : 0;
     if (i < n) J.slot[i] = l[2 + i];
@@ -933,7 +1001,8 @@ __global__ void __launch_bounds__(TW * TK) k_late(const volatile int* list, cons
     }
     if (i == 0) {
         const unsigned k = (unsigned) l[1];
-        while ((int) (atomicOr(ticket, 0u) - k) < 0)
+        for (; (int) (*(const volatile unsigned*) ticket - k) < 0; breathe())
             if (clock64() - t0 > 60000000000LL) __trap();
+        STAMP(13, n);
     }
 }

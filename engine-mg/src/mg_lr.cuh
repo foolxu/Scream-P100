@@ -11,6 +11,8 @@
 namespace mg {
 
 constexpr int WMAXB = 8;   // the most tokens a window takes (a token and 7 drafts), the rows of a drafter block
+constexpr int LWP = 4;     // column parts of k_lw (mg_lw.cuh)
+__host__ __device__ constexpr int lw_b(int nb, int k) { return nb * k / LWP; }   // column part k of nb superblocks begins here
 // the column parts of the products (tools/lrbench.cu): fixed, they decide the last bits; known at compile time, so a reader's loads of all parts are in
 // flight together (one after another they cost ~0.5 us each, 16 to 32 a kernel, 21 Dec)
 constexpr int SG_QKV = 6, SG_O = 4, SG_GU = 4, SG_D = 4, SG_HEAD = 1, SG_D2KV = 4, SG_D2FC = 5;
@@ -135,7 +137,7 @@ inline void to_il32(const uint8_t* src, int nrows, int nb, uint8_t* dst) {
 struct LrX {
     uint4* xh;    // [T][nb 32]
     float* ssn;   // [T][nb 8]
-    float* un;    // [T]
+    float* un;    // [LWP][WMAXB]: a scale for every column part
 };
 template <int STG, int NBX = NBD, int NSEG = 1>   // NBX: the most superblocks a vector may have; NSEG column parts of x0, ss floats apart
 __global__ void __launch_bounds__(1024) k_lrprep(const float* __restrict__ x0, int stride, int nb, LrX P, size_t ss = 0) {
@@ -186,7 +188,7 @@ __global__ void __launch_bounds__(1024) k_lrprep(const float* __restrict__ x0, i
     if (red[0] > 0.f) frexpf(red[0], &e);
     const int S = red[0] > 0.f ? 14 - e : 0;
     const float sc = ldexpf(1.f, S), sn = ldexpf(1.f, S - 24);
-    if (tid == 0) P.un[t] = ldexpf(1.f, 24 - S);
+    if (tid < LWP) P.un[tid * WMAXB + t] = ldexpf(1.f, 24 - S);
 #pragma unroll
     for (int k = 0; k < MAXU; ++k) {
         const int u = tid + k * NT;
@@ -237,7 +239,7 @@ __device__ __forceinline__ void lr_store(LrX P, int t, int nb, int u, bool on, f
     if (mx > 0.f) frexpf(mx, &e);
     const int S = mx > 0.f ? 14 - e : 0;
     const float sc = ldexpf(1.f, S), sn = ldexpf(1.f, S - 24);
-    if (u == 0) P.un[t] = ldexpf(1.f, 24 - S);
+    if (u < LWP) P.un[u * WMAXB + t] = ldexpf(1.f, 24 - S);   // (a scale for every column part: here all the same)
     float sl = lo.x + lo.y + lo.z + lo.w, sh = hi.x + hi.y + hi.z + hi.w;
     for (int o = 1; o < 8; o <<= 1) {
         sl += __shfl_xor_sync(0xffffffffu, sl, o);
@@ -392,6 +394,7 @@ __global__ void __launch_bounds__(1024) k_argmax_t(const float* __restrict__ l0,
 
 // k_qk for windows: q | k | v | gate rows in nseg column parts ss floats apart; the sums, then k_qk's norms and RoPE; q and the gate
 // go back in place (part 0). Grid (QHC + 1, T)
+template <int NP = SG_QKV>
 __global__ void __launch_bounds__(128) k_qkw(float* __restrict__ qkvg, int stride, const float* __restrict__ qw, const float* __restrict__ kw,
                                              int pos0, int rope, float base, __half* __restrict__ Kc, __half* __restrict__ Vc, int cap,
                                              size_t ss) {
@@ -399,11 +402,11 @@ __global__ void __launch_bounds__(128) k_qkw(float* __restrict__ qkvg, int strid
     const int h = blockIdx.x, t = threadIdx.x, pos = pos0 + blockIdx.y;
     float* row = qkvg + (size_t) blockIdx.y * stride;
     auto pt = [&](int i) {
-        float a[SG_QKV];
+        float a[NP];
 #pragma unroll
-        for (int s = 0; s < SG_QKV; ++s) a[s] = row[(size_t) s * ss + i];
+        for (int s = 0; s < NP; ++s) a[s] = row[(size_t) s * ss + i];
 #pragma unroll
-        for (int s = 1; s < SG_QKV; ++s) a[0] += a[s];
+        for (int s = 1; s < NP; ++s) a[0] += a[s];
         return a[0];
     };
     const float own2 = pt(h < QHC ? QC + 2 * HD + h * HD + t : QC + HD + t);   // the gate, or V: loaded with the first
@@ -442,10 +445,13 @@ __device__ __forceinline__ uint32_t ord_key(float v) {
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 // x (n floats, ids base + i) or kin (n keys); out: k keys a block (descending)
+// Grid (blocks of 2048, rows ldx apart)
 __global__ void __launch_bounds__(1024) k_top_keys(const float* __restrict__ x, const unsigned long long* __restrict__ kin, int n,
-                                                   int base, int k, unsigned long long* __restrict__ kout) {
+                                                   int base, int k, unsigned long long* __restrict__ kout, int ldx = 0) {
     __shared__ unsigned long long s[2048];
     const int b0 = blockIdx.x * 2048;
+    if (x) x += (size_t) blockIdx.y * ldx;
+    kout += (size_t) blockIdx.y * gridDim.x * k;
     for (int j = threadIdx.x; j < 2048; j += 1024) {
         const int i = b0 + j;
         unsigned long long key = 0ull;

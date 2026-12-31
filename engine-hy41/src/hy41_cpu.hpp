@@ -9,17 +9,25 @@
 #include <vector>
 #include "hy41_shapes.h"
 
+#ifndef HY41_GS
+#define HY41_GS 6          // strips of 16 rows a task: 6 for eight threads (8 was best for six)
+#endif
 struct CpuJob {            // one expert for the tokens that picked it
     const uint8_t* half;
     int n, t[TW];
     float w[TW];
-    bool warm = false;     // its weights were on their way into the caches already (for the caller's estimates)
+    bool warm = false;     // its weights were on their way into the caches already (this and the rest: the caller's)
+    int slot = -1;         // a copy is on its way to the card, into this slot, there in so many us and with this ticket
+    float due = 0;
+    unsigned ticket = 0;
 };
 class CpuExperts {
 public:
-    CpuExperts(std::vector<int> cpus, int threads);   // the caller is one of the threads
+    // The caller is one of the threads. idle: one more on the core behind theirs, which works only while nobody else wants that core (and so draws whatever
+    // else Linux has to run away from the others')
+    CpuExperts(std::vector<int> cpus, int threads, bool idle = false);
     ~CpuExperts();
-    // out[t][LAT] = sum over the jobs of w * expert(lat[t]) for t < T (0 where no job names t)
+    // A window's list: out[t][LAT] = sum over the jobs of w * expert(lat[t]) for t < T <= TW (0 where no job names t)
     void run(const CpuJob* jobs, int n, const float* lat, int T, float* out) { start(jobs, n, lat, T, out), finish(); }
     void start(const CpuJob* jobs, int n, const float* lat, int T, float* out);   // the other threads begin
     void finish();                                                                // and the caller joins them
@@ -34,31 +42,47 @@ public:
         return e;
     }
     static constexpr int WARM = 16;
+    // Somebody who has nothing else to do until stop() is true: number i, behind the threads of its own (a launcher whose launches are out)
+    template <class F> void help(int i, F&& stop) {
+        for (unsigned seen = 0, g;;) {
+            while ((g = gen_.load(std::memory_order_acquire)) == seen) { if (stop()) return; __builtin_ia32_pause(); }
+            seen = g;
+            if ((g & 3) == AHEAD) {
+                for (int e = 0; e < nw_; ++e) for (int k = 0; k < WARM_STEPS && gen_.load(std::memory_order_relaxed) == g; ++k) touch(wl_[e].load(std::memory_order_relaxed), i, k);
+            } else if ((g & 3) == WINDOW) window(i, g);
+        }
+    }
     // a chunk's tokens (up to MOST): begin takes their inputs as the card's FP16 rows (k_rows16's order 1, times ls) and clears out, more adds experts
     static constexpr int MOST = 2048;
     void begin(const uint16_t* lat16, const float* ls, int T, float* out);
     void more(const CpuJob* jobs, int n);
     static bool supported();
+    static inline int helpers = 1;                // (tests) 0: the threads of its own alone
+    static inline std::atomic<long> again{0};    // tasks computed once more because Linux had put their thread aside
 private:
     struct Work;
     Work* w_;
     std::vector<std::thread> th_;
     std::vector<int> cpus_;
-    static constexpr int WARM_STEPS = 72;   // a thread's rows of an expert half, 4 KB each
+    static constexpr int WARM_STEPS = 9 * HY41_GS;   // a thread's rows of an expert half, 4 KB each
     std::atomic<const uint8_t*> wl_[WARM] = {};
     std::atomic<int> nw_{0};
-    std::atomic<unsigned> gen_{0};       // 2 x number + 1 where it asks for warm
+    enum { CHUNK, AHEAD, WINDOW };
+    std::atomic<unsigned> gen_{0};       // 4 x number + what it is: a chunk's list, something to read ahead, a window's list
     std::atomic<int> done_{0};
+    std::atomic<unsigned> open_{0};      // the window's list that is being worked at (0: none)
+    static constexpr int MOST_THREADS = 16;
+    struct alignas(64) Flag { std::atomic<int> v{0}; } puts_[MOST_THREADS];   // who is putting a result where it belongs
     std::atomic<bool> quit_{false};
     std::mutex mu_;
     std::condition_variable cv_;
     int nt_;
-    void loop(int i);
+    void loop(int i, bool idle);
     void part(int me);
+    void window(int me, unsigned g);
     void touch(const uint8_t* half, int me, int step) const;
-    void next(bool warm);
-    void go(const CpuJob* jobs, int n) { launch(jobs, n), finish(); }
-    void launch(const CpuJob* jobs, int n);
+    void next(int what);
+    void go(const CpuJob* jobs, int n);
 };
 void pin_to(const std::vector<int>& cpus);
 // For threads that help for a while: the cards' cores but the launchers' (empty: any). A new thread may run where the one that makes it may, and for the

@@ -12,18 +12,21 @@ for the older Hy4 flash.
 > ⚠️ **Test build, measured by us on one machine only.** One report came from [another](#another-machine). More are welcome in the
 > [issues](https://github.com/Megla123/Scream-P100/issues): your cards, CPU and RAM, the engine's first lines and its tok/s.
 
-![New on GitHub: Hy4.1 flash 220B on two Tesla P100: 47 tok/s writing code, 779 reading 16k tokens, 512k of context, a 1600 x 900 picture in 1.2 s](../docs/hy41-1225.jpg)
+![New on GitHub: Hy4.1 flash 220B on two Tesla P100: 48 tok/s writing code, 75 on a file edit, 779 reading 16k tokens, 512k of context, a 1600 x 900 picture in 1.2 s](../docs/hy41-1231.jpg)
 
-## Speed (24 Dec 2026)
+## Speed (31 Dec 2026)
 Two P100 16 GB at **125 W** a card (PCIe 3.0 x16, card to card), two Xeon Bronze 3106 (8 slow cores each, 1.7 GHz, AVX-512 without VNNI), 99 GB of RAM in
 unequal DIMMs, one conversation, greedy.
 
 | ✍️ Writing, up to 400 tokens a reply | code | maths | prose | a web page | a file back with one name changed |
 |---|---:|---:|---:|---:|---:|
-| through the server as it starts (with the model's DFly drafter) | **47 tok/s** | **58** | **41** | **59** | **69** |
-| the engine alone, without drafts | 35 | 39 | 38 | | |
+| through the server as it starts (with the model's DFly drafter) | **48.0 tok/s** | **63.1** | **44.2** | **61.5** | **75.0** |
+| the build of 25 December, in the same night | 47.6 | 58.6 | 42.9 | 58.6 | 68.1 |
 
-| 📖 Reading one prompt | time | tok/s | with the opt-in `HY41_READ_POWER=150` |
+Medians of three rounds (old) and four or more (new), the new build with a [learned guess](#a-better-guess-optional). A window of one, two or four tokens takes 21-24, 29-32 and 43-51 ms in these replies (25 December: 25-29, 32-36, 50-57). At the
+model card's temperature of 0.9, one round: 41, 56, 43, 59 and 71. After a document of 31,895 tokens two replies came at 41 and 46 tok/s (41 and 45).
+
+| 📖 Reading one prompt (24 December, and as fast now) | time | tok/s | with the opt-in `HY41_READ_POWER=150` |
 |---|---:|---:|---:|
 | 700 tokens | 1.8 s | 392 | |
 | 2,000 | 3.5 s | 579 | |
@@ -54,7 +57,7 @@ best token; where not, the two best were close):
 | windows of four | 0.0079 |
 | one chunk, the reading path | 0.0116 |
 
-These move a little from run to run (0.008 to 0.014 in ours): an expert on a card computes in FP16, the same one on a processor in 8 bits, and which ones are where
+That was the build of 24 December; the one of 31 December is at 0.0087 to 0.0123 in windows and 0.0118 as one chunk. These move a little from run to run (0.008 to 0.014 in ours): an expert on a card computes in FP16, the same one on a processor in 8 bits, and which ones are where
 depends on what was read before.
 
 The official recipe rounds every input of the experts and of three attention matrices to 8 bits. This engine keeps FP16 on the cards and
@@ -93,9 +96,9 @@ the new paths: `mb_pf` dense ~3.2-3.7 TFLOPS and experts ~3.5-5.6 TFLOPS with re
 ~3.7-5.5 TFLOPS, relative error ~2.1e-4; `mb_band` scores/weights/out relative error 2.8e-7/2.1e-4/2.0e-4 (P100 build
 1.7e-3/2.3e-4/1.1e-3); `mb_mv` k_mh gate T=8 dropped from ~772 us to 242-247 us on the P5000 and matches the f32 k_mv1
 within bench tolerance; `mb_p12` all shapes 0 wrong. Both P5000 and sm_60 builds compile. The P5000 build compiles the
-CPU expert kernels from `src/hy41_cpu_avx2.cpp` (AVX2/FMA/F16C, the same int4/int8 products, f32 accumulation and expert
-layout) instead of the AVX-512 `src/hy41_cpu.cpp`, so it starts on processors without AVX-512; the default sm_60 build
-still uses `hy41_cpu.cpp` and requires AVX-512 at run time. This host's page-lock limit is 200 GiB (`ulimit -Sl`/`-Hl`),
+CPU experts for AVX2/FMA/F16C (the same int4/int8 products, f32 accumulation and expert layout), so it starts on processors
+without AVX-512. (Until 31 Dec 2026 they had a source file of their own, `src/hy41_cpu_avx2.cpp`; now both come from
+`src/hy41_cpu.cpp`. The joined launches of that day are for the P100 only, and the numbers below are from before it.) This host's page-lock limit is 200 GiB (`ulimit -Sl`/`-Hl`),
 enough for the 77 GB expert buffer.
 
 **Real Hy4.1 model.** The official 128 INT4 shards in `models/hy41` plus the 35.6 GB Engram GGUF
@@ -158,10 +161,13 @@ conversation grows.
 | `HY41_CHUNK` / `HY41_CHUNK_MIN` | 16384 / 48 | a prompt's chunks; shorter reads go in windows of up to 8 |
 | `HY41_STAGE` / `HY41_LEAD` | 24 / 256 | while reading: 16-packs of experts on their way at most; up to 2,048 tokens one leaves before the picks are known for every so many tokens (0: none) |
 | `HY41_BAND` | 2048 | from this many tokens a chunk on, the window layers work with keys and values per head (0: never) |
-| `HY41_CPU_THREADS` / `HY41_NODES` | 6 a card / as the cards are | threads that compute experts; the processors' nodes of card 0 and 1, as `0,1` |
-| `HY41_PCIE_US` | 160 | what a missing expert's copy costs: the split between PCIe and the processors |
+| `HY41_CPU_THREADS` / `HY41_NODES` | 6 a card (8 from ten cores on) / as the cards are | threads that compute experts; the processors' nodes of card 0 and 1, as `0,1` |
+| `HY41_CPU_HELPERS` | 1 | the two cores that are left help with experts while nobody else needs them (0: no) |
+| `HY41_PCIE_US` / `HY41_LATE_FROM` | 160 / 3 | what a missing expert's copy costs, the split between PCIe and the processors; only windows of at least so many tokens get such copies |
 | `HY41_ADMIT` | 200 | per cent: an expert enters VRAM only when it was worth this much of the coldest one there |
-| `HY41_GUESS` / `HY41_WARM` | 1 / 1 | the next layer's experts guessed ahead; the guessed ones read into the processors' caches |
+| `HY41_WARM` / `HY41_GUESS` | 1 / 0 | the experts a layer will probably pick are read into the processors' caches while its attention runs; so many of them go to the card ahead |
+| `HY41_GUESS_W` | none | a file of matrices that guess better than the router does ([how to make it](#a-better-guess-optional)) |
+| `HY41_CHAIN` / `HY41_TURN` | 1 / 1 | 0: the attention, or what lies between two layers, in the older launches, one after the other |
 | `HY41_RAM_KEEP_GB` / `HY41_KEEP_MIB` | 4 / 300 | the engine does not start when less RAM would stay free; VRAM left free |
 | `HY41_P2P` / `HY41_P12` | 1 / 1 | 0: the exchange through host memory; 0: the BF16 matrices as FP16 instead of 12 bits |
 | `HY41_EFFORT`, `HY41_TEMP`, `HY41_TOP_P` | high, 0.9, 1.0 | the server's defaults, the model card's |
@@ -170,17 +176,44 @@ conversation grows.
 
 The engine never touches a power limit unless `HY41_READ_POWER` is set.
 
+### A better guess (optional)
+Without a file each layer's own router guesses its picks ahead. A matrix learned for this does it better: in the first three layers it finds 87, 94 and 77 % of the 16 picks of a text it
+has not seen, the router 36, 54 and 55 %. The guess only says what the processors read ahead, so no reply changes. The file has 129 MB, too much for this repository; making your own takes
+about ten minutes with the server stopped (needs `numpy`, and 2.2 GB of VRAM a card for the sums). Give it text like what you will ask for; ours were 170,000 tokens of code, prose and chats.
+```bash
+python3 - text1.txt text2.txt <<'E'
+import sys, numpy as np
+from tokenizers import Tokenizer
+T = Tokenizer.from_file('/data/hy41/tokenizer.json')
+with open('learn.txt', 'w') as q:
+    for i, name in enumerate(sys.argv[1:]):
+        ids = T.encode(open(name, encoding='utf-8').read()).ids[:60000]
+        np.array([len(ids), *ids], np.int32).tofile(f'learn{i}.bin')
+        q.write(f'--tokens learn{i}.bin --chunk 8192\n')
+    q.write('learn sums.bin\n')
+E
+HY41_LEARN=1 HY41_KEEP=0 ./hy41 --model /data/hy41 --engram /data/hy41/*.gguf --chunk 8192 --ctx 65536 --repl learn.txt
+python3 bench/learn.py sums.bin /data/hy41 guess.w
+HY41_GUESS_W=$PWD/guess.w serve/run_server.sh --port 8080 -c 64k --model /data/hy41
+```
+
 ## How it works
 - **Half of everything on each card.** Every layer runs on both: half of the heads, half of every expert's hidden units, half of the output vocabulary. Partial
   sums meet twice a layer by stores straight into the other card's memory.
 - **The official weights as they are.** Experts: int4 with a BF16 scale every 128 columns, only their order in memory is ours, the same for the cards and the
   processors. FP8 (E4M3) for the gate, query and output matrices of the attention. The other matrices are BF16; on the cards they take 12 bits a weight:
   the sign, all 7 bits of mantissa and 4 of exponent under a power of two a row, so only weights 16,000 times smaller than their row's largest are rounded.
-- **Experts.** A card and its processor own a half of each of the 20,992. 5,664 halves fit in VRAM (27 %), and on ordinary text they serve about 80 % of the
+- **Experts.** A card and its processor own a half of each of the 20,992. 5,552 halves fit in VRAM (26 %), and on ordinary text they serve about 80 % of the
   picks. A new one must be worth twice the coldest one there.
-- **The processors compute the missing ones** with AVX-512: 36 us a half from the caches, 53 to 60 from RAM, against 160 over PCIe.
-- **An almost free guess.** While the attention runs, the next router is applied to the streams as they were before it (+13 us a layer): 71 % of its 16 picks are right. The
-  first one that is missing goes ahead over PCIe, up to 9 more are read into the processors' caches.
+- **The processors compute the missing ones** with AVX-512: 36 us a half from the caches, 53 to 60 from RAM, against 160 over PCIe. All of it in 256-bit registers: a single
+  512-bit instruction holds a core of these Xeons at 0.8 GHz instead of 1.3 for 0.7 ms, and compilers and `memcpy` slip them in. A thread computes into memory of its own, and who
+  has nothing left to do repeats what is overdue: a thread that Linux takes away for 2 to 60 ms holds up nobody.
+- **An almost free guess.** While the attention runs, the layer's router is applied to the streams as they were before it (+13 us a layer): over all layers 71 % of its 16 picks are right. Up to 9
+  of the missing ones are read into the processors' caches meanwhile.
+- **Few launches a layer.** Windows of up to four tokens take the attention in three launches and one beside them, and what lies between two layers' experts in one more on either side:
+  the blocks stay on the card, take the next step's weights into their registers and only then wait for its input. The idea is that of Junk GPU Lab's
+  [404 Engine](https://github.com/junkgpulab/404-engine) (Michel Willemse, MIT; [paper](https://zenodo.org/records/25764960), CC-BY 4.0); the kernels are ours
+  (`src/hy41_chain.cuh`, `src/hy41_turn.cuh`).
 - **Hybrid attention.** 30 layers see the last 512 positions. The other 12 look for the best 512 groups of 4 in the whole conversation, with an index that is
   searched on the cards; only their rows grow with it, 14.6 KB a token on each card.
 - **Engram.** At four layers 64 short rows a token, picked by hashes of the last two and three tokens, are mixed in from a table of 660 million. It stays on the SSD, but
@@ -218,7 +251,12 @@ The engine never touches a power limit unless `HY41_READ_POWER` is set.
 | FP16 pairs in windows of two to eight tokens | four tokens: 75.0 -> 67.4 ms |
 | A layer's small steps in one launch | a token -4 to 5 % |
 | BF16 matrices in 12 bits, with kernels of their own | a token 30.3 -> 27.8 ms, four tokens 64.3 -> 59.0 ms, and room for more experts |
-| Guessed experts read into the processors' caches / the first missing one copied ahead | a token -3.8 % / -2.2 % |
+| Guessed experts read into the processors' caches | a token -3.8 %; with learned matrices, 31 December: -5.5 %, two tokens -2.3 to -3.2 % |
+| The attention in three launches and one beside them, the steps between two layers' experts in one each (31 December) | a token 26.7 -> 25.4 ms, two 36.0 -> 35.4, four the same |
+| Every expert computed into the thread's own memory, overdue ones repeated by who is free, no 512-bit register anywhere (31 December) | the waits of 2 to 60 ms are gone |
+| The engine's first thread on card 0's processor before CUDA starts: the driver takes its own page-locked memory from wherever that thread happens to run (31 December) | 3 to 5 % where it had landed on the other one |
+| Late copies over PCIe only in windows of three tokens or more (31 December) | four tokens -5 %; at one and two they cost 2.6 % |
+| The real cost of windows of five to eight tokens, which read the dense matrices twice (31 December) | a file edit 66-68 -> 74-76 tok/s in the rounds that had strayed into them |
 | 8-bit inputs with a scale every 128 columns for the processors | an expert's half 45 -> 36 us, the same KL |
 | 150 W while reading (opt-in) | reading +7 to 9 % |
 
@@ -227,7 +265,9 @@ The engine never touches a power limit unless `HY41_READ_POWER` is set.
 | Chunks of 32,768; three or four streams a card | 0 to -1 % |
 | The processors' share in long chunks | nothing: they are too slow here |
 | Other rules for what leaves the VRAM, simulated on real traces | 0 to 1 % |
-| More than one copy ahead at one token, extra slots for guesses | the PCIe time eats what they save |
+| Copies ahead over PCIe by the guess, also by a learned one, now that the processors read ahead | one, two and four tokens: +0.8, +3.5 and -0.3 % of the time |
+| A second guess, before the experts of the layer before | +1.6 to +4.3 % of the time |
+| Other rules for the number of drafts, replayed on recorded drafts ([bench/policy.py](bench/policy.py)) | 54.1 against 54.4 tok/s (without drafts 45.5, with perfect knowledge 66.0) |
 | Table lookups or a hand-written loop for the processors | no faster than the compiler's |
 | The experts' sums finished before the exchange instead of after it | half of the traffic, the same speed: the cards wait for power, not for the link |
 | One expert's work split between the two processors | 1 to 2 % for 6 GB of RAM |
@@ -244,4 +284,7 @@ arithmetic.
 - `ref/hy41_ref.py` is the model in plain NumPy, FP32, from the official files. `hy41 --model ... --engram ... --tokens T.bin --ref DIR` compares every layer and the
   logits with what it wrote (`--win 4`: in windows of four; `--chunk 16384`: as one chunk). `ref/hy41_vit_ref.py` is the picture encoder; `--pictures ROWS.sve` gives a prompt its rows.
 - `serve/test_parts.py WEIGHTS_DIR`: templates, thinking and tool calls, without the cards.
-- `bench/`: the parts one by one (`MAIN=bench/mb_pf.cu bash build.sh mb_pf` builds one), among them the kernels against sums in FP64 and the processors' loop.
+- `bench/`: the parts one by one (`MAIN=bench/mb_pf.cu bash build.sh mb_pf` builds one), among them the kernels against sums in FP64 and the processors' loop. `mb_att.cu` and `mb_turn.cu`
+  compare the joined launches with the single ones, bit by bit where the numbers are the same ones. `policy.py` replays drafts that the server wrote down (`HY41_DRAFT_TRACE=FILE`) under other
+  rules, without the cards. `hold.py` keeps the experts in RAM between two starts of a test. `cpu_exp.cpp` with `DIGEST=1` prints a number to compare two builds of the processors' part by: AVX-512
+  and AVX2 give the same one.

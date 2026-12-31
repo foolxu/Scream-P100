@@ -106,6 +106,54 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **30 Dec 2026 (afternoon and evening):** 🤝 **Seven contributions merged.**
+  - **q4e without P2P** (spamferkel, [#129](https://github.com/Megla123/Scream-P100/pull/129)): the 4-bit head that came with 404 Engine's kernels wrote into the other card's memory, so where the cards cannot reach each other the engine ended at its first token
+    ([#128](https://github.com/Megla123/Scream-P100/issues/128)). It stays off there now. With the exchange through host memory our two cards wrote the same 23 texts as card to card.
+    The machine it was reported from runs it again too, at 160 to 196 tok/s.
+  - **404 Engine's kernels on two Titan Xp** (dexmac221, [#130](https://github.com/Megla123/Scream-P100/pull/130)): the 56 blocks of `joint` wait for each other and GP102 has 30 SMs, so there two of them share one. Inside the engine, the same bits: a story 135.5 -> 153.7 tok/s,
+    code 159.0 -> 185.2; 153 through the server ([the switches](Q4E.md#titan-xp-sm_61-12-gb-cards)).
+  - **A token table that does not fit in RAM** (willtejeda, [#133](https://github.com/Megla123/Scream-P100/pull/133)): with `Q4E_TABLES_RAM=0` the rows of a window or a chunk are asked for together and without read-ahead. Two P100, 48 GB of RAM, a Q8_0 table of 21.8 GB on a
+    SATA SSD: new text 39-89 -> 169-293 tok/s, a first read of 38.8k tokens ~390 -> ~1,410. The same bits.
+  - **Reading over a narrow link** (willtejeda, [#132](https://github.com/Megla123/Scream-P100/pull/132)): `Q4E_PF_XHALF=2` sends the read's exchange in f16. Two P100, one of them on x4: a 30.8k prompt 1,476 -> 1,847 tok/s. Opt-in, for the bits change
+    ([how near they stay](Q4E.md#cards-on-a-narrow-link-the-reads-exchange-in-f16-30-dec-2026)).
+  - **The UD-Q4_K_XL that Unsloth serves now** (sbendhiba, [#127](https://github.com/Megla123/Scream-P100/pull/127)): its token table is Q8_0 instead of IQ4_NL, and q4e's token step on the cards did not know that type, so it went back to the processor, without a
+    word. Now it stays on the cards, with the same bits. `setup.sh` still downloads the file of 7 Dec.
+  - **DeepSeek's conversations on disk** (dexmac221, [#126](https://github.com/Megla123/Scream-P100/pull/126)): `DS4_PARK_DIR`. After a restart of the engine the next turn of a conversation of 69,586 tokens waits 2.95 s instead of 90.2 (RTX 4070 + RTX 3060). Our repair on top: when
+    `DS4_PARK_MIB` had no room for two conversations, the one on disk was never read back, because the one just parked still held its memory.
+  - **Glimmer over midnight** (Keoian, [#125](https://github.com/Megla123/Scream-P100/pull/125)): the template prints today's date at the top of every prompt, so the first request after midnight read the whole conversation again. With `MG_DATES=1` a
+    conversation keeps the date it began with, and each new user turn carries the time it arrived, in the template's own format. On two P100 the first turn after midnight reused 7,615 of its 7,689 tokens. Off by default.
+  - We ran #126 on two small random models on one GTX 1660, compared every P100 kernel of the four q4e changes with the ones before, and ran #125's dates with a clock of our own. The speeds are the contributors'.
+- **31 Dec 2026:** 🐧 **Hy4.1 flash writes up to 10 % faster at the same 125 W.** Server, two P100, two Xeon Bronze 3106, context 256k, greedy, replies of up to 400 tokens, against the build of 25 December in the same night: a file edited 68.1 -> **75.0 tok/s**,
+  a maths task 58.6 -> **63.1**, a web page 58.6 -> **61.5**, prose 42.9 -> **44.2**, code 47.6 -> **48.0**, two replies after a document of 31,895 tokens 41 / 45 -> **41 / 46**. Prompts are read as fast as before.
+  - **Fewer launches**, after an idea of Junk GPU Lab's [404 Engine](https://github.com/junkgpulab/404-engine) 🙏: the attention of a window of up to four tokens takes three launches and one beside them, and what lies between two layers' experts one on either side. The blocks stay
+    on the card, take the next step's weights into their registers and only then wait for its input. The kernels are ours (`src/hy41_chain.cuh`, `src/hy41_turn.cuh`).
+  - **The processors read ahead.** While a layer's attention runs, up to 9 of the experts it will probably pick and that are not in VRAM come from the RAM into the processors' caches: 36 us for a half from there, 53 to 60 from the RAM. The layer's own router guesses them;
+    a matrix learned for it guesses better, and the speeds above are with ours in use. It has 129 MB and is not in the repository; [making one](../engine-hy41/README.md#a-better-guess-optional) takes about ten minutes. Copies over PCIe by the same guess no longer pay.
+  - **A thread that Linux takes away holds up nobody.** Each computes into memory of its own, and who has nothing left to do repeats what is overdue: the waits of 2 to 60 ms are gone. No 512-bit register anywhere, not even in a `memcpy`: one such instruction
+    holds a core of these Xeons at 0.8 GHz instead of 1.3 for 0.7 ms.
+  - **The engine's first thread starts on card 0's processor.** The driver takes its own page-locked memory from wherever that thread happens to run, and a start on the other one cost 3 to 5 %.
+  - **Windows of five to eight tokens cost more than the rule for the drafts thought**, for they read the dense matrices twice: some file edits and web pages had strayed into them and stayed there.
+  - **What did not help:** a second guess before the experts of the layer before, other rules for the number of drafts, table lookups or a hand-written loop for the processors.
+  - The wall of this machine is the processors' RAM: in a window of four tokens the missing experts' way out of it is about half of the time. The logits are as close to the NumPy reference as before: mean KL 0.0087 to 0.0123 in windows and 0.0118 as one chunk ([guide](../engine-hy41/README.md)).
+- **31 Dec 2026:** 🌀 **Mistral 5 Nano writes another 14 % faster at the same 125 W: the processors compute the experts that the cards miss.** Server, two P100, two Xeon Bronze 3106, context 512k, the same prompts as on 30 Dec: new code 153 / 156 ->
+  **170 / 174 tok/s**, prose 119 / 133 -> **136 / 149**, another language 131 / 132 -> **143 / 143**, a file edited 185 / 174 -> **221 / 210**, a summary right after ~10,000 tokens 105 / 106 -> **121 / 127**; three replies after 224k and 466k tokens 107 and 100 ->
+  **125 and 102**. All 360 logit vectors of our reading test and the logits of every written token (240 each behind 40, 1,000, 1,990 and 6,000 tokens, in windows of 1 to 4, over the bus and by the processors) are the ones of the build before, bit for bit; the four runs through the host's memory (`M5N_XCHG=host`, no P2P) as well. A 223,996-token document is read in 152 s (157 on 28 Dec).
+    - **The experts that are not in VRAM.** One that a window missed came over PCIe, ~180 us after the router had picked it, and the cards stood still for 12 to 21 % of a window, a good part of it for them. Now five threads a card compute it from the RAM it lies in, in 52-62 us, with the card's chains
+      of products, its tree of sums and its tanh. On 29 Dec the processors had done this *instead of* the bus and had won nothing: the picks came too late, and copies in the same RAM slowed them down.
+    - **Why a processor was three times as slow after some starts.** When RAM is short Linux clears the "accessed" marks of all pages, also of page-locked ones, and takes the shared pages of `cudaHostAlloc` out of the page table. A core pays 1-2 us for each page it reads then,
+      400 of them an expert's half. The experts now lie in private pages of our own, locked before they are written. Loading is faster as well.
+    - **Fewer launches.** A MoE block's first four and last three are one each, GDP's recurrence and its output product as well, and the attention of a window is computed for all its tokens at once, in long conversations and in short ones.
+    - **What did not help:** an expert's UP and DOWN in one launch (eight forms), less than 128 KB of code in every block, 2 MB pages.
+    - Without AVX-512, or with fewer than eight cores a card, the missing experts go over PCIe as before (`M5N_CPU=0` does the same). [How it works](../engine-m5n/README.md#how-it-works).
+- **30 Dec 2026:** 🔆 **Muse Glimmer 1.5 writes 18 % faster at the same 125 W, after ideas of Junk GPU Lab's [404 Engine](https://github.com/junkgpulab/404-engine).** Two P100, 16 prompts that had no part in the
+  tuning: 84.5 -> **100.1 tok/s** on average (the slowest 54 -> 65, the fastest 116 -> 146), without drafts 52 -> **59**. Through the server new code 118 -> **139**, a file edit 162 -> **196**. Reading is the same, to the bit.
+    - **From 404 Engine:** the next weights are asked for before the present ones are multiplied; fewer launches (8 a layer instead of 11), with no more code a window than an SM keeps; and the noise a sampled reply
+      shares with its drafts, which is their file. The kernels are written anew, for this model is dense and has other layers.
+    - **Ours:** a window's attention in one launch instead of four, half the bytes between the cards (15-bit integers under a common power of two), one f16 chain a sub-block of weights, the drafter through the same kernels.
+    - **As close to llama.cpp as before:** a mean KL of 0.0017 over 106 places of three texts (0.0016 with the kernels of 22 Dec), the same most likely token at 103 of them (104). The last bits are other ones: 5 of 16 greedy
+      replies are the old ones to the last letter, the rest part from them between tokens 66 and 303. With drafts and without them the tokens are the same, and a token's bits do not depend on its window.
+    - A card with fewer than 56 SMs (Quadro P5000) keeps the launches of 22 Dec; `MG_NW=0` brings them back on a P100.
+    - [How it works](../engine-mg/README.md#writing-after-404-engines-ideas-30-dec-2026), [what is whose](../NOTICE.md). Thank you, **Junk GPU Lab**!
 - **30 Dec 2026:** 🌀 **Mistral 5 Nano writes 11 % faster at the same 125 W, with what we learned from Junk GPU Lab's [404 Engine](https://github.com/junkgpulab/404-engine).** Server, two P100, context 512k: new code 138 / 140 ->
   **153 / 156 tok/s**, prose 111 / 127 -> 119 / 133, another language 122 / 124 -> 131 / 132, a file edited 164 / 163 -> **185 / 174**, 16 sampled replies +11 % on average. Every greedy reply and all 360 logit vectors of our test are the same
   as before; a sampled reply has other words for the same seed. Reading stays at 1,700. Half of this model's experts are in RAM and its layers are others, so no kernel of 404 Engine fits here, but their ideas do:

@@ -14,6 +14,10 @@
 #include "hy41_sel.cuh"
 #include "hy41_av.cuh"
 #include "hy41_band.cuh"
+#include "hy41_learn.cuh"
+#if !HY41_P5000
+#include "hy41_chain_run.cuh"
+#endif
 #include "hy41_power.hpp"
 #include "q4e_serve.hpp"
 #include "st_model.hpp"
@@ -45,6 +49,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 // Page-locked RAM comes and goes in blocks with pauses, on every way out (ds4.cu: one call for tens of GB keeps the driver to itself for seconds)
@@ -67,11 +72,23 @@ static inline void ck_(cudaError_t e, const char* what, const char* file, int li
 
 namespace hy41 {
 static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+#ifdef HY41_STAMPS   // (tests: the host's own times, hy41_stamp.cuh)
+struct HostStamps { std::vector<std::pair<int64_t, std::pair<int, int>>> v; void add(int id, int x) { if (v.size() < v.capacity()) v.push_back({(int64_t) (now_s() * 1e9), {id, x}}); } HostStamps() { v.reserve(1 << 20); } };
+#define HSTAMP(C, id, x) (C).hs_log.add(id, x)
+#else
+#define HSTAMP(C, id, x) ((void) 0)
+#endif
 static int env_i(const char* k, int d) { const char* v = std::getenv(k); return v ? std::atoi(v) : d; }
-static void par_for(int n, int nt, const std::function<void(int)>& f) {
+static std::vector<int> my_cpus() {   // the cores this thread may run on
+    std::vector<int> v;
+    cpu_set_t s;
+    if (!sched_getaffinity(0, sizeof s, &s)) for (int i = 0; i < CPU_SETSIZE; ++i) if (CPU_ISSET(i, &s)) v.push_back(i);
+    return v;
+}
+static void par_for(int n, int nt, const std::function<void(int)>& f, const std::vector<int>& cpus = {}) {   // cpus: other ones than the caller's
     std::atomic<int> next{0};
     std::vector<std::thread> th;
-    for (int i = 0; i < std::min(nt, n); ++i) th.emplace_back([&] { for (int k; (k = next.fetch_add(1)) < n;) f(k); });
+    for (int i = 0; i < std::min(nt, n); ++i) th.emplace_back([&] { pin_to(cpus); for (int k; (k = next.fetch_add(1)) < n;) f(k); });
     for (auto& t : th) t.join();
 }
 static std::vector<int> node_cpus(int node) {
@@ -142,6 +159,7 @@ struct Layer {
     IxW ix{};
     Mat fg, fu, fd;                       // layer 0
     Mat router, rdown, rup, sg, su, sd;
+    Mat guess;                            // what the picks are guessed with before the attention: the router, or a matrix learned for it
     std::vector<float> hbias;   // the router's, for the host
     float* bias = nullptr;
     Mat ekv[HC + 1];
@@ -161,7 +179,8 @@ struct Mail {
     unsigned* told;
     float* glog;         // [TW * NE] the router's logits for the attention's input: a guess at the picks (NOT_YET until the card has stored one)
 };
-constexpr int NTRANS = 24;   // slots for experts that are used once
+constexpr int NTRANS = 32;   // slots for experts that are used once
+constexpr int GK = 32, GMOST = 8;   // so many ranks of a token's guess are looked at; copies ahead a layer at most
 constexpr float DECAY = 0.985f;
 struct Card {
     int c = 0, dev = 0;
@@ -173,13 +192,23 @@ struct Card {
     Mat head;
     float *R, *part, *post, *xn, *qr, *kvr, *gt, *ik, *iq, *iw, *acc, *is, *q, *qa, *opart, *ml, *oc, *ao, *logit, *lat, *gu, *hs, *moe, *shp, *er, *ekv, *lg, *y, *hp, *part2, *xg;
     int *sel, *nsel, *pos;
+    float2* rope;                    // the window's turns (k_start): a row a kind of layer and token
     __half *h16, *ih;
     Route rt{};
     ExpJobs J{};
+#ifdef HY41_STAMPS
+    HostStamps hs_log;
+    cudaStream_t w = nullptr;
+    unsigned* wstop = nullptr;
+#endif
     Xch X{};
     unsigned xk = 0;
     unsigned long long* meet = nullptr;   // k_step: where a token's blocks meet
     unsigned met = 0;
+#if !HY41_P5000
+    Chain ch;                     // the attention of short windows
+    Turns tn;                     // what lies between a layer's attention and the host, and between the host and the next layer
+#endif
     int *am = nullptr;            // mapped: the best token of each row of this card's half of the vocabulary, its logit
     float* av = nullptr;
     std::vector<Mail> mail;
@@ -200,10 +229,18 @@ struct Card {
     long hits = 0, miss = 0, fills = 0, once = 0;
     double t_cpu = 0, t_wait = 0;
     long wsent = 0, wright = 0;             // experts read ahead into the caches, and how many of them the processor was then asked for
-    float gn[TK], gok[TK];           // guesses of each rank that the card did not have, and how many of them were picked
-    long gsent = 0, gright = 0;      // copies ahead, those that were needed
-    Card() { for (int r = 0; r < TK; ++r) gn[r] = 20, gok[r] = 20 * (.65f - .03f * r); }
-    struct Stat { double s = 0, m = 1e9; long n = 0, k = 0; void add(double t, int p) { s += t, m = std::min(m, t), ++n, k += p; } } st[32];   // HY41_CPUSTAT=1: the processor by the number of experts
+    float gn[NL][GK], gok[NL][GK];   // a layer's guesses of each rank that the card did not have, and how many of them were picked
+    float quiet[NL];                 // us from the moment the card goes on to a layer to its next words with the host: the time for copies
+    int own = 0;                     // the processor's threads of this card's own; the launcher and a reader join them when their work for the window is done
+    std::atomic<unsigned> served{0};  // the window whose experts are all computed
+    double came = 0;                 // when the launcher joined them, s since a window's begin, added up over ncame windows
+    long ncame = 0;
+    long gseen = 0;                  // copies ahead that the card found in its table in time
+    long gsent = 0, gright = 0, gleft = 0;   // copies ahead, those that were needed, those of them the processor did not wait for
+    double cp_free = 0;              // when the copies on their way will all be there (by the clock and pcie_us a copy)
+    float lead = 200;                // us from a layer's guess to its picks
+    Card() { for (int il = 0; il < NL; ++il) { quiet[il] = 280; for (int r = 0; r < GK; ++r) gn[il][r] = 20, gok[il][r] = 20 * (r < TK ? .65f - .03f * r : .15f); } }
+    struct Stat { std::vector<float> t; long k = 0; void add(double x, int p) { t.push_back((float) (x * 1e6)), k += p; } } st[32];   // HY41_CPUSTAT=1: the processor by the number of experts
     std::vector<uint8_t*> half;   // [NL * NE] in RAM
     std::vector<int> cpus;
     std::unique_ptr<CpuExperts> cpu;
@@ -224,7 +261,7 @@ struct Card {
     }
     void used(int x, float n) {   // expert x n times
         score[x] += n * now;
-        if (const int s = tab[x]; s >= 0) ss[s] = score[x];
+        if (const int s = tab[x]; s >= 0 && s >> SLOT_BITS == 0) ss[s] = score[x];   // (not a copy ahead's: its slot is one of tr)
     }
     void pass(int tokens) {   // so many tokens later
         now *= std::pow(1.f / DECAY, (float) tokens);
@@ -289,7 +326,7 @@ struct Engine {
         }
         return {fr / 1e9, files / 1e9};
     }
-    struct Block { uint8_t* p; size_t n; bool pinned; };   // pinned: the driver's own page-locked memory, else mmap
+    struct Block { uint8_t* p; size_t n; int kind, dev; };   // kind: 0 mmap, 1 the driver's own page-locked memory, 2 pages of ours that card dev's driver has locked
     std::vector<Block> ram;
 
     // ---------------------------------------------------------------- threads: a launcher and a service a card, readers for the Engram rows
@@ -417,6 +454,22 @@ struct Engine {
         }
         return m;
     }
+    // HY41_GUESS_W=FILE: matrices learned for the guess (bench/learn.py), BF16 [layer 1 ..][NE][N]
+    void learned_guess(Card& C) {
+        const char* e = std::getenv("HY41_GUESS_W");
+        if (!e || lim < 2) return;
+        const size_t n = (size_t) NE * N;
+        FILE* f = std::fopen(e, "rb");
+        std::vector<uint16_t> w(n);
+        for (int il = 1; il < lim; ++il) {
+            if (!f || std::fread(w.data(), 2, n, f) != n) throw std::runtime_error(std::string("hy41: the guesses' matrices in ") + e);
+            Mat& m = C.L[il].guess;
+            m = Mat{};
+            m.rows = NE, m.cols = N;
+            f16(C, m, w.data());
+        }
+        std::fclose(f);
+    }
     Mat full(Card& C, const std::string& n, int rows, int cols) { return mat(C, n, rows, cols, 0, rows, 0, cols); }
     Mat rows_half(Card& C, const std::string& n, int rows, int cols) { return mat(C, n, rows, cols, C.c * rows / NC, rows / NC, 0, cols); }
     Mat cols_half(Card& C, const std::string& n, int rows, int cols) { return mat(C, n, rows, cols, 0, rows, C.c * cols / NC, cols / NC); }
@@ -452,7 +505,7 @@ struct Engine {
         l.an = vec(C, p + "input_layernorm.weight", N), l.ao = vec(C, s + "post_proj_norm.weight", N), l.fn = vec(C, p + "post_attention_layernorm.weight", N);
         l.fo = vec(C, f + (il ? "combine_output_norm.weight" : "post_fc2_norm.weight"), N);
         attention_weights(C, l, s, H);
-        if (!sparse_layer(il)) l.cache = (__half*) C.dalloc((size_t) RING * KROW * 2);   // (the sparse layers': kv_place)
+        if (!sparse_layer(il)) l.cache = (__half*) C.dalloc((size_t) RING * KROW * 2), CK(cudaMemset(l.cache, 0, (size_t) RING * KROW * 2));   // (the sparse layers': kv_place)
         if (sparse_layer(il)) {
             l.ik = full(C, x + "token_key_projection.weight", IXD, N), l.ikn = vec(C, x + "token_key_norm.weight", IXD);
             l.iqb = full(C, x + "query_projection.weight", IXH * IXD, QLR), l.iwp = full(C, x + "head_weight_projection.weight", IXH, N);
@@ -462,7 +515,7 @@ struct Engine {
         }
         if (il == 0) l.fg = rows_half(C, f + "gate_proj.weight", FFD, N), l.fu = rows_half(C, f + "up_proj.weight", FFD, N), l.fd = cols_half(C, f + "down_proj.weight", N, FFD);
         else {
-            l.router = full(C, f + "gate.weight", NE, N), l.bias = vec(C, f + "gate.e_score_correction_bias", NE); l.hbias = f32(need(f + "gate.e_score_correction_bias", {NE}));
+            l.router = l.guess = full(C, f + "gate.weight", NE, N), l.bias = vec(C, f + "gate.e_score_correction_bias", NE); l.hbias = f32(need(f + "gate.e_score_correction_bias", {NE}));
             l.rdown = full(C, f + "routed_expert_down_proj.weight", LAT, N), l.rup = full(C, f + "routed_expert_up_proj.weight", N, LAT);
             const std::string h = f + "shared_experts.";
             l.sg = rows_half(C, h + "gate_proj.weight", FE, N), l.su = rows_half(C, h + "up_proj.weight", FE, N), l.sd = cols_half(C, h + "down_proj.weight", N, FE);
@@ -499,15 +552,22 @@ struct Engine {
         C.opart = f((size_t) 512 * MHG * KVL), C.ml = f(512 * MHG * 2), C.oc = f((size_t) TW * HM * KVL), C.ao = f((size_t) TW * HM * HD);
         C.logit = f(TW * NE), C.lat = f(TW * LAT), C.gu = f((size_t) TW * 2 * FFDC), C.hs = f((size_t) TW * FFDC), C.moe = f(TW * LAT), C.shp = f(TW * N), C.er = f(TW * EW);
         C.ekv = f((size_t) TW * (HC + 1) * N), C.lg = f((size_t) TW * NVC), C.y = f((size_t) TW * TK * LAT);
-        C.sel = (int*) f((size_t) (DL + 1) * TW * TOPPOOL), C.nsel = (int*) f((DL + 1) * TW), C.pos = (int*) f(TW), C.h16 = (__half*) f((size_t) TW * TK * FEC / 2);
+        C.sel = (int*) f((size_t) (DL + 1) * TW * TOPPOOL), C.nsel = (int*) f((DL + 1) * TW), C.pos = (int*) f(TW), C.rope = (float2*) f(RP_N * TW * ROT), C.h16 = (__half*) f((size_t) TW * TK * FEC / 2);
         C.rt.w = f(TW * TK), C.rt.sel = (int*) f(TW * TK), C.rt.x16 = (__half*) f(TW * LAT / 2), C.rt.xs = f(TW);
-        for (ExpJobs* j : {&C.J, &C.JL}) *j = ExpJobs{(int*) f(1), (int*) f(TW * TK), (int*) f(TW * TK + 1), (int*) f(TW * TK)};
+        for (ExpJobs* j : {&C.J, &C.JL}) *j = ExpJobs{(int*) f(1), (int*) f(TW * TK), (int*) f(TW * TK + 1), (int*) f(TW * TK), j == &C.J ? (int*) f(TW * TK) : nullptr};
         C.dticket = (unsigned*) f(1), C.hticket = hmap<unsigned>(256);
         CK(cudaMemset(C.dticket, 0, 4));
         C.meet = (unsigned long long*) C.dalloc((size_t) TW * SPB * SPW * 8);
         CK(cudaMemset((void*) C.meet, 0, (size_t) TW * SPB * SPW * 8));
         C.part2 = f(TW * N), C.hp = f(TW * HCB * 9), C.xg = f(TW * N);
         CK(cudaMemset(C.part, 0, TW * N * 4));
+#if !HY41_P5000
+        int sm = 56;   // half of the card for a launch whose blocks wait for others: what they wait for needs room beside them
+        CK(cudaDeviceGetAttribute(&sm, cudaDevAttrMultiProcessorCount, C.dev));
+        C.ch.b1 = C.ch.b3 = C.ch.b3v = sm, C.ch.bg = sm < 40 ? sm : 2 * sm, C.ch.warps = std::min(AT_WARPS, 6 * sm), C.ch.flush = a.virt;
+        C.ch.init([&](size_t n) { return C.dalloc(n); });
+        C.tn.hold = 2 * sm, C.tn.init([&](size_t n) { return C.dalloc(n); });
+#endif
         C.am = hmap<int>(TW), C.av = hmap<float>(TW), C.tab = hmap<int>(NL * NE);
         std::fill(C.tab, C.tab + NL * NE, -1);
         C.mail.resize(NL);
@@ -549,8 +609,74 @@ struct Engine {
             unsigned long mask = 1ul << node;
             syscall(SYS_mbind, p, n, 1 /* preferred: the rest goes to the other node rather than nowhere */, &mask, 64, 0);
         }
-        ram.push_back({p, n, false});
+        ram.push_back({p, n, 0, 0});
         return p;
+    }
+    // Page-locked memory that a processor reads, on processor node, for card dev (this thread's). cudaHostAlloc's pages are shared ones. When RAM runs short Linux takes such pages out of the page
+    // table although they are locked, and it clears their "accessed" marks (engine-m5n found 40 % of a card's experts gone four minutes after a start). A copy to the card does not
+    // mind; a processor pays 1 - 2 us for each page at the next read. Private pages stay in the table once the driver has locked them, and MADV_RANDOM keeps their marks (the
+    // multi-generation LRU passes such a range by). They are locked before they are written, or Linux swaps them out meanwhile. HY41_OWN_RAM: 0 cudaHostAlloc, 1 pages of 4 KB, 2 of 2 MB
+    // (tests: HY41_HELD=PATH: the experts' RAM is the memory files PATH0 and PATH1 of a program that outlives this one (bench/hold.py), so that the next start need not read them again)
+    int held_fd[2] = {-1, -1};
+    size_t held_at[2] = {};
+    bool held() const { return held_fd[0] >= 0; }
+    void hold_open() {
+        const char* e = std::getenv("HY41_HELD");
+        for (int i = 0; e && i < 2; ++i) if ((held_fd[i] = ::open((std::string(e) + std::to_string(i)).c_str(), O_RDWR | O_CLOEXEC)) < 0) throw std::runtime_error(std::string("hy41: no held memory at ") + e);
+    }
+    uint64_t held_mark(bool set) {   // the last 8 bytes of the first file: what lies there
+        const uint64_t want = 0x6879343100000000ull + (uint64_t) lim;
+        uint64_t v = 0;
+        const off_t at = lseek(held_fd[0], 0, SEEK_END) - 8;
+        if (set) { if (pwrite(held_fd[0], &want, 8, at) != 8) std::perror("hy41: the held memory's mark"); return want; }
+        return pread(held_fd[0], &v, 8, at) == 8 && v == want;
+    }
+    uint8_t* locked_ram(size_t n, int node, int dev) {
+        static const int own = env_i("HY41_OWN_RAM", 1);
+        constexpr size_t A = 2 << 20;
+        if (held() && n == (NE * HALF_EXP + A - 1) / A * A) {
+            const int c = dev & 1;
+            uint8_t* const p = (uint8_t*) mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_SHARED, held_fd[c], held_at[c]);
+            if (p == MAP_FAILED) return nullptr;
+            held_at[c] += n;
+            if (node >= 0) { unsigned long mask = 1ul << node; syscall(SYS_mbind, p, n, 1, &mask, 64, 0); }
+            madvise(p, n, MADV_RANDOM);
+            for (size_t j = 0; j < n; j += 4096) (void) ((volatile uint8_t*) p)[j];
+            if (cudaHostRegister(p, n, cudaHostRegisterDefault) != cudaSuccess) return nullptr;
+            std::lock_guard<std::mutex> g(ram_mu);
+            ram.push_back({p, n, 2, dev});
+            return p;
+        }
+        if (own) {
+            const size_t m = (n + A - 1) / A * A;
+            uint8_t* const r = (uint8_t*) mmap(nullptr, m + A, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+            if (r != MAP_FAILED) {
+                uint8_t* const p = (uint8_t*) (((uintptr_t) r + A - 1) / A * A);
+                if (p > r) munmap(r, p - r);
+                if (p + m < r + m + A) munmap(p + m, r + A - p);
+                madvise(p, m, own > 1 ? MADV_HUGEPAGE : MADV_NOHUGEPAGE), madvise(p, m, MADV_DONTFORK), madvise(p, m, MADV_RANDOM);
+                if (node >= 0) { unsigned long mask = 1ul << node; syscall(SYS_mbind, p, m, 1 /* preferred: the rest goes to the other node rather than nowhere */, &mask, 64, 0); }
+                std::atomic<size_t> at{0};
+                std::vector<std::thread> t;
+                for (int k = 0; k < 3; ++k) t.emplace_back([&] {   // (Linux zeroes a new page)
+                    for (size_t i; (i = at.fetch_add(8 * A)) < m;) for (size_t j = i; j < std::min(m, i + 8 * A); j += 4096) ((volatile uint8_t*) p)[j] = 0;
+                });
+                for (auto& x : t) x.join();
+                if (cudaHostRegister(p, m, cudaHostRegisterDefault) == cudaSuccess) {
+                    std::lock_guard<std::mutex> g(ram_mu);
+                    ram.push_back({p, m, 2, dev});
+                    return p;
+                }
+                munmap(p, m);
+                static std::atomic<bool> said{false};
+                if (!said.exchange(true)) std::fprintf(stderr, "hy41: the driver does not lock pages of ours: its own instead\n");
+            }
+        }
+        void* q = nullptr;
+        if (cudaHostAlloc(&q, n, cudaHostAllocDefault) != cudaSuccess) return nullptr;
+        std::lock_guard<std::mutex> g(ram_mu);
+        ram.push_back({(uint8_t*) q, n, 1, dev});
+        return (uint8_t*) q;
     }
     static void to_r16(const uint8_t* src, size_t stride, int rows, int groups, uint8_t* dst) {   // rows of int4 in the file's order into strips
         for (int r = 0; r < rows; ++r) {
@@ -584,6 +710,8 @@ struct Engine {
     }
     void experts() {
         const double t0 = now_s();
+        hold_open();
+        const bool there_already = held() && held_mark(false);
         const size_t bl = (NE * HALF_EXP + (2 << 20) - 1) / (2 << 20) * (2 << 20);
         for (Card& C : K) C.half.assign(NL * NE, nullptr);
         auto give = [&](Card& C, int il, uint8_t* p) { for (int e = 0; e < NE; ++e) C.half[il * NE + e] = p + e * HALF_EXP; };
@@ -592,7 +720,7 @@ struct Engine {
             for (int il = 1; il < lim; ++il) for (Card& C : K) give(C, il, ram_block(bl, -1));
         else {   // page-locked memory cannot be swapped out: a clear no before the machine runs out
             const double want = (double) bl * NC * (lim - 1) / 1e9, have = meminfo("MemAvailable:") - meminfo("CmaFree:"), leave = env_i("HY41_RAM_KEEP_GB", 4);
-            if (have > 0 && want + leave > have) {
+            if (have > 0 && want + leave > have && !there_already) {
                 char m[200];
                 std::snprintf(m, sizeof m, "hy41: the experts need %.1f GB of page-locked RAM and %.0f GB left free, only %.1f GB can be page-locked now", want, leave, have);
                 throw std::runtime_error(m);
@@ -609,7 +737,7 @@ struct Engine {
         // A card's experts must lie beside its processor. Cached files can fill that memory (a model just downloaded, the weights that went to the cards, the Engram
         // table after the last run, the model that ran before); then the driver takes free pages of the other one: 13 of card 1's 38 GB after a copy, and writing was 10
         // to 15 % slower. So these files leave the page cache first
-        if (!a.virt && !access("/sys/devices/system/node/node1", F_OK)) {
+        if (!a.virt && !there_already && !access("/sys/devices/system/node/node1", F_OK)) {
             std::map<int, double> want;
             for (Card& C : K) want[card_node(C.dev)] += (double) bl * (lim - 1) / 1e9;
             auto tight = [&] { for (const auto& [n, gb] : want) if (const auto [fr, files] = node_mem(n); fr < gb + 1 && files > 1) return n; return -1; };
@@ -623,9 +751,7 @@ struct Engine {
         }
         constexpr int EB = 8;
         std::atomic<int> bad{0};
-        // The memory is the driver's own (cudaHostAlloc), a layer at a time ahead of the reading, by a thread a card on that card's processor. Locking
-        // memory of ours (cudaHostRegister) took 144 s for 72 GB where 24 GB took 1.3 s: what is free last can be pages that the kernel must move first
-        // (CmaFree in /proc/meminfo, 12 GB here). The CPU reads both equally fast.
+        // The memory is locked a layer at a time ahead of the reading, by a thread a card on that card's processor (locked_ram).
         std::vector<std::atomic<int>> there(lim);
         for (auto& x : there) x = a.virt ? NC : 0;
         double t_pin[NC] = {};
@@ -635,10 +761,9 @@ struct Engine {
             bool ok = cudaSetDevice(K[c].dev) == cudaSuccess;
             for (int il = 1; il < lim && ok && !bad; ++il) {
                 const double t = now_s();
-                void* q = nullptr;
-                if (!(ok = cudaHostAlloc(&q, bl, cudaHostAllocDefault) == cudaSuccess)) break;
-                { std::lock_guard<std::mutex> g(ram_mu); ram.push_back({(uint8_t*) q, bl, true}); }
-                give(K[c], il, (uint8_t*) q);
+                uint8_t* const q = locked_ram(bl, card_node(K[c].dev), K[c].dev);
+                if (!(ok = q)) break;
+                give(K[c], il, q);
                 there[il].fetch_add(1, std::memory_order_release);
                 t_pin[c] += now_s() - t;
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -653,16 +778,15 @@ struct Engine {
             std::vector<uint8_t*> v;
             for (uint64_t r = 0; r < EG_OFF[16] && ok; r += 1ull << KLOG) {
                 const size_t n = std::min<uint64_t>(1ull << KLOG, EG_OFF[16] - r) * EGB;
-                void* q = nullptr;
-                if (!(ok = cudaHostAlloc(&q, n, cudaHostAllocDefault) == cudaSuccess)) break;
-                { std::lock_guard<std::mutex> g(ram_mu); ram.push_back({(uint8_t*) q, n, true}); }
-                v.push_back((uint8_t*) q);
+                uint8_t* const q = locked_ram(n, card_node(C.dev), C.dev);
+                if (!(ok = q)) break;
+                v.push_back(q);
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
             }
             if (ok) kept = std::move(v);
         });
         std::atomic<long> waited{0};
-        par_for((lim - 1) * NE / EB, env_i("HY41_LOAD_THREADS", 12), [&](int k) {
+        if (!there_already) par_for((lim - 1) * NE / EB, env_i("HY41_LOAD_THREADS", 12), [&](int k) {
             const int i = k * EB / NE, il = i + 1, e0 = k * EB % NE;
             constexpr size_t RG = LAT / 2, RD = FE / 2, GB = 2 * FE * RG, DB = LAT * RD, GSB = 2 * FE * (LAT / 128) * 2, DSB = LAT * (FE / 128) * 2;
             std::vector<uint8_t> g(EB * GB), d(EB * DB), gs(EB * GSB), ds(EB * DSB);
@@ -680,13 +804,15 @@ struct Engine {
                     sc_r16(S + r * sg, sg, FEC, LAT / 128, o + OFF_GS), sc_r16(S + (FE + r) * sg, sg, FEC, LAT / 128, o + OFF_US), sc_r16(Z + C.c * (FEC / 128) * 2, sd, LAT, FEC / 128, o + OFF_DS);
                 }
             for (int j = 0; j < 4; ++j) posix_fadvise(T[4 * i + j]->fd, T[4 * i + j]->off + e0 * (j == 0 ? GB : j == 1 ? GSB : j == 2 ? DB : DSB), EB * (j == 0 ? GB : j == 1 ? GSB : j == 2 ? DB : DSB), POSIX_FADV_DONTNEED);
-        });
+        }, cores);
         const double t1 = now_s();
         for (auto& x : pin) x.join();
         if (bad) throw std::runtime_error("hy41: no page-locked RAM for the experts, or a read of them failed");
+        if (held() && !there_already) held_mark(true);
         std::fprintf(stderr, "hy41: experts in RAM: read %.1f s, the memory for it %.1f and %.1f s beside it, waited for %.1f s a thread\n", t1 - t0, t_pin[0], t_pin[1], waited * .002 / env_i("HY41_LOAD_THREADS", 12));
     }
     std::mutex ram_mu;
+    std::vector<int> cores;   // those the process may run on
     void release() {   // a thread a card: 21 s for the 77 GB (one block after the other: 26)
         leaving = true;
         { std::lock_guard<std::recursive_mutex> g(spare_mu); }   // (what is still being read into this RAM ends first)
@@ -699,8 +825,10 @@ struct Engine {
         for (int c = 0; c < NC; ++c) th.emplace_back([&] {
             pin_to(helper_cpus);
             for (size_t i; (i = at.fetch_add(1)) < all.size();) {
-                if (all[i].pinned) cudaFreeHost(all[i].p), std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                if (all[i].kind == 2) cudaSetDevice(all[i].dev), cudaHostUnregister(all[i].p);
+                if (all[i].kind == 1) cudaFreeHost(all[i].p);
                 else munmap(all[i].p, all[i].n);
+                if (all[i].kind) std::this_thread::sleep_for(std::chrono::milliseconds(5));
             }
         });
         for (auto& x : th) x.join();
@@ -717,6 +845,10 @@ struct Engine {
         int nd = 0;
         CK(cudaGetDeviceCount(&nd));
         if (nd < NC) a.virt = true;
+        // The driver takes all its page-locked memory from the processor the first thread to ask runs on, for both cards, and that was a matter of luck: with
+        // two Xeon Bronze 3106 windows took 3 to 5 % longer whenever it lay beside the second one, whose RAM is the slower
+        cores = my_cpus();
+        if (!a.virt) pin_to(node_cpus(card_node(0)));
         for (int c = 0; c < NC; ++c) {
             Card& C = K[c];
             C.c = c, C.dev = a.virt ? 0 : c, C.L.resize(NL);
@@ -747,8 +879,10 @@ struct Engine {
             CK(cudaSetDevice(C.dev));
             try {
                 for (int il = 0; il < lim; ++il) layer(C, il);
+                learned_guess(C);
                 C.hch = hc(C, "model.hc_head.hc_head_", HC, true), C.onorm = vec(C, "model.norm.weight", N), C.head = rows_half(C, "lm_head.weight", NV, N);
                 buffers(C);
+                learn_alloc(C);
                 if (a.draft) draft_load(C);
             } catch (const std::exception& e) { err[c] = e.what(); }
         });
@@ -763,7 +897,7 @@ struct Engine {
             CK(cudaMemGetInfo(&fr, &tot));
             const size_t keep = (size_t) env_i("HY41_KEEP_MIB", 300) << 20;
             size_t ns = fr > keep ? (fr - keep) / HALF_EXP : 0;
-            ns = ns > NTRANS ? (ns - NTRANS) / 16 * 16 : 0;
+            ns = ns > NTRANS ? std::min<size_t>(ns - NTRANS, (1 << SLOT_BITS) - NTRANS - 16) / 16 * 16 : 0;
             if (a.virt && C.c == 0) ns /= 2;
             if (a.slots) ns = std::min(ns, (size_t) a.slots / 16 * 16);
             ns = std::min(ns, (size_t) std::max(0, lim - 1) * NE);
@@ -791,14 +925,17 @@ struct Engine {
             if (i < 4) {
                 CK(cudaSetDevice(C.dev));
                 if (i > 1) {
-                    const int want = env_i("HY41_CPU_THREADS", 6), nt = std::max(1, std::min(want, (int) C.cpus.size() - 1));   // (a node's last core is left to the readers and the driver)
+                    // (a node's last core is the readers' and the driver's: a thread there helps while nobody else wants it, and the launcher when its launches are out: guest())
+                    const int want = env_i("HY41_CPU_THREADS", C.cpus.size() > 9 ? 8 : 6), nt = std::max(1, std::min(want, (int) C.cpus.size() - 1));
+                    C.own = nt;
                     const std::vector<int> cp = a.virt ? std::vector<int>() : std::vector<int>(C.cpus.begin() + 1, C.cpus.end());
                     if (!cp.empty()) pin_to({cp[0]});
-                    if (CpuExperts::supported()) C.cpu.reset(new CpuExperts(cp, a.virt ? 2 : nt));
+                    if (CpuExperts::supported()) C.cpu.reset(new CpuExperts(cp, a.virt ? 2 : nt, !a.virt && nt < 8 && (int) cp.size() > nt));
                 } else if (!a.virt && !C.cpus.empty()) pin_to({C.cpus[0]});
             } else if (!a.virt && !K[i & 1].cpus.empty()) pin_to({K[i & 1].cpus.back()});
             worker(i);
         });
+        CpuExperts::helpers = env_i("HY41_CPU_HELPERS", 1);
         CK(cudaSetDevice(K[0].dev));
         if (!a.virt && !K[0].cpus.empty()) pin_to({K[0].cpus[0]});
         if (!a.virt && env_i("HY41_SAY_CORES", 0)) for (Card& C : K) { std::fprintf(stderr, "hy41: card %d: node %d, cores", C.c, card_node(C.dev)); for (int x : C.cpus) std::fprintf(stderr, " %d", x); std::fprintf(stderr, "\n"); }
@@ -872,9 +1009,14 @@ struct Engine {
         }
         return o;
     }
+    // k_att2 reads rows in fours, those behind a token's own with weight 0: an expert's bits that lay there could be a NaN
+    void kv_clear(Card& C, int lo, int hi) {
+        for (int il = 0; il < lim && lo < hi; ++il) if (sparse_layer(il)) CK(cudaMemsetAsync((uint8_t*) C.L[il].cache + (size_t) lo * KROW * 2, 0, (size_t) (hi - lo) * KROW * 2, C.s));
+        CK(cudaStreamSynchronize(C.s));
+    }
     void kv_set(Card& C, int cap) {   // positions below cap in use; the card and its service at rest
-        if (!C.ns) { C.kv_cap = cap; return; }
         CK(cudaSetDevice(C.dev));
+        if (!C.ns) { kv_clear(C, C.kv_cap, cap), C.kv_cap = cap; return; }
         CK(cudaStreamSynchronize(C.s)), CK(cudaStreamSynchronize(C.cp));
         for (int i = 0, j = 0; i < NTRANS; ++i) {   // the last slots are nobody's again
             const int s = C.ns + i;
@@ -909,7 +1051,7 @@ struct Engine {
             C.owner[s] = -1, C.ss[s] = INFINITY;
         }
         CK(cudaStreamSynchronize(C.s));
-        C.kv_cap = cap;
+        kv_clear(C, C.kv_cap, cap), C.kv_cap = cap;
     }
     void kv_both(int cap) { crew([&](int i) { if (i < 2) kv_set(K[i], cap); }); }
     void kv_need(int n) { if (n > K[0].kv_cap && K[0].kv_cap < a.ctx) kv_both(std::min(a.ctx, (n + KV_STEP - 1) / KV_STEP * KV_STEP)); }
@@ -966,66 +1108,111 @@ struct Engine {
                 }
             }
         };
-        auto copy = [&](int s, const uint8_t* h) { CK(cudaMemcpyAsync(C.pool + (size_t) s * HALF_EXP, h, HALF_EXP, cudaMemcpyHostToDevice, C.cp)), ++C.fills; };
+        auto copy = [&](int s, const uint8_t* h) {
+            C.cp_free = std::max(C.cp_free, now_s() + 5e-6) + copy_us * 1e-6;
+            CK(cudaMemcpyAsync(C.pool + (size_t) s * HALF_EXP, h, HALF_EXP, cudaMemcpyHostToDevice, C.cp)), ++C.fills;
+            HSTAMP(C, 106, s);
+        };
         auto stamp = [&] {   // the card can wait for the copies up to here
             const unsigned k = ++C.ticket;
             C.hticket[k % 256] = k;
             CK(cudaMemcpyAsync(C.dticket, C.hticket + k % 256, 4, cudaMemcpyHostToDevice, C.cp));
+            HSTAMP(C, 107, (int) k);
             return C.want = k;
         };
+#ifdef HY41_STAMPS
+        if (!C.w) CK(cudaStreamCreate(&C.w)), CK(cudaMallocHost(&C.wstop, 4)), *C.wstop = 0;
+        k_watch<<<1, 1, 0, C.w>>>(C.dticket, C.wstop, seq);
+        struct Stop { unsigned *p, v; ~Stop() { __atomic_store_n(p, v, __ATOMIC_RELEASE); } } watch{C.wstop, seq};
+#endif
         auto once = [&] { const int s = C.trans; C.trans = (C.trans + 1) % NTRANS, ++C.once; return s; };   // (a place in tr)
+        // a slot for expert x of layer il (whose picks are known): the coldest one's, if x is used `more` times as much and no pick needs it (-1: none)
+        auto place = [&](int il, int x, float more) {
+            const int c = C.coldest();
+            if (c < 0 || C.score[x] <= C.ss[c] * more || (C.owner[c] >= 0 && C.owner[c] / NE == il && picked(C.mail[il].sel, T * TK, C.owner[c] % NE))) return -1;
+            if (C.owner[c] >= 0) __atomic_store_n(C.tab + C.owner[c], -1, __ATOMIC_RELEASE);
+            C.owner[c] = x, C.ss[c] = C.score[x];
+            __atomic_store_n(C.tab + x, c, __ATOMIC_RELEASE);
+            return c;
+        };
+        // what the card will probably pick: the likeliest GK of a token by the router's guess, and how likely those are that it does not have
+        struct { struct { int e, s; unsigned k; double due; bool in; } g[GMOST]; int n = 0, nc, ce[TW * GK], sel[TW * GK]; float no[TW * GK]; double at; } q;
+        auto guess = [&](int il) {
+            for (int t = 0; t < T; ++t) {
+                int* const v = q.sel + t * GK;
+                for (long k = 1; !likely(C.mail[il].glog + t * NE, C.L[il].hbias.data(), NE, GK, v); ++k)
+                    if (k % 1000000 == 0) if (const cudaError_t e = cudaStreamQuery(C.s); e != cudaErrorNotReady) CK(e);
+                for (int i = 0; i < GK; ++i) if (C.tab[il * NE + v[i]] < 0) v[i] = -1 - v[i];
+            }
+            q.n = q.nc = 0, q.at = now_s();
+            HSTAMP(C, 100, il);
+            for (int i = 0; i < T * GK; ++i) {
+                if (q.sel[i] >= 0) continue;
+                const int e = -1 - q.sel[i];
+                int j = 0;
+                while (j < q.nc && q.ce[j] != e) ++j;
+                if (j == q.nc) q.ce[q.nc] = e, q.no[q.nc++] = 1;
+                q.no[j] *= 1 - C.gok[il][i % GK] / C.gn[il][i % GK];
+            }
+        };
+        auto likeliest = [&](float least) {
+            int b = -1;
+            for (int j = 0; j < q.nc; ++j) if (q.ce[j] >= 0 && (b < 0 || q.no[j] < q.no[b])) b = j;
+            return b >= 0 && 1 - q.no[b] >= least ? b : -1;
+        };
+        const bool lates = late(T);
+        struct { int s; const uint8_t* h; } fill[8];   // slots that get an expert of the layer before
+        int nf = 0;
+        double free = now_s();   // when the card went on to this layer
         for (int il = 1; il < lim; ++il) {
             Mail& m = C.mail[il];
-            // copies ahead: the likeliest of the missing experts while the attention runs, into slots of tr. Those that are used more than the coldest
-            // slot's stay there, and that slot takes their place in tr
-            struct { int e, s; unsigned k; } G[GMOST];
-            int ng = 0, wid[CpuExperts::WARM], nwarm = 0, gsel[TW * TK];
+            int wid[CpuExperts::WARM], nwarm = 0;
+            // The attention needs nothing over PCIe, everything between it and the next one asks the RAM several times, and each time waits 10 us and more behind a
+            // copy. So the copies go when the card has the last layer's sum, as many as will be there before this layer's picks: the likeliest of the missing
+            // experts into slots of tr, then the last layer's that earned a slot. The rest of the likely ones goes into the processor's caches
+            auto time_for = [&](int k) { return quiet_us + copy_us * k <= C.quiet[il] + slack; };
+            const bool go = turned(C, il, T) || lates;
             if (guesses || warm) {
-                for (int t = 0; t < T; ++t) {
-                    for (long k = 1; !likely(m.glog + t * NE, C.L[il].hbias.data(), NE, TK, gsel + t * TK); ++k)
-                        if (k % 1000000 == 0) if (const cudaError_t e = cudaStreamQuery(C.s); e != cudaErrorNotReady) CK(e);
-                    for (int i = t * TK; i < t * TK + TK; ++i) if (C.tab[il * NE + gsel[i]] < 0) gsel[i] = -1 - gsel[i];
+                guess(il);
+                for (; go && q.n < std::min(guesses, GMOST) && time_for(nf + q.n + 1); ++q.n) {
+                    const int b = likeliest(guess_min * 0.01f);
+                    if (b < 0) break;
+                    q.g[q.n].e = q.ce[b], q.ce[b] = -1;
                 }
-                int ce[TW * TK], nc = 0;
-                float no[TW * TK];
-                for (int i = 0; i < T * TK; ++i) {
-                    if (gsel[i] >= 0) continue;
-                    const int e = -1 - gsel[i];
-                    int j = 0;
-                    while (j < nc && ce[j] != e) ++j;
-                    if (j == nc) ce[nc] = e, no[nc++] = 1;
-                    no[j] *= 1 - C.gok[i % TK] / C.gn[i % TK];
-                }
-                for (const int most = guesses ? std::min(guesses + T / 3, GMOST) : 0; ng < most;) {
-                    int b = -1;
-                    for (int j = 0; j < nc; ++j) if (ce[j] >= 0 && (b < 0 || no[j] < no[b])) b = j;
-                    if (b < 0 || 1 - no[b] < guess_min) break;
-                    G[ng].e = ce[b], G[ng].s = once(), copy(C.tr[G[ng].s], C.half[il * NE + ce[b]]), G[ng].k = stamp(), ++ng, ce[b] = -1;
-                }
-                if (warm) {   // the rest into the processor's caches, the likeliest first
+                if (warm) {
                     const uint8_t* w[CpuExperts::WARM];
-                    for (; nwarm < std::min(warm_most, CpuExperts::WARM); ++nwarm) {
-                        int b = -1;
-                        for (int j = 0; j < nc; ++j) if (ce[j] >= 0 && (b < 0 || no[j] < no[b])) b = j;
-                        if (b < 0 || 1 - no[b] < guess_min) break;
-                        wid[nwarm] = ce[b], w[nwarm] = C.half[il * NE + ce[b]], ce[b] = -1;
-                    }
-                    if (nwarm) {
-                        C.cpu->warm(w, nwarm);
-                        const int most = nwarm;
-                        nwarm = std::min(most, 1 + C.cpu->warm_own([&] { for (int t = 0; t < T; ++t) if (__atomic_load_n(m.there + t, __ATOMIC_ACQUIRE) != seq) return false; return true; }));
-                        C.wsent += nwarm;
-                    }
+                    for (int b; nwarm < std::min(warm_most, CpuExperts::WARM) && (b = likeliest(warm_min * 0.01f)) >= 0; ++nwarm) wid[nwarm] = q.ce[b], w[nwarm] = C.half[il * NE + q.ce[b]], q.ce[b] = -1;
+                    if (nwarm) C.cpu->warm(w, nwarm);
                 }
             }
+            if (q.n || nf) while (now_s() < free + quiet_us * 1e-6) __builtin_ia32_pause();
+            for (int g = 0; g < q.n; ++g) {
+                auto& x = q.g[g];
+                x.s = once(), copy(C.tr[x.s], C.half[il * NE + x.e]), x.k = stamp(), x.due = C.cp_free;
+                // the card takes it for one of its own, and asks for the ticket before it reads it
+                if (x.in = into && turned(C, il, T); x.in) __atomic_store_n(C.tab + il * NE + x.e, C.tr[x.s] | (int) ((x.k & 0xffffu) + 1) << SLOT_BITS, __ATOMIC_RELEASE);
+            }
+            for (int i = 0; i < nf; ++i) copy(fill[i].s, fill[i].h);   // (their places are taken: all of them)
+            if (nf) stamp();
+            nf = 0;
+            HSTAMP(C, 101, q.n);
+            if (nwarm) {
+                const int most = nwarm;
+                nwarm = std::min(most, 1 + C.cpu->warm_own([&] { for (int t = 0; t < T; ++t) if (__atomic_load_n(m.there + t, __ATOMIC_ACQUIRE) != seq) return false; return true; }));
+                C.wsent += nwarm;
+            }
             for (int t = 0; t < T; ++t) until(m.there + t);
-            if (guesses || warm)
-                for (int i = 0; i < T * TK; ++i) if (gsel[i] < 0) {
-                    float &n = C.gn[i % TK], &k = C.gok[i % TK];
-                    if (n > 2000) n *= .5f, k *= .5f;
-                    ++n;
-                    for (int j = i / TK * TK; j < i / TK * TK + TK; ++j) if (m.sel[j] == gsel[i]) { ++k; break; }
+            const double t_in = now_s();
+            HSTAMP(C, 102, il);
+            C.quiet[il] += 0.05f * ((float) ((t_in - free) * 1e6) - route_us - C.quiet[il]);
+            if (guesses || warm) {
+                C.lead += 0.02f * ((float) ((t_in - q.at) * 1e6) - C.lead);
+                for (int i = 0; i < T * GK; ++i) if (q.sel[i] < 0) {
+                    float &n = C.gn[il][i % GK], &k = C.gok[il][i % GK];
+                    if (n > 500) n *= .5f, k *= .5f;
+                    ++n, k += picked(m.sel + i / GK * TK, TK, -1 - q.sel[i]);
                 }
+            }
             if (trace && C.c == 0) { int16_t v[TK * TW]; for (int i = 0; i < T * TK; ++i) v[i] = (int16_t) (m.sel[i] >= 0 ? m.sel[i] & 511 : -1 - m.sel[i]); std::fwrite(v, 2, T * TK, trace); }
             CpuJob J[TW * TK];
             int id[TW * TK], n = 0;
@@ -1040,66 +1227,96 @@ struct Engine {
                 J[j].t[J[j].n] = i / TK, J[j].w[J[j].n++] = m.w[i];
             }
             C.miss += n;
-            // some of them over PCIe into the card, which computes them itself behind the ones it has: as many as arrive while the processor is busy
-            // with the rest, those of the most tokens first. Those used more than a slot's expert stay in its place. The table changes now: the
-            // card reads this layer's part again only in the next window, and it does not go on from here before the copies have arrived
             int* const lt = m.late;
-            int nl = 0, np = 0, gh = 0;
+            int nl = 0, np = 0, gh = 0, more = 0;
             unsigned need = 0;
-            int gslot[GMOST];
-            for (int g = 0; g < ng; ++g)
-                for (int j = gh; j < n; ++j) if (id[j] == G[g].e) { std::swap(J[j], J[gh]), std::swap(id[j], id[gh]), gslot[gh++] = C.tr[G[g].s], need = G[g].k; break; }
-            C.gsent += ng, C.gright += gh, nl = gh;
-            if (n - gh > 1 && pcie_us > 0) {
-                std::sort(J + gh, J + n, [&](const CpuJob& a, const CpuJob& b) { const float x = cpu_us(a), y = cpu_us(b); return x != y ? x > y : C.score[at(C, il, a)] > C.score[at(C, il, b)]; });
+            const float busy = std::max(0.f, (float) ((C.cp_free - t_in) * 1e6));
+            if (lates) {
+                // some of them over PCIe into the card, which computes them itself behind the ones it has: as many as arrive while the processor is busy
+                // with the rest, those of the most tokens first; before them those that are on their way already, in the order they come
+                for (int g = 0; g < q.n; ++g)
+                    for (int j = 0; j < n; ++j) if (id[j] == q.g[g].e) { J[j].slot = C.tr[q.g[g].s], J[j].due = (float) ((q.g[g].due - t_in) * 1e6), J[j].ticket = q.g[g].k, ++gh; break; }
+                if (n > 1) std::sort(J, J + n, [&](const CpuJob& a, const CpuJob& b) {
+                    if ((a.slot >= 0) != (b.slot >= 0)) return a.slot >= 0;
+                    if (a.slot >= 0) return a.due < b.due;
+                    const float x = cpu_us(a), y = cpu_us(b);
+                    return x != y ? x > y : C.score[at(C, il, a)] > C.score[at(C, il, b)];
+                });
                 float cpu = 20;
-                for (int j = gh; j < n; ++j) cpu += cpu_us(J[j]);
-                while (nl < n && nl < LATE - GMOST && 30 + pcie_us * (nl - gh + 1) < cpu - cpu_us(J[nl]) * 0.5f) cpu -= cpu_us(J[nl++]);
+                for (int j = 0; j < n; ++j) cpu += cpu_us(J[j]);
+                for (; nl < n && nl < LATE; ++nl) {
+                    const CpuJob& j = J[nl];
+                    const bool on = j.slot >= 0;
+                    const float us = on ? j.due : busy + copy_us * (more + 1);
+                    if (!(on && us < 10) && (late_us + us >= cpu - cpu_us(j) * 0.5f || (!on && more == NTRANS - 2 * GMOST))) break;
+                    cpu -= cpu_us(j), more += !on;
+                    if (on) need = j.ticket;
+                }
+                C.gleft += std::max(0, gh - nl);
             }
-            lt[0] = nl;
-            // the processor's part begins before anything else is seen to
+            // the processor's part begins before anything else is seen to: those in its caches first
             const int mc = n - nl;
+            if (mc > 1) std::stable_partition(J + nl, J + n, [](const CpuJob& j) { return j.warm; });
             const double t0 = now_s();
+            HSTAMP(C, 105, mc);
             if (mc > 0) C.cpu->start(J + nl, mc, m.lat, T, m.sum);
-            // a slot for expert x: the coldest one's, if x is used more and no pick of this window needs it (-1: none)
-            auto place = [&](int x, float more) {
-                const int c = C.coldest();
-                if (c < 0 || C.score[x] <= C.ss[c] * more || (C.owner[c] >= 0 && C.owner[c] / NE == il && picked(m.sel, T * TK, C.owner[c] % NE))) return -1;
-                if (C.owner[c] >= 0) __atomic_store_n(C.tab + C.owner[c], -1, __ATOMIC_RELEASE);
-                C.owner[c] = x, C.ss[c] = C.score[x];
-                __atomic_store_n(C.tab + x, c, __ATOMIC_RELEASE);
-                return c;
+            // Those used more than a slot's expert stay in its place. The table changes now: the card reads this layer's part again only in the next window
+            auto keep = [&] {
+                for (int g = 0; g < q.n; ++g) {
+                    const int x = il * NE + q.g[g].e;
+                    const bool hit = picked(m.sel, T * TK, q.g[g].e);
+                    ++C.gsent, C.gright += hit;
+                    if (q.g[g].in) C.gseen += hit, __atomic_store_n(C.tab + x, -1, __ATOMIC_RELEASE);
+                    if (const int s = C.tr[q.g[g].s], c = place(il, x, admit * 0.01f); c >= 0) {   // the slot it lies in becomes its own, and the cold one a place in tr
+                        C.owner[c] = -1, C.ss[c] = INFINITY, C.tr[q.g[g].s] = c, --C.once;
+                        C.owner[s] = x, C.ss[s] = C.score[x];
+                        __atomic_store_n(C.tab + x, s, __ATOMIC_RELEASE);
+                    }
+                }
             };
-            for (int g = 0; g < ng; ++g) if (const int x = il * NE + G[g].e, s = C.tr[G[g].s], c = place(x, admit * 0.01f); c >= 0) {
-                C.owner[c] = -1, C.ss[c] = INFINITY, C.tr[G[g].s] = c, --C.once;
-                C.owner[s] = x, C.ss[s] = C.score[x];
-                __atomic_store_n(C.tab + x, s, __ATOMIC_RELEASE);
+            if (lates) {
+                keep();
+                for (int j = 0; j < nl; ++j) {
+                    const int x = at(C, il, J[j]);
+                    int s = J[j].slot;
+                    if (s < 0) {
+                        s = place(il, x, admit * 0.01f);
+                        if (s < 0) s = C.tr[once()];
+                        copy(s, J[j].half);
+                    }
+                    lt[2 + j] = s, lt[2 + LATE + j] = np;
+                    for (int i = 0; i < T * TK; ++i) if (m.sel[i] == -1 - x % NE) lt[2 + 2 * LATE + 1 + np++] = i;
+                }
+                lt[0] = nl, lt[2 + LATE + nl] = np;
+                if (more) need = stamp();
+                lt[1] = (int) (nl ? need : C.ticket - (1u << 30));
+                __atomic_store_n(m.told, seq, __ATOMIC_RELEASE);
+                HSTAMP(C, 103, nl);
             }
-            for (int j = 0; j < nl; ++j) {
-                const int x = at(C, il, J[j]);
-                int s = j < gh ? gslot[j] : place(x, admit * 0.01f);
-                if (s < 0) s = C.tr[once()];
-                if (j >= gh) copy(s, J[j].half);
-                lt[2 + j] = s, lt[2 + LATE + j] = np;
-                for (int i = 0; i < T * TK; ++i) if (m.sel[i] == -1 - x % NE) lt[2 + 2 * LATE + 1 + np++] = i;
+            // slots for the next windows. The card stands before the processor's sum: it reads no part of the table before that is told
+            if (mc > 0 && il + 1 < lim && !more) {
+                for (int k = 0; k < std::min(fill_max, 8); ++k) {
+                    int b = -1;
+                    for (int j = nl; j < n; ++j) if (C.tab[at(C, il, J[j])] < 0 && (b < 0 || C.score[at(C, il, J[j])] > C.score[at(C, il, J[b])])) b = j;
+                    if (b < 0) break;
+                    const int c = place(il, at(C, il, J[b]), 1.2f);
+                    if (c < 0) break;
+                    fill[nf].s = c, fill[nf++].h = J[b].half;
+                }
             }
-            lt[2 + LATE + nl] = np;
-            // none is waited for here: then the next windows' slots are filled behind the card's back. The last layer waits until all of a window's copies are there
-            int bg = 0;
-            if (nl == gh && il + 1 < lim)
-                for (int j = 0; j < n && bg < fill_max; ++j) if (const int s = place(at(C, il, J[j]), 1.2f); s >= 0) copy(s, J[j].half), ++bg;
-            if (nl > gh) need = stamp();
-            else if (bg) stamp();
-            lt[1] = (int) (il + 1 == lim ? C.want : nl ? need : C.ticket - (1u << 30));
-            __atomic_store_n(m.told, seq, __ATOMIC_RELEASE);
             if (mc > 0) {
                 C.cpu->finish();
                 __atomic_store_n(m.back, seq, __ATOMIC_RELEASE);
+                HSTAMP(C, 104, mc);
                 const double dt = now_s() - t0;
                 C.t_cpu += dt;
                 if (cpustat) { int k = 0; for (int j = nl; j < n; ++j) k += J[j].n; C.st[std::min(n - nl, 31)].add(dt, k); }
             }
+            free = now_s();
+            if (!lates) keep();
         }
+        C.served.store(seq, std::memory_order_release);
+        CK(cudaStreamSynchronize(C.cp));   // (whoever comes next finds all the copies there)
         C.pass(T);
     }
     // after a prompt's chunks: the experts used most of late into the slots (the copies' stream; both sides at rest)
@@ -1125,9 +1342,12 @@ struct Engine {
     }
     static bool picked(const int* sel, int n, int e) { for (int i = 0; i < n; ++i) if ((sel[i] >= 0 ? sel[i] & 511 : -1 - sel[i]) == e) return true; return false; }
     static int at(const Card& C, int il, const CpuJob& j) { return il * NE + (int) ((j.half - C.half[il * NE]) / HALF_EXP); }
-    static float cpu_us(const CpuJob& j) { return j.warm ? 23.f + 22.f * j.n : 45.f + 22.f * j.n; }   // an expert half on six cores of a Xeon Bronze 3106
-    const int warm_most = env_i("HY41_WARM_MOST", 9);   // (6 MB of L2, 11 MB of L3)
-    const int cpustat = env_i("HY41_CPUSTAT", 0);
+    float cpu_us(const CpuJob& j) const {   // an expert half on eight cores of a Xeon Bronze 3106, or on six (bench/cpu_exp.cpp)
+        if (CpuExperts::helpers) return j.warm ? 11.f + 13.f * j.n : std::max(54.f + 2.f * j.n, 12.f + 15.f * j.n);
+        return j.warm ? 23.f + 22.f * j.n : 45.f + 22.f * j.n;
+    }
+    int warm_most = env_i("HY41_WARM_MOST", 9), warm_min = env_i("HY41_WARM_MIN", 10);   // so many at most (6 MB of L2, 11 MB of L3), and each at least so likely (%)
+    int cpustat = env_i("HY41_CPUSTAT", 0);
     // Linux tries to put free memory together in the background (kcompactd), in vain beside so much locked memory: for minutes it takes a core and memory
     // bandwidth from the experts. The seconds it has worked so far, to tell a disturbed measurement (vm.compaction_proactiveness=0 turns it off)
     static double compaction() {
@@ -1150,35 +1370,57 @@ struct Engine {
         return t / (double) sysconf(_SC_CLK_TCK);
     }
     static void disturbed(double t0) { const double t = compaction() - t0; if (t > 0.2) std::printf("(the kernel compacted memory for %.1f s of processor time meanwhile)\n", t); }
-    void cpu_print(const Card& C) const {
-        for (int i = 1; i < 32 && cpustat; ++i) if (const auto& s = C.st[i]; s.n) std::printf("  card %d, %2d experts x %.1f tokens: %6ld times, mean %.0f us, best %.0f us, %.0f us an expert\n", C.c, i, (double) s.k / s.n / i, s.n, s.s / s.n * 1e6, s.m * 1e6, s.s / s.n / i * 1e6);
+    void cpu_print(Card& C) const {
+        if (cpustat) std::printf("  card %d: a layer's guess %.0f us before its picks; %ld right copies ahead stood in the table, %ld came too late\n", C.c, C.lead, C.gseen, C.gleft), C.gleft = C.gseen = 0;
+        if (cpustat && C.ncame) std::printf("  card %d: the launcher computes experts from %.2f ms of a window on; %ld tasks of both processors were computed again\n", C.c, C.came * 1e3 / C.ncame, CpuExperts::again.exchange(0)), C.came = 0, C.ncame = 0;
+        double all = 0, over = 0;   // the time in all, and what its slow quarter takes above the middle (threads that lost their core, the RAM shared with others)
+        for (int i = 1; i < 32 && cpustat; ++i) {
+            auto& s = C.st[i];
+            const size_t n = s.t.size();
+            if (!n) continue;
+            std::sort(s.t.begin(), s.t.end());
+            double sum = 0, up = 0;
+            for (size_t j = 0; j < n; ++j) sum += s.t[j], up += j > n / 4 * 3 ? s.t[j] - s.t[n / 2] : 0;
+            all += sum, over += up;
+            std::printf("  card %d, %2d experts x %.1f tokens: %6zu times, us: mean %.0f (%.0f an expert), best %.0f, 10 %% %.0f, middle %.0f, 90 %% %.0f, 99 %% %.0f, worst %.0f\n", C.c, i, (double) s.k / n / i, n, sum / n, sum / n / i, s.t[0], s.t[n / 10], s.t[n / 2], s.t[n * 9 / 10], s.t[n * 99 / 100], s.t[n - 1]);
+            s.t.clear(), s.k = 0;
+        }
+        if (all > 0) std::printf("  card %d: %.1f ms of the processor in all; its slow quarter's time above the middle %.1f %%\n", C.c, all * 1e-3, 100 * over / all);
     }
-    static constexpr int GMOST = 4;
     int admit = env_i("HY41_ADMIT", 200);              // an expert that came over for a window stays if it is used so much (in %) more than the coldest slot's
     int warm = env_i("HY41_WARM", 1);                  // the processors read the missing experts the router will probably pick into their caches while the attention runs
-    int guesses = std::min(GMOST, env_i("HY41_GUESS", 1));       // copies ahead a layer (one more from 3 tokens on, two from 6; 0: none), and how likely the least must be
-    const float guess_min = env_i("HY41_GUESS_MIN", 25) / 100.f;
-    int pcie_us = env_i("HY41_PCIE_US", 160);          // an expert half over PCIe 3.0 x16 (0: none is sent)
+    int guesses = std::min(GMOST, env_i("HY41_GUESS", 0));       // copies ahead a layer (they win nothing where the processors read ahead: warm), and how likely the least must be
+    int guess_min = env_i("HY41_GUESS_MIN", 25);
+    int pcie_us = env_i("HY41_PCIE_US", 160);          // 0: none is sent for a window that asks for it already
+    int copy_us = env_i("HY41_COPY_US", 178);          // an expert half over PCIe 3.0 x16
+    int into = env_i("HY41_INTO", 1);                  // 1: a copy ahead stands in the card's table already
+    int slack = env_i("HY41_SLACK", 0);                // copies may take so many us longer than the card has no words with the host (HY41_ROUTE_US: its words before the picks)
+    int quiet_us = env_i("HY41_QUIET_US", 15), route_us = env_i("HY41_ROUTE_US", 60);   // the first of them so long after the sum
+    int late_from = env_i("HY41_LATE_FROM", 3), late_us = env_i("HY41_LATE_US", 60);    // windows from so many tokens on also get experts over PCIe that they ask for; what that costs besides
+    bool late(int T) const { return pcie_us > 0 && T >= late_from; }
 
     // ---------------------------------------------------------------- a window's launches
     int pairs = 1;   // windows of two tokens and more: 1: hy41_mh.cuh's FP16 pairs, 0: FP32
-    void mv(Card& C, MvB& b, int T) {
+    // brief: one token by the code of the longer windows' products (a quarter of k_mv1p's), where a layer's other launches must stay in the SMs' memory for code
+    void mv(Card& C, MvB& b, int T, bool brief = false, cudaStream_t st = nullptr) {
+        if (!st) st = C.s;
         int np = 0, nf = 0;
         for (int i = 0; i < b.g.n; ++i) np += b.g.d[i].type == W_P12, nf += b.g.d[i].type == W_F16;
         const MvD& d = b.g.d[0];
         const bool sq = b.g.n == 1 && d.rows == N;               // o, up, down: long rows, only 3072
         if (!nf && pairs && !(T == 2 && sq && !np)) {            // the fastest shape by matrix and window: bench/mb_p12.cu
             const bool big = b.g.n == 1 && ((sq && d.cols >= 4096) || d.rows > 32768), small = np == b.g.n && b.g.n > 1;
-            const bool slim = T == 1 && b.g.n == 1 && d.cols <= 1024 && d.rows >= 4096;   // (q_b, k_b, v_b)
+            const bool one = T == 1 && brief && turn && fresh, slim = !one && T == 1 && b.g.n == 1 && d.cols <= 1024 && d.rows >= 4096;   // (q_b, k_b, v_b)
             const int per = slim ? 16 : T == 1 ? 32 : T > 4 || small ? 16 : big && T > 2 ? 64 : 32;
             int n = 0;
             for (int i = 0; i < b.g.n; ++i) b.g.end[i] = n += (b.g.d[i].rows + per - 1) / per;
-            if (slim) k_mv1p<4, 128><<<n, 128, 0, C.s>>>(b.g);
-            else if (T == 1) k_mv1p<4><<<n, 256, 0, C.s>>>(b.g);
-            else if (T == 2) small ? k_mp<2, 2, 256><<<n, 256, 0, C.s>>>(b.g, T) : k_mp<4, 2, 256><<<n, 256, 0, C.s>>>(b.g, T);
-            else if (T <= 4) small ? k_mp<2, 4, 256><<<n, 256, 0, C.s>>>(b.g, T) : big ? k_mp<4, 4, 512><<<n, 512, 0, C.s>>>(b.g, T) : k_mp<4, 4, 256><<<n, 256, 0, C.s>>>(b.g, T);
-            else if (T <= 6) k_mp<2, 6, 256><<<n, 256, 0, C.s>>>(b.g, T);
-            else k_mp<2, 8, 256><<<n, 256, 0, C.s>>>(b.g, T);
+            if (one) k_mp<4, 1, 256><<<n, 256, 0, st>>>(b.g, T);
+            else if (slim) k_mv1p<4, 128><<<n, 128, 0, st>>>(b.g);
+            else if (T == 1) k_mv1p<4><<<n, 256, 0, st>>>(b.g);
+            else if (T == 2) small ? k_mp<2, 2, 256><<<n, 256, 0, st>>>(b.g, T) : k_mp<4, 2, 256><<<n, 256, 0, st>>>(b.g, T);
+            else if (T <= 4) small ? k_mp<2, 4, 256><<<n, 256, 0, st>>>(b.g, T) : big ? k_mp<4, 4, 512><<<n, 512, 0, st>>>(b.g, T) : k_mp<4, 4, 256><<<n, 256, 0, st>>>(b.g, T);
+            else if (T <= 6) k_mp<2, 6, 256><<<n, 256, 0, st>>>(b.g, T);
+            else k_mp<2, 8, 256><<<n, 256, 0, st>>>(b.g, T);
             b.g = MvG{};
             return;
         }
@@ -1186,20 +1428,20 @@ struct Engine {
         const bool wide = T == 4 && b.g.n == 1 && b.g.d[0].cols > 4096;   // (few long rows: blocks of 512 threads)
         int n = 0;
         for (int i = 0; i < b.g.n; ++i) { const int per = T == 1 ? mv1_per(b.g.d[i].type) : !pairs ? 16 : wide ? 64 : 32; b.g.end[i] = n += (b.g.d[i].rows + per - 1) / per; }
-        if (T == 1) k_mv1<<<n, 256, 0, C.s>>>(b.g);
+        if (T == 1) k_mv1<<<n, 256, 0, st>>>(b.g);
         else if (!pairs) {
-            if (T == 2) k_mw<2, 2><<<n, 256, 0, C.s>>>(b.g, T);
-            else if (T == 3) k_mw<2, 3><<<n, 256, 0, C.s>>>(b.g, T);
-            else if (T == 4) k_mw<2, 4><<<n, 256, 0, C.s>>>(b.g, T);
-            else if (T <= 6) k_mw<2, 6><<<n, 256, 0, C.s>>>(b.g, T);
-            else k_mw<2, 8><<<n, 256, 0, C.s>>>(b.g, T);
+            if (T == 2) k_mw<2, 2><<<n, 256, 0, st>>>(b.g, T);
+            else if (T == 3) k_mw<2, 3><<<n, 256, 0, st>>>(b.g, T);
+            else if (T == 4) k_mw<2, 4><<<n, 256, 0, st>>>(b.g, T);
+            else if (T <= 6) k_mw<2, 6><<<n, 256, 0, st>>>(b.g, T);
+            else k_mw<2, 8><<<n, 256, 0, st>>>(b.g, T);
         }
-        else if (T == 2) k_mh<4, 2, 256><<<n, 256, 0, C.s>>>(b.g, T);
-        else if (T == 3) k_mh<4, 3, 256><<<n, 256, 0, C.s>>>(b.g, T);
-        else if (wide) k_mh<4, 4, 512><<<n, 512, 0, C.s>>>(b.g, T);
-        else if (T == 4) k_mh<4, 4, 256><<<n, 256, 0, C.s>>>(b.g, T);
-        else if (T <= 6) k_mh<2, 6, 512><<<n, 512, 0, C.s>>>(b.g, T);
-        else k_mh<2, 8, 512><<<n, 512, 0, C.s>>>(b.g, T);
+        else if (T == 2) k_mh<4, 2, 256><<<n, 256, 0, st>>>(b.g, T);
+        else if (T == 3) k_mh<4, 3, 256><<<n, 256, 0, st>>>(b.g, T);
+        else if (wide) k_mh<4, 4, 512><<<n, 512, 0, st>>>(b.g, T);
+        else if (T == 4) k_mh<4, 4, 256><<<n, 256, 0, st>>>(b.g, T);
+        else if (T <= 6) k_mh<2, 6, 512><<<n, 512, 0, st>>>(b.g, T);
+        else k_mh<2, 8, 512><<<n, 512, 0, st>>>(b.g, T);
         b.g = MvG{};
     }
     void streams_in(Card& C, const HcW& h, const float* w, int T, const float* gw) {
@@ -1225,7 +1467,7 @@ struct Engine {
             CK(cudaStreamSynchronize(C.s));
             bar.wait();
         }
-        k_step<<<dim3(SPB, T), 256, 0, C.s>>>(C.part, add, C.X, k, w, C.R, C.post, h, nw, C.xn, h2, gw, gw ? C.xg : nullptr, C.meet, ++C.met, dump);
+        k_step<<<dim3(SPB, T), 256, 0, C.s>>>(StepA{C.part, add, C.X, k, w, C.R, C.post, h, nw, C.xn, h2, gw, gw ? C.xg : nullptr, C.meet, ++C.met, dump});
     }
     const char* dbg_dir = std::getenv("HY41_DBG");
     void dbg(Card& C, int il, const char* n, const void* p, size_t bytes) {   // the first window's steps of layer HY41_DBG_IL as files
@@ -1259,13 +1501,31 @@ struct Engine {
         const double t = now_s();
         lap_t[k] += t - lap_0, lap_0 = t;
     }
+    // a sparse layer's new keys go into their groups; pick: which groups the tokens read (sel, nsel)
+    void index(Card& C, const Layer& l, int T, int p0, int groups, bool pick, float base, int* sel, int* nsel) {
+        k_idx_put<<<1, 128, 0, C.s>>>(C.ik, l.ix, C.pos, T, C.rope + 2 * TW * (ROT / 2), l.ivg, l.pooled);
+        if (!pick) return;
+        int ld = groups;
+        if (search && groups * T >= 4096) {   // many scores: the reading path's kernel
+            ld = (groups + 255) / 256 * 256;
+            k_ix_rope<<<T, 512, 0, C.s>>>(C.iq, p0, base);
+            k_rows16<0, false><<<T, 256, 0, C.s>>>(C.iq, nullptr, IXH * IXD, IXH * IXD, C.ih, IXH * IXD, C.is);
+            k_ix_score<<<dim3(ld / 256, T), 64, 0, C.s>>>(C.ih, C.is, C.iw, l.pooled, p0, ld, C.acc);
+        } else k_idx_score<<<dim3((groups + 7) / 8, T), 256, 0, C.s>>>(C.iq, C.iw, l.pooled, C.pos, groups, C.rope + TW * (ROT / 2), C.acc);
+        search ? k_idx_top<<<T, 1024, 0, C.s>>>(C.acc, ld, C.pos, 0, sel, nsel) : k_idx_topk<<<T, 1024, 0, C.s>>>(C.acc, ld, C.pos, 0, sel, nsel);
+    }
+    int chain = env_i("HY41_CHAIN", 1);   // the attention of up to FT tokens: 1: four launches (hy41_chain_run.cuh), 0: one after the other
+    std::mutex one_card;
     void attention(Card& C, int il, int T, int p0) {
+#if !HY41_P5000
+        if (chain && fresh && pairs && T <= FT && Chain::fits(C.L[il], sparse_layer(il))) { attention_chain(C, il, T, p0); return; }
+#endif
         Layer& l = C.L[il];
         const bool sp = sparse_layer(il);
         const int H = layer_heads(il) / NC;
         const float base = sp ? 1e7f : 1e4f;
         MvB b;
-        if ((guesses || warm) && il) b.add(l.router, C.xg, N, C.mail[il].glog, NE);
+        if ((guesses || warm) && il) b.add(l.guess, C.xg, N, C.mail[il].glog, NE);
         b.add(l.qa, C.xn, N, C.qr, QLR), b.add(l.kva, C.xn, N, C.kvr, KROW), b.add(l.gate, C.xn, N, C.gt, H * HD);
         if (sp) b.add(l.ik, C.xn, N, C.ik, IXD);
         const int groups = (p0 + T - 1) / KPOOL;   // complete groups before the last token's own
@@ -1283,17 +1543,7 @@ struct Engine {
         dbg(C, il, "q", C.q, T * H * HD * 4), dbg(C, il, "cache", l.cache, T * KROW * 2);
         b.add(l.kb, C.q, H * HD, C.qa, H * KVL, 0, KVL, HD);
         mv(C, b, T); lap(C, 5);
-        if (sp) k_idx_put<<<1, 128, 0, C.s>>>(C.ik, l.ix, C.pos, T, base, l.ivg, l.pooled);
-        if (pick) {
-            int ld = groups;
-            if (search && groups * T >= 4096) {   // many scores: the reading path's kernel
-                ld = (groups + 255) / 256 * 256;
-                k_ix_rope<<<T, 512, 0, C.s>>>(C.iq, p0, base);
-                k_rows16<0, false><<<T, 256, 0, C.s>>>(C.iq, nullptr, IXH * IXD, IXH * IXD, C.ih, IXH * IXD, C.is);
-                k_ix_score<<<dim3(ld / 256, T), 64, 0, C.s>>>(C.ih, C.is, C.iw, l.pooled, p0, ld, C.acc);
-            } else k_idx_score<<<dim3((groups + 7) / 8, T), 256, 0, C.s>>>(C.iq, C.iw, l.pooled, C.pos, groups, base, C.acc);
-            search ? k_idx_top<<<T, 1024, 0, C.s>>>(C.acc, ld, C.pos, 0, sel, nsel) : k_idx_topk<<<T, 1024, 0, C.s>>>(C.acc, ld, C.pos, 0, sel, nsel);
-        }
+        if (sp) index(C, l, T, p0, groups, pick, base, sel, nsel);
         lap(C, 6);
         const int most = sp ? std::min(p0 + T, MAXSEL) : std::min(p0 + T, SWA), subs = (most + MSUB - 1) / MSUB;
         const int nr = std::max(1, std::min(subs, 224 * MHG / (H * T))), per = (subs + nr - 1) / nr;
@@ -1309,6 +1559,29 @@ struct Engine {
         mv(C, b, T); lap(C, 11);
         dbg(C, il, "part", C.part, T * N * 4);
     }
+#if !HY41_P5000
+    void attention_chain(Card& C, int il, int T, int p0) {
+        Layer& l = C.L[il];
+        const bool sp = sparse_layer(il);
+        const int H = layer_heads(il) / NC, groups = (p0 + T - 1) / KPOOL;
+        const float base = sp ? 1e7f : 1e4f;
+        const float2* rope = C.rope + (sp ? TW * (ROT / 2) : 0);
+        const bool pick = sp && groups > TOPPOOL;
+        int *sel = C.sel + (size_t) draft_plane(il) * TW * TOPPOOL, *nsel = C.nsel + draft_plane(il) * TW;
+        std::unique_lock<std::mutex> alone(one_card, std::defer_lock);
+        if (a.virt) alone.lock();   // (two cards' halves on one card: blocks that wait for each other must not find it full of the other half's)
+        dbg(C, il, "R", C.R, T * DR * 4), dbg(C, il, "xn", C.xn, T * N * 4);
+        C.ch.first(l, sp, H, rope, C.xn, C.xg, (guesses || warm) && il ? C.mail[il].glog : nullptr, C.ik, pick ? C.iw : nullptr, C.iq, C.qa, C.pos, T, C.s); lap(C, 2);
+        dbg(C, il, "qa", C.qa, T * H * KVL * 4);
+        if (sp) index(C, l, T, p0, groups, pick, base, sel, nsel);
+        lap(C, 6);
+        C.ch.scores(l, sp, H, rope, C.qa, C.pos, pick ? sel : nullptr, pick ? nsel : nullptr, C.oc, T, C.s); lap(C, 7);
+        dbg(C, il, "oc", C.oc, T * H * KVL * 4);
+        C.ch.last(l, sp, H, C.oc, C.part, T, C.s); lap(C, 11);
+        dbg(C, il, "part", C.part, T * N * 4);
+        if (a.virt) CK(cudaStreamSynchronize(C.s)), CK(cudaStreamSynchronize(C.ch.g));
+    }
+#endif
     void feed_forward(Card& C, int il, int T) {
         Layer& l = C.L[il];
         MvB b;
@@ -1320,43 +1593,148 @@ struct Engine {
             mv(C, b, T);
             return;
         }
-        Mail& m = C.mail[il];
         b.add(l.router, C.xn, N, C.logit, NE), b.add(l.rdown, C.xn, N, C.lat, LAT);   // what the host waits for goes first
         mv(C, b, T); lap(C, 12);
-        Route Q = C.rt;
-        Q.hsel = m.sel, Q.hw = m.w, Q.hlat = m.lat;
-        k_route<<<T, 512, 0, C.s>>>(C.logit, l.bias, C.lat, C.tab + il * NE, Q, m.there, seq); lap(C, 13);
-        k_route_jobs<<<1, TW * TK, 0, C.s>>>(Q.sel, T, C.J); lap(C, 22);
+        k_route<<<T, 512, 0, C.s>>>(C.logit, l.bias, C.lat, C.tab + il * NE, route(C, il), C.mail[il].there, seq); lap(C, 13);
+        k_route_jobs<<<1, TW * TK, 0, C.s>>>(C.rt.sel, T, C.J); lap(C, 22);
         if (a.virt) cudaStreamQuery(C.s);
-        k_exp_gu<<<dim3(FEC / 128, T * TK), 256, 0, C.s>>>(C.pool, C.J, Q.x16, Q.xs, C.h16); lap(C, 14);
-        k_exp_down<<<dim3(LAT / 128, T * TK), 256, 0, C.s>>>(C.pool, C.J, C.h16, Q.w, C.y); lap(C, 15);
-        b.add(l.sg, C.xn, N, C.gu, FEC), b.add(l.su, C.xn, N, C.gu + T * FEC, FEC);
+        experts_here(C, il, T, C.xn);
+        shared_down(C, il, T);
+        late_here(C, il, T);
+        sum_up(C, il, T);
+    }
+    Route route(Card& C, int il) const {   // where a layer's picks go
+        Route Q = C.rt;
+        Q.hsel = C.mail[il].sel, Q.hw = C.mail[il].w, Q.hlat = C.mail[il].lat;
+        return Q;
+    }
+    void products(Card& C, const ExpJobs& J, int T, int most, bool laps, bool asks = false) {   // a list's experts: gate and up, then down
+        ExpA A{C.pool, J, C.rt.x16, C.rt.xs, C.h16, C.rt.w, C.y, 0, asks ? C.dticket : nullptr};
+        for (; A.down < 2; ++A.down) {
+            const dim3 g((A.down ? LAT : FEC) / 128, most);
+            T == 1 ? k_exp<1><<<g, 256, 0, C.s>>>(A) : k_exp<2><<<g, 256, 0, C.s>>>(A);
+            if (laps) lap(C, 14 + A.down);
+        }
+    }
+    void experts_here(Card& C, int il, int T, const float* xn) {   // the picks that are in VRAM; xn: and the shared expert's gate and up
+        Layer& l = C.L[il];
+        MvB b;
+        products(C, C.J, T, T * TK, true, !xn && into);   // (behind turn_in: some may still be on their way)
+        if (!xn) return;
+        b.add(l.sg, xn, N, C.gu, FEC), b.add(l.su, xn, N, C.gu + T * FEC, FEC);
         mv(C, b, T); lap(C, 23);
+    }
+    void shared_down(Card& C, int il, int T) {   // this card's half of the shared expert (C.shp)
         k_swiglu<<<dim3(FEC / 256, T), 256, 0, C.s>>>(C.gu, C.gu + T * FEC, C.hs, FEC);
-        b.add(l.sd, C.hs, FEC, C.shp, N);
+        MvB b;
+        b.add(C.L[il].sd, C.hs, FEC, C.shp, N);
         mv(C, b, T); lap(C, 16);
+    }
+    void late_here(Card& C, int il, int T) {   // the picks on their way into VRAM
+        Mail& m = C.mail[il];
+        const Route Q = C.rt;
+        if (!late(T)) return;
         k_late<<<1, TW * TK, 0, C.s>>>(m.late, m.told, seq, C.dticket, C.JL, Q.sel);
-        k_exp_gu<<<dim3(FEC / 128, std::min(LATE, T * TK)), 256, 0, C.s>>>(C.pool, C.JL, Q.x16, Q.xs, C.h16);
-        k_exp_down<<<dim3(LAT / 128, std::min(LATE, T * TK)), 256, 0, C.s>>>(C.pool, C.JL, C.h16, Q.w, C.y); lap(C, 20);
-        k_moe_sum<<<T, 512, 0, C.s>>>(C.y, Q.sel, m.sum, m.back, seq, C.moe); lap(C, 17);
-        b.add(l.rup, C.moe, LAT, C.part, N);
+        products(C, C.JL, T, std::min(LATE, T * TK), false), lap(C, 20);
+    }
+    void sum_up(Card& C, int il, int T) {
+        Mail& m = C.mail[il];
+        MvB b;
+        k_moe_sum<<<T, 512, 0, C.s>>>(C.y, C.rt.sel, m.sum, m.back, seq, C.moe); lap(C, 17);
+        b.add(C.L[il].rup, C.moe, LAT, C.part, N);
         mv(C, b, T); lap(C, 18);
         if (a.virt) cudaStreamQuery(C.s);
     }
+#if !HY41_P5000
+    // hy41_turn.cuh's two launches around the experts (HY41_TURN=0: one after the other)
+    int turn = env_i("HY41_TURN", 1);
+    bool turned(const Card& C, int il, int T) const { return turn && fresh && step && pairs && il && T <= FT && Turns::fits(C.L[il]); }
+    StepA step_of(Card& C, const float* add, const float* w, const Layer& l, const HcW& h, const float* nw, float* guess, float* dump) {   // l: whose experts the guess is for
+        return StepA{C.part, add, C.X, ++C.xk, w, C.R, C.post, h, nw, C.xn, l.hcf, guess ? l.fn : nullptr, guess, C.meet, ++C.met, dump};
+    }
+    void turn_in(Card& C, int il, int T, float* dump) {
+        Layer& l = C.L[il];
+        const StepA s = step_of(C, nullptr, l.ao, l, l.hcf, l.fn, nullptr, dump);
+        if (a.virt) {   // (two halves on one card: the other's words first)
+            k_send<<<T, 1024, 0, C.s>>>(C.part, nullptr, C.X, s.k);
+            CK(cudaStreamSynchronize(C.s)), bar.wait();
+        }
+        C.tn.turn(l, s, route(C, il), C.J, C.tab + il * NE, C.mail[il].there, seq, C.gu, T, C.s);
+        lap(C, 13);
+        if (a.virt) cudaStreamQuery(C.s);
+    }
+    void end_in(Card& C, int il, int T) {
+        const bool more = il + 1 < lim;   // (behind the last layer, and before one with Engram rows, only the join counts of what the step does)
+        Layer &l = C.L[il], &x = C.L[more ? il + 1 : il];
+        Mail& m = C.mail[il];
+        const StepA s = step_of(C, nullptr, l.fo, x, x.hca, x.an, more && (guesses || warm) ? C.xg : nullptr, nullptr);
+        if (a.virt) {   // (as above; with one token the products in the bits of k_between's)
+            k_moe_sum<<<T, 512, 0, C.s>>>(C.y, C.rt.sel, m.sum, m.back, seq, C.moe);
+            k_swiglu<<<dim3(FEC / 256, T), 256, 0, C.s>>>(C.gu, C.gu + T * FEC, C.hs, FEC);
+            for (int i = 0; i < 2; ++i) {
+                MvB b;
+                i ? b.add(l.rup, C.moe, LAT, C.part, N) : b.add(l.sd, C.hs, FEC, C.shp, N);
+                mv(C, b, T, true);
+            }
+            k_send<<<T, 1024, 0, C.s>>>(C.part, C.shp, C.X, s.k);
+            CK(cudaStreamSynchronize(C.s)), bar.wait();
+        }
+        C.tn.end(l, s, C.y, C.rt.sel, m.sum, m.back, seq, C.gu, T, C.s);
+        if (a.virt) cudaStreamQuery(C.s);
+    }
+#else
+    int turn = 0;
+    static bool turned(const Card&, int, int) { return false; }
+    static void turn_in(Card&, int, int, float*) {}
+    static void end_in(Card&, int, int) {}
+#endif
     std::vector<std::vector<float>> out_a, out_l;   // with --ref: what the attention adds, the streams after each layer (card 0)
     void grab(Card& C, const float* p, size_t n, std::vector<float>& o) {
         const size_t at = o.size();
         o.resize(at + n);
-        CK(cudaStreamSynchronize(C.s));
-        CK(cudaMemcpy(o.data() + at, p, n * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpyAsync(o.data() + at, p, n * 4, cudaMemcpyDeviceToHost, C.s)), CK(cudaStreamSynchronize(C.s));   // (in the stream: with --virtual a plain copy would wait for the other half's too)
+    }
+    // HY41_GRAB=NAME, HY41_GRAB_IL=a,b,..: what a guess at those layers' picks can go by, for bench/learn_guess.cu (with HY41_CHAIN=0 HY41_TURN=0). NAME.il: the
+    // router's bias, then for each token: the streams as layer il's router reads them behind the attention of the layer before (0), before its own attention
+    // (1: what the guess reads), then the router's logits of 0, of 1, and the real ones
+    struct Grab { std::string name; bool on[NL] = {}; FILE* f[NL] = {}; float *x = nullptr, *g = nullptr, *post = nullptr; std::vector<float> h[5]; } gr;
+    void grab_init(Card& C) {
+        const char* e = std::getenv("HY41_GRAB");
+        if (!e || C.c || gr.x) return;
+        gr.name = e;
+        const std::string l = std::getenv("HY41_GRAB_IL") ? std::getenv("HY41_GRAB_IL") : "1";
+        for (size_t i = 0; i < l.size(); i = l.find(',', i) == std::string::npos ? l.size() : l.find(',', i) + 1) gr.on[std::stoi(l.substr(i))] = true;
+        CK(cudaMalloc(&gr.x, TW * N * 4)), CK(cudaMalloc(&gr.g, TW * NE * 4)), CK(cudaMalloc(&gr.post, TW * HC * 4));
+    }
+    void grab_window(Card& C, int il, int T) {   // behind layer il's attention, before its experts
+        if (gr.name.empty() || C.c) return;
+        MvB b;
+        for (auto& h : gr.h) if (&h != gr.h && &h != gr.h + 2) h.clear();
+        if (il && gr.on[il]) {
+            grab(C, C.xg, (size_t) T * N, gr.h[1]);
+            b.add(C.L[il].router, C.xg, N, gr.g, NE), mv(C, b, T), grab(C, gr.g, (size_t) T * NE, gr.h[3]);
+            b.add(C.L[il].router, C.xn, N, gr.g, NE), mv(C, b, T), grab(C, gr.g, (size_t) T * NE, gr.h[4]);
+            if (!gr.f[il]) { gr.f[il] = std::fopen((gr.name + "." + std::to_string(il)).c_str(), "ab"); if (std::ftell(gr.f[il]) == 0) std::fwrite(C.L[il].hbias.data(), 4, NE, gr.f[il]); }
+            for (int t = 0; t < T; ++t) for (int k = 0; k < 5; ++k) { const size_t n = k < 2 ? N : NE; std::fwrite(gr.h[k].data() + t * n, 4, n, gr.f[il]); }
+            std::fflush(gr.f[il]);
+        }
+        gr.h[0].clear(), gr.h[2].clear();
+        if (il + 1 < lim && gr.on[il + 1]) {
+            const Layer& x = C.L[il + 1];
+            k_hc_mix<<<dim3(T, HCB), 256, 0, C.s>>>(C.R, x.hcf.fn, 2 * HC, C.hp);
+            k_hc_fin<><<<T, 256, 0, C.s>>>(C.R, C.hp, x.hcf, 2 * HC, gr.post, x.fn, gr.x, nullptr, nullptr);
+            grab(C, gr.x, (size_t) T * N, gr.h[0]);
+            b.add(x.router, gr.x, N, gr.g, NE), mv(C, b, T), grab(C, gr.g, (size_t) T * NE, gr.h[2]);
+        }
     }
     void launch(Card& C) {
         const int T = wT, p0 = wp;
         const bool ref = !a.ref.empty();
         if (laps == 1) CK(cudaStreamSynchronize(C.s)), lap_0 = C.c ? lap_0 : now_s();
         else if (laps && !C.c) tl_mark(C, 0);
-        k_start<<<dim3(N / 256, T), 256, 0, C.s>>>(hemb, C.R, hpos, C.pos);
+        k_start<<<dim3(N / 256, T), 256, 0, C.s>>>(hemb, C.R, hpos, C.pos, C.rope, 1e4f, 1e7f);
         bool in = false;   // the streams are read for the layer already
+        grab_init(C);
         for (int il = 0; il < lim; ++il) {
             Layer& l = C.L[il];
             const int e = ple_index(il);
@@ -1364,16 +1742,21 @@ struct Engine {
                 k_engram_rows<<<dim3(T, ECOL), EDIM, 0, C.s>>>(hrow + (size_t) e * TW * EW, hef + e * 16, seq, l.ern, C.er);
                 MvB b;
                 for (int i = 0; i <= HC; ++i) b.add(l.ekv[i], C.er, EW, C.ekv + i * N, (HC + 1) * N);
-                mv(C, b, T);
+                mv(C, b, T, true);
                 k_engram_apply<<<T, 1024, 0, C.s>>>(C.R, C.ekv, l.eg, C.pos, 0); lap(C, 0);
             }
             if (!in) streams_in(C, l.hca, l.an, T, guesses || warm ? l.fn : nullptr); lap(C, 1);
             attention(C, il, T, p0);
-            join_in(C, nullptr, l.ao, T, ref ? C.part2 : nullptr, l.hcf, l.fn, l.hcf, nullptr); lap(C, 19);
+            const bool tn = turned(C, il, T);
+            if (tn) turn_in(C, il, T, ref ? C.part2 : nullptr);
+            else join_in(C, nullptr, l.ao, T, ref ? C.part2 : nullptr, l.hcf, l.fn, l.hcf, nullptr), lap(C, 19);
             if (ref && C.c == 0) grab(C, C.part2, (size_t) T * N, out_a[il]);
-            feed_forward(C, il, T);
+            if (!tn) grab_window(C, il, T);
             in = il + 1 < lim && ple_index(il + 1) < 0;
-            if (in) join_in(C, il ? C.shp : nullptr, l.fo, T, nullptr, C.L[il + 1].hca, C.L[il + 1].an, C.L[il + 1].hcf, guesses || warm ? C.L[il + 1].fn : nullptr);
+            if (tn) experts_here(C, il, T, nullptr), late_here(C, il, T), end_in(C, il, T);
+            else feed_forward(C, il, T);
+            if (tn);
+            else if (in) join_in(C, il ? C.shp : nullptr, l.fo, T, nullptr, C.L[il + 1].hca, C.L[il + 1].an, C.L[il + 1].hcf, guesses || warm ? C.L[il + 1].fn : nullptr);
             else join(C, il ? C.shp : nullptr, l.fo, T, nullptr);
             lap(C, 19);
             if (ref && C.c == 0) grab(C, C.R, (size_t) T * DR, out_l[il]);
@@ -1388,8 +1771,16 @@ struct Engine {
         b.add(C.head, C.xn, N, C.lg, NVC);
         mv(C, b, T);
         k_argmax<<<T, 1024, 0, C.s>>>(C.lg, NVC, C.am, C.av);
+        guest(C);
         CK(cudaStreamSynchronize(C.s));
     }
+    // the launcher, its work for the window done, computes experts until the last layer's are there
+    void guest(Card& C) {
+        C.came += now_s() - t_win, ++C.ncame;
+        if (CpuExperts::helpers && !a.virt && lim > 1 && C.own < 7 && C.served.load(std::memory_order_acquire) != seq && in_window)
+            C.cpu->help(7, [&] { return C.served.load(std::memory_order_acquire) == seq; });
+    }
+    bool in_window = false;
 #include "hy41_read.inc"
 #include "hy41_draft.inc"
     std::vector<float> chk[NC];
@@ -1426,7 +1817,8 @@ struct Engine {
         std::string name;
         long i = 0;
     } ab;
-    int* lever(const std::string& n) { return n == "step" ? &step : n == "guess" ? &guesses : n == "pcie" ? &pcie_us : n == "fills" ? &fill_max : n == "pairs" ? &pairs : n == "vals" ? &vals : n == "band" ? &band : n == "lanes" ? &lanes : n == "readcpu" ? &read_cpu : n == "ahead" ? &rows_ahead : n == "whole" ? &whole : n == "power" ? &ReadPower::get().w : n == "cold" ? &cold : n == "search" ? &search : n == "early" ? &early : n == "warm" ? &warm : n == "admit" ? &admit : n == "steady" ? &dsteady : n == "hcm" ? &hcm : n == "egn" ? &egn : n == "prof" ? &profile : n == "laps" ? &laps : n == "tiles" ? &t8 : n == "stage" ? &stage : n == "lead" ? &lead : n == "streams" ? &xstreams : nullptr; }
+    int fresh = 1;   // 0: neither of the two (to compare both at once)
+    int* lever(const std::string& n) { return n == "step" ? &step : n == "fresh" ? &fresh : n == "helpers" ? &CpuExperts::helpers : n == "cpustat" ? &cpustat : n == "chain" ? &chain : n == "turn" ? &turn : n == "guess" ? &guesses : n == "gmin" ? &guess_min : n == "slack" ? &slack : n == "into" ? &into : n == "quiet" ? &quiet_us : n == "latefrom" ? &late_from : n == "lateus" ? &late_us : n == "wmin" ? &warm_min : n == "copy" ? &copy_us : n == "hot" ? &warm_most : n == "pcie" ? &pcie_us : n == "fills" ? &fill_max : n == "pairs" ? &pairs : n == "vals" ? &vals : n == "band" ? &band : n == "lanes" ? &lanes : n == "readcpu" ? &read_cpu : n == "ahead" ? &rows_ahead : n == "whole" ? &whole : n == "power" ? &ReadPower::get().w : n == "cold" ? &cold : n == "search" ? &search : n == "early" ? &early : n == "warm" ? &warm : n == "admit" ? &admit : n == "steady" ? &dsteady : n == "hcm" ? &hcm : n == "egn" ? &egn : n == "prof" ? &profile : n == "laps" ? &laps : n == "tiles" ? &t8 : n == "stage" ? &stage : n == "lead" ? &lead : n == "streams" ? &xstreams : nullptr; }
     void ab_setup() {
         const char* e = std::getenv("HY41_AB");
         char n[32];
@@ -1522,11 +1914,15 @@ struct Engine {
         er_at = 0;
         for (auto& x : er_left) x = 4 * T;
         er_all = NPLE, t_win = now_s();
+        in_window = true;
         crew([&](int i) {
             if (i < 2) launch(K[i]);
             else if (i < 4) { if (lim > 1) serve(K[i - 2]); }
-            else if (lim > 1) eg_part();
+            else if (lim > 1) {
+                eg_part();
+            }
         });
+        in_window = false;
         if (laps == 2) tl_read();
         if (ab.v && ab.i++ % 8 && ab.i > 64) ab.t[abk].push_back((float) ((now_s() - ab0) * 1e3));   // (the first behind a change is left out)
         dlist = (p0 + T - 1) / KPOOL > TOPPOOL, wrote = now_s();
@@ -1806,6 +2202,25 @@ int main(int argc, char** argv) {
                 std::printf("> %s\n", line.c_str());
                 if (w[0] == "set" && w.size() == 3) { if (int* p = E.lever(w[1])) *p = std::stoi(w[2]); else setenv(w[1].c_str(), w[2].c_str(), 1); continue; }
                 if (w[0] == "VIS" && w.size() == 3) { std::printf("%s\n", eyes.command("VIS " + w[1] + "\t" + w[2]).c_str()), std::fflush(stdout); continue; }
+                if (w[0] == "learn" && w.size() == 2) { E.learn_save(w[1]); continue; }
+#ifdef HY41_STAMPS
+                if (w[0] == "stamps" && w.size() == 2) {   // stamps NAME: both cards' lists into NAME.0 and NAME.1 (t ns, id, x; the host's have ids from 100), then empty them
+                    for (int c = 0; c < 2; ++c) {
+                        Card& C = E.K[c];
+                        CK(cudaSetDevice(C.dev)), CK(cudaDeviceSynchronize());
+                        unsigned n = 0;
+                        const unsigned zero = 0;
+                        CK(cudaMemcpyFromSymbol(&n, st_n, 4)), n = std::min(n, (unsigned) STAMPS);
+                        std::vector<Stamp> v(n);
+                        if (n) CK(cudaMemcpyFromSymbol(v.data(), st_log, n * sizeof(Stamp)));
+                        CK(cudaMemcpyToSymbol(st_n, &zero, 4));
+                        for (auto& h : C.hs_log.v) v.push_back({(unsigned long long) h.first, h.second.first, h.second.second});
+                        C.hs_log.v.clear();
+                        std::ofstream((w[1] + "." + std::to_string(c)).c_str(), std::ios::binary).write((const char*) v.data(), v.size() * sizeof(Stamp));
+                    }
+                    continue;
+                }
+#endif
                 if (w[0] == "ab" && w.size() == 4) { setenv("HY41_AB", (w[1] + ":" + w[2] + ":" + w[3]).c_str(), 1); continue; }
                 Args b = a;
                 b.n = b.gen = b.chunk = 0, b.win = 1, b.ref.clear();

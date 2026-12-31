@@ -1783,6 +1783,19 @@ __global__ void k_pf_add(const float* __restrict__ mine, const float* __restrict
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
         full[i] = c == 0 ? mine[i] + theirs[i] : theirs[i] + mine[i];
 }
+// Q4E_PF_XHALF: a partial sum as it goes over the link (f16, held inside its range)
+__global__ void k_pf_half(const float* __restrict__ x, __half* __restrict__ y, size_t n) {
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
+        y[i] = __float2half_rn(fminf(fmaxf(x[i], -65504.f), 65504.f));
+}
+// the exchange's sum for a card's own rows: only this card makes it, so its own part stays f32
+__global__ void k_pf_add_half(const float* __restrict__ mine, const __half* __restrict__ theirs, float* __restrict__ full, size_t n) {
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
+        full[i] = mine[i] + __half2float(theirs[i]);
+}
+__global__ void k_pf_f32(const __half* __restrict__ x, float* __restrict__ y, size_t n) {
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) y[i] = __half2float(x[i]);
+}
 // f16 of n values as HcUp makes mixed_h from mixed (Q4E_PF_HCSPLIT: the rows of mixed copied from the other card)
 __global__ void k_pf_f16(const float* __restrict__ x, __half* __restrict__ y, size_t n) {
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) y[i] = __float2half_rn(x[i]);

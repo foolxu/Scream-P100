@@ -1,5 +1,6 @@
 // q4e's serving side (q4e_serve.hpp): Strata's engine line protocol over ServeEngine. Plain C++17, no GPU
 #include "q4e_serve.hpp"
+#include "mg_noise.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -155,6 +156,20 @@ std::vector<std::pair<int, float>> parse_bias(const std::string& v, int vocab) {
     return out;
 }
 
+uint64_t noise_seed(uint64_t s) {   // small seeds far apart (splitmix64)
+    s += 0x9E3779B97F4A7C15ull;
+    s = (s ^ (s >> 30)) * 0xBF58476D1CE4E5B9ull;
+    s = (s ^ (s >> 27)) * 0x94D049BB133111EBull;
+    return s ^ (s >> 31);
+}
+
+// Q4E_COUPLE (after 404 Engine; 0: off): a reply at a temperature draws from a noise that the drafter knows too (mg_noise.hpp): its key
+void couple_request(GenRequest& r) {
+    static const bool on = [] { const char* v = std::getenv("Q4E_COUPLE"); return !(v && std::string(v) == "0"); }();
+    r.couple.reset();
+    if (on && r.s.temperature > 0.f) r.couple = r.s.seed ? noise_seed(*r.s.seed) : ((uint64_t) std::random_device{}() << 32 | std::random_device{}());
+}
+
 void check_sampling(const Sampling& s) {
     auto bad = [](const std::string& what) { throw std::runtime_error("GEN: sampling: " + what); };
     if (!std::isfinite(s.temperature) || s.temperature < 0.f) bad("temperature must be a finite number >= 0");
@@ -174,6 +189,9 @@ public:
     Picker(const Sampling& s, int vocab) : s_(s), vocab_(vocab) {
         rng_.seed(s.seed ? *s.seed : std::random_device{}());
     }
+    // Q4E_COUPLE: the draws from the reply's noise (mg_noise.hpp), which the drafter knows too; place(p): the coming pick is the conversation's token p
+    void couple(uint64_t seed) { coupled_ = true, nk_.k0 = (uint32_t) seed, nk_.k1 = (uint32_t) (seed >> 32); }
+    void place(int p) { place_ = p; }
     int pick(const float* logits, const std::vector<int>& recent) {
         row_.assign(logits, logits + vocab_);
         for (const auto& [id, b] : s_.bias) row_[(size_t) id] += b;
@@ -321,6 +339,16 @@ private:
                 }
         }
         const double inv_t = 1.0 / s_.temperature, smx = cand_[0].first * inv_t;
+        if (coupled_) {   // the highest of l / T + G: softmax(l / T) over the kept words, as below
+            const NoiseRow z = noise_row(nk_, place_);
+            int best = 0;
+            double bv = -INFINITY;
+            for (int i = 0; i < keep; ++i) {
+                const double v = cand_[(size_t) i].first * inv_t + gumbel_host(z, cand_[(size_t) i].second);
+                if (v > bv) bv = v, best = i;
+            }
+            return cand_[(size_t) best].second;
+        }
         p_.assign((size_t) keep, 0.0);
         double sum = 0.0;
         for (int i = 0; i < keep; ++i) sum += p_[(size_t) i] = std::exp(cand_[(size_t) i].first * inv_t - smx);
@@ -336,6 +364,9 @@ private:
     const Sampling s_;
     const int vocab_;
     std::mt19937_64 rng_;
+    NoiseKey nk_{};
+    bool coupled_ = false;
+    int place_ = 0;
     std::vector<float> row_;
     std::vector<std::pair<int, int>> cnt_;
     std::vector<std::pair<float, int>> cand_;
@@ -618,6 +649,7 @@ Finish generate(ServeEngine& e, int first, const GenRequest& r, const DraftHook&
     if (stopped()) return Finish::cancel;
     const bool full = r.s.needs_logits();
     std::unique_ptr<Picker> pk(full ? new Picker(r.s, e.vocab()) : nullptr);
+    if (full && r.couple) pk->couple(*r.couple);
     std::vector<int> recent;   // the penalties' window: the prompt's tail, then the reply
     if (full && r.s.penalizes()) {
         const size_t n = std::min(r.ids.size(), (size_t) std::max(1, r.s.pen_last_n));
@@ -642,6 +674,7 @@ Finish generate(ServeEngine& e, int first, const GenRequest& r, const DraftHook&
         }
         return true;
     };
+    if (full) pk->place((int) e.tokens().size());
     int cur = full ? pk->pick(e, 0, recent) : first;
     if (!put(cur)) return why;
     std::vector<int> ctx;   // the conversation for prompt lookup: what the engine holds and the token it reads next
@@ -683,7 +716,7 @@ Finish generate(ServeEngine& e, int first, const GenRequest& r, const DraftHook&
         std::vector<int> d = drafts && room > 0 ? drafts(ctx, room) : std::vector<int>{};
         if ((int) d.size() > std::max(room, 0)) d.resize((size_t) std::max(room, 0));
         if ((int) e.tokens().size() + 1 + (int) d.size() > e.max_context()) return Finish::length;
-        const int n = 1 + (int) d.size();
+        const int n = 1 + (int) d.size(), place = (int) e.tokens().size() + 1;   // place: the conversation's index of the token after win[0]
         win[0] = cur;
         std::copy(d.begin(), d.end(), win.begin() + 1);
         L.dr += L.lap();
@@ -697,6 +730,7 @@ Finish generate(ServeEngine& e, int first, const GenRequest& r, const DraftHook&
         } else {
             seen = recent;
             for (;; ++a) {
+                pk->place(place + a);
                 const int t = pk->pick(e, a, seen);
                 if (a < (int) d.size() && t == d[(size_t) a]) {
                     if (r.s.penalizes()) seen.push_back(t);
@@ -1233,6 +1267,15 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
             const int total = (int) r.ids.size();
             int read = 0;
             auto last_pp = Clock::now() - std::chrono::hours(1);
+            couple_request(r);
+            if (r.couple) e.noise(r.s.temperature, *r.couple, r.s.top_p);
+            struct Quiet {   // however the reply ends: the next one's drafts are greedy again
+                ServeEngine& e;
+                const bool on;
+                ~Quiet() {
+                    if (on) e.noise(0.f, 0, 1.f);
+                }
+            } quiet{e, r.couple.has_value()};
             const int first = e.prefill(r.ids.data() + kept, total - kept, [&](int done) {
                 read = done;
                 if (done >= total - kept || ms_since(last_pp) >= PP_EVERY_MS) {

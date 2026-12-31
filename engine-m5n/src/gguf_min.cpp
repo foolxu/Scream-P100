@@ -115,6 +115,11 @@ GgufMin::~GgufMin() {
     }
 }
 
+void GgufMin::rest() const {
+    for (const auto& m : maps_)
+        if (m.base) madvise(m.base, m.size, MADV_DONTNEED);
+}
+
 void GgufMin::load(const std::string& path, bool meta, bool extra) {
     Map m;
     m.fd = open(path.c_str(), O_RDONLY);

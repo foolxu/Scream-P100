@@ -251,5 +251,7 @@ Finish generate(ServeEngine& e, int first, const GenRequest& r, const DraftHook&
 
 // the line protocol on in / out until QUIT or the end of in: INFO and READY first. Returns the process's exit code
 int serve(ServeEngine& e, const ServeArgs& a, std::istream& in = std::cin, std::FILE* out = stdout);
+// from another thread: the reply under way stops as after a STOP, what waits is forgotten, and serve() returns as if stdin had ended
+void end_serving();
 
 }  // namespace q4e

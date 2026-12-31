@@ -5,9 +5,10 @@
 // compressors' last rows). Those of the compressors at ratio 4 hold 8 positions back (a window's turned-down drafts take up to 3 of them); further back
 // the rings come from a copy in host memory, one after every chunk of a prompt. Both cards have the same rings, so card 0's copy serves both.
 // V4.1: a chunk that the text goes on behind leaves the last layers out (Engine::plan_layers): a copy made there serves texts with enough tokens to come.
-// Another conversation's prompt parks the one the cards hold in RAM (ds4_park.cuh).
+// Another conversation's prompt parks the one the cards hold in RAM (ds4_park.cuh); DS4_PARK_DIR: on disk too, for the next start (ds4_park_disk.cuh).
 #pragma once
 #include "ds4_park.cuh"
+#include "ds4_park_disk.cuh"
 #include "q4e_serve.hpp"
 
 namespace ds4 {
@@ -134,10 +135,42 @@ struct Serve : q4e::ServeEngine {
         mib = std::max(0, env_i("DS4_PARK_MIB", mib > 0 ? (int) mib : 4096));
         pk.budget = (size_t) mib << 20, pk.keep_free = (size_t) std::max(0, env_i("DS4_PARK_FREE", 6144)) << 20;
         pk.min_len = std::max(1, env_i("DS4_PARK_MIN", 512)), pk.min_gain = (pk.min_len + 1) / 2;
-        if (!pk.on() || spare.size() < PARK_SNAPS + 1) { pk.budget = 0; return; }
+        if (!pk.on() || spare.size() < PARK_SNAPS + 1) {
+            pk.budget = 0;
+            if (const char* d = std::getenv("DS4_PARK_DIR"); d && *d) std::fprintf(stderr, "ds4 serve: no parking in RAM, so none in DS4_PARK_DIR either: conversations go there through RAM\n");
+            return;
+        }
         stage.setup(pk.bytes[0], E.cards);
         std::fprintf(stderr, "ds4 serve: other conversations wait in up to %ld MiB of RAM (DS4_PARK_MIB), %.1f KB a token and %.0f MB a copy of the rings\n", mib,
                      pk.bytes[0] / 1024. / PARK_POS, snap_b / 1e6);
+        pd.setup(E.g.files, std::string(V41 ? "v4.1" : "v4") + " layers " + std::to_string(E.cards[0].L.size()) + " cards " + std::to_string(NC) + (DS4_P5000 ? " p5000" : ""), pk.bytes, pk.min_gain);
+        if (pd.on()) pk.leaves = [this](const Park::Conv& e) { pd.save(e); };
+    }
+    // ---- and on disk (ds4_park_disk.cuh)
+    ParkDisk pd;
+    std::shared_ptr<Park::Conv> from_disk(const std::string& path) {
+        const auto e = pd.load(path, [&](int kind, const std::vector<int>& toks) {
+            Park::Ram r;
+            while (!(r = pk.take(kind)) && pk.drop_one(toks, nullptr, nullptr))
+                if (link && std::find(pk.conv.begin(), pk.conv.end(), link) == pk.conv.end()) {   // the one just parked had to go too: its memory is free once nothing here holds it
+                    link.reset();
+                    for (Snap& s : snaps) s.ram.reset();
+                }
+            return r;
+        });
+        if (e) pk.conv.push_back(e);
+        return e;
+    }
+    // the engine ends: its own conversation and the ones in RAM that no later one goes on from, the last used last
+    void save_all() {
+        if (!pd.on()) return;
+        if ((int) E.toks.size() >= pd.min_len) park(nullptr);
+        std::sort(pk.conv.begin(), pk.conv.end(), [](const auto& a, const auto& b) { return a->used < b->used; });
+        for (size_t i = 0; i < pk.conv.size(); ++i) {
+            bool old = false;
+            for (size_t j = i + 1; j < pk.conv.size(); ++j) old = old || pd.older(pk.conv[i]->toks, pk.conv[i]->pend, pk.conv[j]->toks);
+            if (!old) pd.save(*pk.conv[i]);
+        }
     }
     long conversation_cache_mib() const override { return (long) (pk.budget >> 20); }
     // the compressed rows of positions a .. b - 1 and e's pieces. Both cards have all of them: card 0's are saved
@@ -249,9 +282,18 @@ struct Serve : q4e::ServeEngine {
             const int s = Park::common(x->toks, ids, n - 1), i = pick(x->snaps, s, n), r = i < 0 ? 0 : std::min(s, x->snaps[(size_t) i].pos);
             if (r > k || (e && r == k && x->used > e->used)) e = x, k = r, at = i;
         }
-        const bool back = e && k >= own + pk.min_gain;
+        std::string file;   // one on disk that holds well more of it
+        int kd = std::max(own, k) + pk.min_gain - 1;
+        for (ParkDisk::File& f : pd.files) {
+            if (f.rows.size() * pk.bytes[0] + f.snaps.size() * pk.bytes[1] > pk.budget) continue;   // (written with a larger DS4_PARK_MIB: it would only throw the others out)
+            const int s = Park::common(f.toks, ids, n - 1), i = pick(f.snaps, s, n), r = i < 0 ? 0 : std::min(s, f.snaps[(size_t) i].pos);
+            if (r > kd) file = f.path, kd = r, at = i, f.used = ParkDisk::wall();
+        }
+        if (!file.empty()) e.reset(), k = kd;
+        const bool back = (e || !file.empty()) && k >= own + pk.min_gain;
         if (pend - (back ? 0 : own) >= pk.min_len) park(back ? e.get() : nullptr);
-        if (back) unpark(e, at);
+        if (!file.empty()) e = from_disk(file);   // (nullptr: the prompt is read as if it had not been there)
+        if (back && e) unpark(e, at);
     }
     int prefill(const int* ids, int n, const std::function<bool(int)>& chunk_done) override {
         win_n = 0;
@@ -363,7 +405,9 @@ static int serve_main(int argc, char** argv) {
     S.wmax = TW;
     S.eos = (int) E.g.i("tokenizer.ggml.eos_token_id");
     S.park_setup(s.cache_mib);
+    if (S.pd.on()) signal(SIGPIPE, SIG_IGN), E.ending = q4e::end_serving;   // (a server that stops goes first: a closed pipe must not end the engine before it has saved)
     const int rc = q4e::serve(S, s);
+    if (!rc) S.save_all();
     // straight out: the protocol's reader may still wait in stdin with its lock, which exit() would wait for
     quit_with(rc);
     return rc;

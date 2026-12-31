@@ -6,40 +6,69 @@
 #pragma once
 #include "hy41_kern.cuh"
 constexpr int SPB = N / 256, SPW = 40;
+// words that say themselves whether their value has come (hy41_chain.cuh, hy41_turn.cuh): a buffer somebody waits for holds NONE at rest
+constexpr unsigned NONE = 0x7fc0deadu;   // (a NaN no product gives)
+// a load that asks again every time (ptxas has taken __ldcv's ld.global.cv out of a waiting loop that stores nothing)
+__device__ __forceinline__ float ask(const float* p) { float v; asm volatile("ld.volatile.global.f32 %0, [%1];" : "=f"(v) : "l"(p)); return v; }
+__device__ __forceinline__ float4 ask(const float4* p) { float4 v; asm volatile("ld.volatile.global.v4.f32 {%0, %1, %2, %3}, [%4];" : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p)); return v; }
+__device__ __forceinline__ bool come(float v) { return __float_as_uint(v) != NONE; }
+__device__ __forceinline__ bool come(const float4& v) { return come(v.x) && come(v.y) && come(v.z) && come(v.w); }
+#ifdef HY41_WHO
+#define too_long(t0) who(t0, __LINE__, 0)
+#else
+__device__ __forceinline__ void too_long(long long t0) { if (clock64() - t0 > 60000000000LL) __trap(); breathe(); }   // between two looks (the host or the other card may end this wait: by the clock, about 45 s)
+#endif
 // P sums (a power of two) over a warp in P - 1 + log2(32 / P) shuffles: lane l ends with sum l / (32 / P)
-template <int P> __device__ __forceinline__ float sums_to_lanes(float* m) {
-    const int lane = threadIdx.x & 31;
-    int o = 16;
+// (a template that calls itself: with a loop over the stages the compiler keeps m in local memory)
+template <int P, int O = 16> __device__ __forceinline__ float sums_to_lanes(float* m) {
+    constexpr int n = P / 2;
+    if constexpr (n > 0) {
+        const bool up = threadIdx.x & O;
 #pragma unroll
-    for (int n = P / 2; n; n >>= 1, o >>= 1) {
-        const bool up = lane & o;
-#pragma unroll
-        for (int j = 0; j < n; ++j) m[j] = (up ? m[j + n] : m[j]) + __shfl_xor_sync(0xffffffffu, up ? m[j] : m[j + n], o);
-    }
-    for (; o; o >>= 1) m[0] += __shfl_xor_sync(0xffffffffu, m[0], o);
-    return m[0];
+        for (int j = 0; j < n; ++j) m[j] = (up ? m[j + n] : m[j]) + __shfl_xor_sync(0xffffffffu, up ? m[j] : m[j + n], O);
+    } else m[0] += __shfl_xor_sync(0xffffffffu, m[0], O);
+    if constexpr (O > 1) return sums_to_lanes<(n > 0 ? n : 1), O / 2>(m);
+    else return m[0];
 }
-__device__ __forceinline__ float g_wait(volatile unsigned long long* o, unsigned tag) {
+__device__ __forceinline__ float g_wait(volatile unsigned long long* o, unsigned tag) {   // (whole warps)
     unsigned long long w = *o;
-    if ((unsigned) (w >> 32) != tag) {
-        const long long t0 = clock64();
-        do {
-            w = *o;
-            if (clock64() - t0 > 40000000000LL) __trap();
-        } while ((unsigned) (w >> 32) != tag);
-    }
+    for (const long long t0 = clock64(); !all_here((unsigned) (w >> 32) == tag); w = *o) too_long(t0);
     return __uint_as_float((unsigned) w);
 }
-// grid (SPB, T). post: the sublayer's before it is read, the next one's after; g: TW * SPB * SPW words. gx: the streams as
+// Block b of token t. post: the sublayer's before it is read, the next one's after; g: TW * SPB * SPW words. gx: the streams as
 // the sublayer after the next one would read them now (by h2 and the norm weights gw; 0: no), for a guess at what it will pick
-__global__ void __launch_bounds__(256) k_step(const float* __restrict__ part, const float* __restrict__ add, Xch X, unsigned k, const float* __restrict__ w, float* __restrict__ R,
-                                              float* post, HcW h, const float* __restrict__ nw, float* __restrict__ xn, HcW h2, const float* __restrict__ gw, float* __restrict__ gx, volatile unsigned long long* g, unsigned tag, float* dump) {
-    __shared__ float red[8][32], fin[32], pre[HC], pst[HC], red2[8][8], fin2[8], pre2[HC];
-    const int t = blockIdx.y, b = blockIdx.x, th = threadIdx.x, lane = th & 31, wp = th >> 5, i = b * 256 + th;
+struct StepA {
+    float* part;           // this card's sums of the sublayer; cv: NONE until they have come, and NONE again behind this block's reading
+    const float* add;      // (0: none) added to them
+    Xch X;
+    unsigned k;
+    const float* w;
+    float *R, *post;
+    HcW h;
+    const float* nw;
+    float* xn;
+    HcW h2;
+    const float* gw;
+    float* gx;
+    volatile unsigned long long* g;
+    unsigned tag;
+    float* dump;
+};
+struct StepS { float red[8][32], fin[32], pre[HC], pst[HC], red2[8][8], fin2[8], pre2[HC]; };   // a block's shared memory
+__device__ __forceinline__ void step_run(const StepA& A, const int t, const int b, const bool cv, StepS& S) {
+    float (&red)[8][32] = S.red, (&fin)[32] = S.fin, (&pre)[HC] = S.pre, (&pst)[HC] = S.pst, (&red2)[8][8] = S.red2, (&fin2)[8] = S.fin2, (&pre2)[HC] = S.pre2;
+    const int th = threadIdx.x, lane = th & 31, wp = th >> 5, i = b * 256 + th;
+    const unsigned k = A.k, tag = A.tag;
+    const HcW h = A.h, h2 = A.h2;
+    const float *w = A.w, *nw = A.nw, *gw = A.gw;
+    float *post = A.post, *xn = A.xn, *gx = A.gx, *dump = A.dump;
+    volatile unsigned long long* g = A.g;
     const size_t at = (size_t) (k % XR) * XS + (size_t) t * N, q0 = (size_t) t * N + i;
-    float f = part[q0] + (add ? add[q0] : 0.f);
-    X.send[at + i] = ((unsigned long long) k << 32) | __float_as_uint(f);
-    float* r = R + (size_t) t * DR + i;
+    const float ad = A.add ? A.add[q0] : 0.f;
+    float f = cv ? ask(A.part + q0) : A.part[q0];
+    const bool here = !cv || all_here(come(f));
+    if (here) f += ad, A.X.send[at + i] = ((unsigned long long) k << 32) | __float_as_uint(f);
+    float* r = A.R + (size_t) t * DR + i;
     float v[HC], p[HC], m[32], m2[8];
 #pragma unroll
     for (int c = 0; c < HC; ++c) v[c] = r[c * N], p[c] = post[t * HC + c];
@@ -67,7 +96,12 @@ __global__ void __launch_bounds__(256) k_step(const float* __restrict__ part, co
 #pragma unroll
     for (int c = 0; c < HC; ++c) m[16 + c] = v[c] * v[c];
     m[20] = v[0] * v[1], m[21] = v[0] * v[2], m[22] = v[0] * v[3], m[23] = v[1] * v[2], m[24] = v[1] * v[3], m[25] = v[2] * v[3];
-    f += x_wait(X.recv + at, i, k);   // (a sum of two: the same bits on both cards)
+    if (!here) {   // (everything that does not need it is done)
+        for (const long long t0 = clock64(); !all_here(come(f)); f = ask(A.part + q0)) too_long(t0);
+        f += ad, A.X.send[at + i] = ((unsigned long long) k << 32) | __float_as_uint(f);
+    }
+    if (cv) A.part[q0] = __uint_as_float(NONE);
+    f += x_wait<true>(A.X.recv + at, i, k);   // (a sum of two: the same bits on both cards)
     const float a = f * w[i];
 #pragma unroll
     for (int j = 0; j < 2 * HC; ++j) m[8 + j] *= a;
@@ -75,14 +109,7 @@ __global__ void __launch_bounds__(256) k_step(const float* __restrict__ part, co
     for (int c = 0; c < HC; ++c) m[26 + c] = v[c] * a;
     m[30] = a * a, m[31] = f * f;
     // 32 sums over a warp in 31 shuffles: lane l ends with sum l
-#pragma unroll
-    for (int z = 0; z < 5; ++z) {
-        const int n = 16 >> z;
-        const bool up = lane & n;
-#pragma unroll
-        for (int j = 0; j < n; ++j) m[j] = (up ? m[j + n] : m[j]) + __shfl_xor_sync(0xffffffffu, up ? m[j] : m[j + n], n);
-    }
-    red[wp][lane] = m[0];
+    red[wp][lane] = sums_to_lanes<32>(m);
     if (gx) {
 #pragma unroll
         for (int j = 0; j < HC; ++j) m2[HC + j] *= a;
@@ -151,3 +178,4 @@ __global__ void __launch_bounds__(256) k_step(const float* __restrict__ part, co
     }
     if (b == 0 && th < HC) post[t * HC + th] = pst[th];
 }
+__global__ void __launch_bounds__(256) k_step(const StepA A) { __shared__ StepS S; step_run(A, blockIdx.y, blockIdx.x, false, S); }   // grid (SPB, T)

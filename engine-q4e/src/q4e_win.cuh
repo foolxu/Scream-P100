@@ -4888,13 +4888,13 @@ __global__ void k_fold_tok(const float* __restrict__ am, unsigned long long* pee
     __syncwarp();
     if (t == 0) cnt[0] = k + 1;
 }
-// a token row of the IQ4_NL table (page-locked host memory, mapped) to f32 as the host's iq4nl_row makes it; blocks T. Q6: the
-// Q6_K table of UD-Q5_K_XL (12 Dec) as the host's deq_k_row makes it: (d * sc) * (q - 32), the same two roundings
-template <bool Q6 = false>
+// a token row of the IQ4_NL table (page-locked host memory, mapped) to f32 as the host's iq4nl_row makes it; blocks T. MODE 1: the
+// Q6_K table of UD-Q5_K_XL (12 Dec) as the host's deq_k_row makes it: (d * sc) * (q - 32), the same two roundings. MODE 2: Q8_0 (UD 3.5)
+template <int MODE = 0>
 __global__ void __launch_bounds__(256) k_fold_emb(const uint8_t* __restrict__ tab, size_t rb, const int* __restrict__ tok, float* __restrict__ e) {
     const int t = blockIdx.x;
     const uint8_t* row = tab + (size_t) tok[t] * rb;
-    if constexpr (Q6) {
+    if constexpr (MODE == 1) {
         for (int j = threadIdx.x; j < N; j += 256) {
             const uint8_t* b = row + 210 * (j >> 8);
             const int i = j & 255, n2 = i >> 7, part = (i >> 5) & 3, l = i & 31, is = l >> 4;
@@ -4908,6 +4908,17 @@ __global__ void __launch_bounds__(256) k_fold_emb(const uint8_t* __restrict__ ta
             const int q = ((part & 2 ? lo >> 4 : lo & 0xF) | (((qh[l] >> (2 * part)) & 3) << 4)) - 32;
             const float ds = d * (float) sc[is + 2 * part];
             e[(size_t) t * N + j] = ds * (float) q;
+        }
+        return;
+    }
+    if constexpr (MODE == 2) {
+        for (int j = threadIdx.x; j < N; j += 256) {
+            const int b = j >> 5, l = j & 31;
+            const uint8_t* p = row + 34 * b;
+            __half_raw r;
+            r.x = (unsigned short) (p[0] | (p[1] << 8));
+            const float d = __half2float(__half(r));
+            e[(size_t) t * N + j] = d * (float) (int8_t) p[2 + l];
         }
         return;
     }

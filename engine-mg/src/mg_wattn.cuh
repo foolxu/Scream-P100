@@ -44,8 +44,8 @@ __global__ void __launch_bounds__(WT) k_wattn(const float* __restrict__ qkvg, in
     constexpr int PQ = (NQ + 7) / 8 * 8, WQ = (NQ + 3) / 4 * 4;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, h0 = blockIdx.y * HPB, z = blockIdx.x;
     const int first = pos0 + t0, last = first + T - 1;
-    constexpr int KR = DR ? 4 * HD : HD;   // halves a position
-    if (DR) Kc += (h0 >> 2) * HD, Vc += (h0 >> 2) * HD;
+    constexpr int KR = HD;   // halves a position
+    if (DR) Kc += (size_t) (h0 >> 2) * cap * HD, Vc += (size_t) (h0 >> 2) * cap * HD;   // (a ring a KV head)
     const int pa = (zb + z) * G * WT, lo = max(pa, max(floor0, window > 0 ? first - window + 1 : 0)), hi = min(last, pa + G * WT - 1);
     float m[NQ], l[NQ];
 #pragma unroll

@@ -37,7 +37,11 @@
 #include "mg_lr.cuh"
 #include "mg_df2.cuh"
 #include "mg_wattn.cuh"
+#include "mg_xq.cuh"
+#include "mg_at1.cuh"
+#include "mg_lw.cuh"
 #include "q4e_serve.hpp"
+#include "mg_noise.hpp"
 #include "mg_power.hpp"
 #include "elastic.hpp"   // engine/src/elastic.* (Megla's --vram-elastic for strata-split-2): VMM-backed regions lent and taken back in place
 
@@ -123,6 +127,14 @@ struct Card {
     __half *xa16, *o16, *h16;
     Xch X{};
     XchF XF{};         // the windows' exchange (floats)
+    float2* rot = nullptr;    // (cos, sin) of the window's places [WMAX][64]: of rotn places from rotp on
+    int rotp = -1, rotn = 0;
+    float2* rot1 = nullptr;   // ... of a layer without RoPE: (1, 0)
+    float* at1p = nullptr;    // k_at1: the splits' parts (AT1P), only finite numbers ever
+    unsigned* acnt = nullptr; // ... the splits that have come [4]
+    unsigned come = 0;        // ... as many as the host has sent
+    uint4* meet = nullptr;    // k_joinq: where a token's blocks meet [2][WMAXB][LWP]
+    unsigned mk = 0;          // ... exchanges through it so far
     unsigned jk = 0;   // exchanges so far (both cards alike)
     int* dtok = nullptr;    // on the card: a token's position and first exchange count (graphs)
     int* htok = nullptr;    // page-locked: the same, copied to dtok at the start of every token
@@ -211,8 +223,9 @@ static Mat up_rows(Card& K, const q4e::GTensor& t, int64_t r0, int64_t nr) {
 struct RowPart {
     const q4e::GTensor* t;
     int64_t r0, nr;
+    bool neox = false;   // a head's rows i, i + 64 (which RoPE turns together) next to each other
 };
-static Mat up_cat(Card& K, std::initializer_list<RowPart> parts) {
+static Mat up_cat(Card& K, const std::vector<RowPart>& parts) {
     Mat m;
     const int64_t ne0 = parts.begin()->t->ne[0];
     m.nb = (int) (ne0 / QK);
@@ -224,7 +237,9 @@ static Mat up_cat(Card& K, std::initializer_list<RowPart> parts) {
     std::vector<uint8_t> h(rb * m.rows);
     size_t off = 0;
     for (auto& p : parts) {
-        std::memcpy(h.data() + off, p.t->data + rb * p.r0, rb * p.nr);
+        if (p.neox)
+            for (int64_t r = 0; r < p.nr; ++r) std::memcpy(h.data() + off + rb * r, p.t->data + rb * (p.r0 + r / HD * HD + (r % HD >> 1) + (r & 1) * (HD / 2)), rb);
+        else std::memcpy(h.data() + off, p.t->data + rb * p.r0, rb * p.nr);
         off += rb * p.nr;
     }
     up_mat(K, m, h.data());
@@ -253,7 +268,7 @@ static void load_card(Model& M, int c) {
     K.L.resize(NL);
     for (int il = 0; il < NL; ++il) {
         Layer& L = K.L[(size_t) il];
-        auto t = [&](const char* n) -> const q4e::GTensor& { return g.t("blk." + std::to_string(il) + "." + n); };
+        auto t = [&](const char* n) -> const q4e::GTensor& { return g.t("blk." + std::to_string(il + MG_L0) + "." + n); };
         L.qkvg = up_cat(K, {{&t("attn_q.weight"), (int64_t) QC * c, QC}, {&t("attn_k.weight"), (int64_t) HD * c, HD},
                             {&t("attn_v.weight"), (int64_t) HD * c, HD}, {&t("attn_gate.weight"), (int64_t) QC * c, QC}});
         L.o = up_cols(K, t("attn_output.weight"), NBO * c, NBO);
@@ -265,8 +280,8 @@ static void load_card(Model& M, int c) {
         L.pf = up_f32(K, t("post_ffw_norm.weight"));
         L.qn = up_f32(K, t("attn_q_norm.weight"));
         L.kn = up_f32(K, t("attn_k_norm.weight"));
-        L.swa = pat.empty() ? (il % 4 != 3) : pat[(size_t) il] != 0;
-        L.cap = L.swa ? std::min(M.ctx, M.swa_window + M.tmax) : M.ctx;   // a ring on the window layers
+        L.swa = pat.empty() ? ((il + MG_L0) % 4 != 3) : pat[(size_t) (il + MG_L0)] != 0;
+        L.cap = ((L.swa ? std::min(M.ctx, M.swa_window + M.tmax) : M.ctx) + 31) / 32 * 32;   // a ring on the window layers; whole warps of rows (k_at1)
         if (g_vram_el && !L.swa) {
             for (__half** p : {&L.K, &L.V}) {
                 K.el.push_back(std::make_unique<fnx::ElasticRegion>());
@@ -276,16 +291,24 @@ static void load_card(Model& M, int c) {
         } else {
             L.K = (__half*) dalloc(K, (size_t) L.cap * HD * 2);
             L.V = (__half*) dalloc(K, (size_t) L.cap * HD * 2);
+            for (__half* p : {L.K, L.V}) CK(cudaMemset(p, 0, (size_t) L.cap * HD * 2));   // (k_at1 multiplies rows nobody wrote by 0; the elastic ones are zeros too)
         }
     }
     K.out = up_rows(K, g.t("output.weight"), (int64_t) VH * c, VH);
     K.onorm = up_f32(K, g.t("output_norm.weight"));
     const size_t T = std::max((size_t) M.tmax, (size_t) WMAX * 6);   // (a window's column parts lie in the chunk's buffers)
     K.x = falloc(K, T * N), K.xa = falloc(K, T * N), K.qkvg = falloc(K, T * QKVG), K.o = falloc(K, T * QC), K.part = falloc(K, T * N);
-    K.gu = falloc(K, T * 2 * FFC), K.apart = falloc(K, M.apart_floats()), K.logits = falloc(K, (size_t) (g_il ? WMAX : 1) * VH), K.am = falloc(K, 4 * WMAX);
+    K.gu = falloc(K, T * 2 * FFC), K.apart = falloc(K, M.apart_floats()), K.logits = falloc(K, (size_t) (g_il ? LWP * WMAX : 1) * VH), K.am = falloc(K, 4 * WMAX);
     if (g_il) {
         K.lx.xh = (uint4*) dalloc(K, (size_t) WMAX * NBD * 32 * 16);
-        K.lx.ssn = falloc(K, (size_t) WMAX * NBD * 8), K.lx.un = falloc(K, WMAX);
+        K.lx.ssn = falloc(K, (size_t) WMAX * NBD * 8), K.lx.un = falloc(K, LWP * WMAX);
+        K.rot = (float2*) dalloc(K, (size_t) WMAX * 64 * 8), K.rot1 = (float2*) dalloc(K, (size_t) WMAX * 64 * 8), K.acnt = (unsigned*) dalloc(K, 64);
+        K.at1p = falloc(K, AT1P), K.meet = (uint4*) dalloc(K, (size_t) 2 * WMAXB * LWP * 16);
+        const std::vector<float2> one((size_t) WMAX * 64, make_float2(1.f, 0.f));
+        CK(cudaMemcpy(K.rot1, one.data(), one.size() * 8, cudaMemcpyHostToDevice));
+        CK(cudaMemset(K.acnt, 0, 64));
+        CK(cudaMemset(K.at1p, 0, AT1P * 4));
+        CK(cudaMemset(K.meet, 0xFF, (size_t) 2 * WMAXB * LWP * 16));
     }
     K.xa16 = halloc(K, (T + 128) * N), K.o16 = halloc(K, (T + 128) * QC), K.h16 = halloc(K, (T + 128) * FFC);   // + 128: k_gemm3 reads whole tiles
     K.dtok = (int*) dalloc(K, 64);
@@ -438,13 +461,17 @@ struct Engine {
     float* hemb = nullptr;   // page-locked: the chunk's embeddings
     float* hlog = nullptr;   // page-locked: both halves of the logits
     float* hfeat = nullptr;  // page-locked, --feat only: [5 taps][T][N] of the last chunk
+#if MG_NL == 52
     static constexpr int FEAT_L[5] = {2, 14, 26, 38, 50};
+#else
+    static constexpr int FEAT_L[5] = {0, 0, NL / 2, NL - 1, NL - 1};
+#endif
     float* am[NC] = {};
     explicit Engine(Model& m) : M(m) {
         CK(cudaHostAlloc((void**) &hemb, (size_t) M.tmax * N * 4, cudaHostAllocPortable));
         CK(cudaHostAlloc((void**) &hlog, (size_t) VOCAB * 4, cudaHostAllocPortable));
         for (int c = 0; c < NC; ++c) CK(cudaHostAlloc((void**) &am[c], 8 * WMAX, cudaHostAllocPortable));
-        setup_cfg();
+        sms(), setup_cfg();
     }
     void set_emb(const int* toks, int T, int pos0 = 0) {
         for (int t = 0; t < T; ++t) {
@@ -613,12 +640,114 @@ struct Engine {
         }
     }
     int xw = env("MG_XW") ? std::atoi(env("MG_XW")) : 2;   // floats a store of the windows' exchange (1: k_join's words)
+    int jq = env("MG_JQ") ? std::atoi(env("MG_JQ")) : 1;   // 1: the exchange of eight 15-bit values a word (mg_xq.cuh); only with nw: its vectors have a scale a column part, which k_lr does not read
     void joinp(Card& K, int T, const float* pw, const float* wn) {
         const size_t ss = (size_t) T * N;
         const unsigned k = K.jk++;
+        if (jq && nw) return (void) (k_joinq<SG_O><<<dim3(T, LWP), XQT, 0, K.st>>>(K.part, ss, (uint4*) K.XF.send, (uint4*) K.XF.recv, k, K.x, pw, wn, K.lx, K.meet, K.mk++));
         if (xw == 4) k_joinp<4, SG_O><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF, K.X, k, K.c, K.x, pw, wn, K.lx);
         else if (xw == 2) k_joinp<2, SG_O><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF, K.X, k, K.c, K.x, pw, wn, K.lx);
         else k_joinp<1, SG_O><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF, K.X, k, K.c, K.x, pw, wn, K.lx);
+    }
+    // ---- 30 Dec: a window through k_lw (mg_lw.cuh), k_at1 (mg_at1.cuh) and k_joinq (mg_xq.cuh). MG_NW=0: the launches of 21-22 Dec (also the drafter's); cards with fewer
+    // SMs than k_at1's blocks (P5000: 20) keep those too
+    int nw = env("MG_NW") ? std::atoi(env("MG_NW")) : 1;
+    int nsm[NC] = {};
+    void sms() {
+        for (int c = 0; c < NC; ++c) {
+            CK(cudaDeviceGetAttribute(&nsm[c], cudaDevAttrMultiProcessorCount, c));
+            if (nsm[c] < 4 * AMS) nw = 0;
+        }
+    }
+    template <int TT, int RL, int WPB>
+    void lw_go(Card& K, const Mat& m, const LrX& lx, float* y, int ldy) {
+        k_lw<TT, RL, WPB><<<nsm[K.c], WPB * 32, lw_smem(m.nb, TT), K.st>>>((const uint4*) m.d, m.rows, m.nb, lx.xh, lx.ssn, lx.un, y, ldy, (size_t) TT * ldy);
+    }
+    // rows a lane and warps by the window's size: free (the bits stay)
+    template <int TT>
+    void lw_tt(Card& K, Kind kd, const Mat& m, const LrX& lx, float* y, int ldy) {
+        // (measured under a steady load: from two tokens on the power limit of 125 W decides, and two rows a lane need half the reads of x)
+        if (TT == 1 || kd == QKV || kd == WO) lw_go<TT, 1, 16>(K, m, lx, y, ldy);
+        else if constexpr (TT > 1) lw_go<TT, 2, 12>(K, m, lx, y, ldy);
+    }
+    void lw_T(Card& K, Kind kd, const Mat& m, const LrX& lx, int T, float* y, int ldy) {
+        switch (T) {
+            case 1: lw_tt<1>(K, kd, m, lx, y, ldy); break;
+            case 2: lw_tt<2>(K, kd, m, lx, y, ldy); break;
+            case 3: lw_tt<3>(K, kd, m, lx, y, ldy); break;
+            case 4: lw_tt<4>(K, kd, m, lx, y, ldy); break;
+            case 5: lw_tt<5>(K, kd, m, lx, y, ldy); break;
+            case 6: lw_tt<6>(K, kd, m, lx, y, ldy); break;
+            case 7: lw_tt<7>(K, kd, m, lx, y, ldy); break;
+            default: lw_tt<8>(K, kd, m, lx, y, ldy); break;
+        }
+    }
+    void at1(Card& K, const Layer& L, int pos0, int T) {   // from the rows in K.qkvg to Wo's vector in K.lx
+        at1_launch(At1{K.qkvg, (size_t) T * QKVG, QKVG, L.qn, L.kn, (const float4*) (L.swa ? K.rot : K.rot1), L.K, L.V, L.cap, pos0, T, 0, 0, L.swa ? M.swa_window : 0, 0, 0, 0,
+                       1.f / sqrtf((float) HD), K.at1p, K.acnt, 0u, K.lx, L.o.nb}, K.come, K.st);
+    }
+    void layers_nw(Card& K, int pos0, int T) {
+        if (K.rotp != pos0 || K.rotn < T) k_wrot<<<T, 64, 0, K.st>>>(pos0, M.rope_base, K.rot), K.rotp = pos0, K.rotn = T;   // (the drafter's block at pos0 has made them)
+        for (int il = 0; il < NL; ++il) {
+            Layer& L = K.L[(size_t) il];
+            if (K.wfeat)
+                for (int k = 0; k < 5; ++k)
+                    if (FEAT_L[k] == il) k_d2_feat<<<cdiv(T * N, 256), 256, 0, K.st>>>(K.x, T, k, K.wfeat + (size_t) wfrow * D2FC, nullptr);
+            lw_T(K, QKV, L.qkvg, K.lx, T, K.qkvg, QKVG);
+            if (nw & 2) {   // (for tests: the attention's four launches of 21 Dec)
+                k_qkw<LWP><<<dim3(QHC + 1, T), HD, 0, K.st>>>(K.qkvg, QKVG, L.qn, L.kn, pos0, L.swa ? 1 : 0, M.rope_base, L.K, L.V, L.cap, (size_t) T * QKVG);
+                window_attn(K, L, pos0, T, L.swa ? M.swa_window : 0, 1.f / sqrtf((float) HD));
+                k_lrprep<0, NBD, 1><<<T, 1024, 0, K.st>>>(K.o, QC, L.o.nb, K.lx, (size_t) T * QC);
+            } else at1(K, L, pos0, T);
+            lw_T(K, WO, L.o, K.lx, T, K.part, N);
+            joinp(K, T, L.pa, L.fn);
+            lw_T(K, GU, L.gu, K.lx, T, K.gu, 2 * FFC);
+            if (nw & 4) k_lrprep<1, NBD, LWP><<<T, 1024, 0, K.st>>>(K.gu, 2 * FFC, L.fd.nb, K.lx, (size_t) T * 2 * FFC);
+            else k_silup<LWP><<<dim3(T, LWP), 320, 0, K.st>>>(K.gu, 2 * FFC, (size_t) T * 2 * FFC, L.fd.nb, K.lx);
+            lw_T(K, WD, L.fd, K.lx, T, K.part, N);
+            joinp(K, T, L.pf, il + 1 == NL ? K.onorm : K.L[(size_t) il + 1].an);
+        }
+        lw_T(K, HEAD, K.out, K.lx, T, K.logits, VH);
+        k_capsum<LWP><<<cdiv(T * VH, 256), 256, 0, K.st>>>(K.logits, T * VH, M.logit_scale, M.softcap);
+    }
+    // a sampled reply picks from its rows' best values: once it has asked for them (MgServe::top_logits), the next window sends every row's lists along (sorted lists of the 64 best
+    // of 2048 words each; the host merges them) instead of a trip to the cards for each pick
+    static constexpr int TOPS = 64, TOPL = (VH + 2047) / 2048;
+    bool tops = false, tops_have = false;   // with the next window; the last window's are here
+    unsigned long long *tp_d[NC] = {}, *tp_h[NC] = {};
+    void tops_on() {
+        if (!tp_h[0])
+            for (int c = 0; c < NC; ++c) {
+                CK(cudaSetDevice(c));
+                CK(cudaMalloc((void**) &tp_d[c], (size_t) WMAX * TOPL * TOPS * 8));
+                CK(cudaHostAlloc((void**) &tp_h[c], (size_t) WMAX * TOPL * TOPS * 8, cudaHostAllocPortable));
+            }
+        tops = true;
+    }
+    void tops_of(int t, int k, unsigned long long* key) const {   // the k <= TOPS largest keys of the window's row t, descending
+        struct Head { unsigned long long key; const unsigned long long* p; const unsigned long long* e; } h[NC * TOPL];
+        int n = 0;
+        for (int c = 0; c < NC; ++c)
+            for (int b = 0; b < TOPL; ++b) {
+                const unsigned long long* p = tp_h[c] + ((size_t) t * TOPL + b) * TOPS;
+                h[n++] = Head{*p, p, p + TOPS};
+            }
+        auto down = [&](int i) {
+            const Head x = h[i];
+            for (int j; (j = 2 * i + 1) < n; i = j) {
+                if (j + 1 < n && h[j + 1].key > h[j].key) ++j;
+                if (h[j].key <= x.key) break;
+                h[i] = h[j];
+            }
+            h[i] = x;
+        };
+        for (int i = n / 2 - 1; i >= 0; --i) down(i);
+        for (int i = 0; i < k; ++i) {
+            key[i] = h[0].key;
+            if (++h[0].p < h[0].e) h[0].key = *h[0].p;
+            else h[0].key = 0ull;
+            down(0);
+        }
     }
     std::function<void(int)> before_window;   // the drafter: the committed rows still waiting into its context before they are overwritten
     int wfrow = 0;                            // the window's features go to rows wfrow .. of Card::wfeat (behind the waiting ones)
@@ -631,7 +760,8 @@ struct Engine {
         k_rms_t<<<T, 1024, 0, K.st>>>(K.xa, nullptr, K.x, nullptr, N, EPS);
         k_rms_t<<<T, 1024, 0, K.st>>>(K.x, K.L[0].an, K.xa, nullptr, N, EPS);
         k_lrprep<0><<<T, 1024, 0, K.st>>>(K.xa, N, NBN, K.lx);
-        for (int il = 0; il < NL; ++il) {
+        if (nw) layers_nw(K, pos0, T);
+        for (int il = nw ? NL : 0; il < NL; ++il) {
             Layer& L = K.L[(size_t) il];
             if (K.wfeat)   // the drafter's features (mg_draft.cuh)
                 for (int k = 0; k < 5; ++k)
@@ -652,10 +782,17 @@ struct Engine {
             lr<1>(K, WD, L.fd, K.gu, 2 * FFC, T, K.part, N);
             joinp(K, T, L.pf, il + 1 == NL ? K.onorm : K.L[(size_t) il + 1].an);
         }
-        lr_T(K, HEAD, K.out, K.lx, T, K.logits, VH);
-        k_softcap<<<cdiv(T * VH, 256), 256, 0, K.st>>>(K.logits, T * VH, M.logit_scale, M.softcap);
+        if (!nw) {
+            lr_T(K, HEAD, K.out, K.lx, T, K.logits, VH);
+            k_softcap<<<cdiv(T * VH, 256), 256, 0, K.st>>>(K.logits, T * VH, M.logit_scale, M.softcap);
+        }
         k_argmax_t<<<T, 1024, 0, K.st>>>(K.logits, VH, VH * c, K.am);
         CK(cudaMemcpyAsync(am[c], K.am, 8 * T, cudaMemcpyDeviceToHost, K.st));
+        if (tops) {
+            k_top_keys<<<dim3(TOPL, T), 1024, 0, K.st>>>(K.logits, nullptr, VH, VH * c, TOPS, tp_d[c], VH);
+            CK(cudaMemcpyAsync(tp_h[c], tp_d[c], (size_t) T * TOPL * TOPS * 8, cudaMemcpyDeviceToHost, K.st));
+        }
+        CK(cudaPeekAtLastError());   // (a launch the card refused: a window with a kernel left out would write nonsense)
         CK(cudaStreamSynchronize(K.st));
     }
     // next[i]: the greedy token after toks[i]
@@ -664,6 +801,7 @@ struct Engine {
         if (pos0 + T > M.ctx) throw std::runtime_error("mg: the context (" + std::to_string(M.ctx) + ") is full");
         set_emb(toks, T, pos0);
         g_pool.both([&](int c) { window(c, pos0, T); });
+        tops_have = tops;
         for (int t = 0; t < T; ++t) {
             int i0, i1;
             std::memcpy(&i0, &am[0][2 * t + 1], 4), std::memcpy(&i1, &am[1][2 * t + 1], 4);
@@ -962,6 +1100,7 @@ struct Engine {
             runw(toks, 1, pos0, &nx, dump_lo >= 0 ? flog : nullptr);
             return nx;
         }
+        tops_have = false;   // (the lists here are an earlier window's)
         set_emb(toks, T, pos0);
         const int need = dump_lo >= 0 ? std::max(0, dump_lo) : final ? T - 1 : T;
         g_pool.both([&](int c) { forward(c, pos0, T, need); });
@@ -1226,6 +1365,9 @@ struct MgServe : q4e::ServeEngine {
         row0 = 0;
         hi = std::max(hi, (int) toks.size() + n);
         if (g_il) {
+            if (asked) E.tops_on();
+            else E.tops = false;
+            asked = false;
             const double t0 = now_s();
             if (dr) dr->before((int) toks.size(), n);
             E.runw(win, n, (int) toks.size(), next);
@@ -1239,6 +1381,11 @@ struct MgServe : q4e::ServeEngine {
         if (dr) dr->committed((int) toks.size(), a + 1);
         toks.insert(toks.end(), wtok.begin(), wtok.begin() + a + 1);
         wtok.clear();
+    }
+    bool noise(float temp, uint64_t seed, float top_p) override {   // Q4E_COUPLE: the drafter guesses with the reply's own noise (mg_draft.cuh)
+        if (!dr) return false;
+        dr->nk = q4e::NoiseKey{temp, (uint32_t) seed, (uint32_t) (seed >> 32), 0u}, dr->top_p = top_p;
+        return true;
     }
     // a sampled pick's candidates on the cards (from engine-m5n, 21 Dec): row r's k highest logits, and single ones by id
     static constexpr int TK_MAX = 1024;
@@ -1258,8 +1405,23 @@ struct MgServe : q4e::ServeEngine {
         }
         CK(cudaHostAlloc((void**) &tg_hid, TK_MAX * 4, cudaHostAllocPortable));
     }
+    static void key_out(unsigned long long key, float& val, int& id) {   // k_top_keys' order back to a value and a word
+        const uint32_t o = (uint32_t) (key >> 32), u = (o & 0x80000000u) ? (o & 0x7fffffffu) : ~o;
+        std::memcpy(&val, &u, 4), id = (int) ~(uint32_t) key;
+    }
+    bool asked = false;   // somebody wanted the last window's best values
     int top_logits(int r, int k, float* vals, int* ids) override {
         if (k < 1 || k > TK_MAX || !row_dev(0, r)) return -1;
+        static const bool pre = !(env("MG_TOPS") && std::atoi(env("MG_TOPS")) == 0);   // MG_TOPS=0: a trip to the cards for every pick
+        if (g_il && pre && k <= Engine::TOPS) {
+            asked = true;
+            if (E.tops_have) {
+                unsigned long long key[Engine::TOPS];
+                E.tops_of(r + row0, k, key);
+                for (int i = 0; i < k; ++i) key_out(key[i], vals[i], ids[i]);
+                return k;
+            }
+        }
         tk_alloc();
         for (int c = 0; c < NC; ++c) {
             Card& K = M.cards[c];
@@ -1279,10 +1441,7 @@ struct MgServe : q4e::ServeEngine {
         }
         int a = 0, b = 0;   // both lists descending: merge the first k
         for (int i = 0; i < k; ++i) {
-            const unsigned long long key = (b >= k || (a < k && tk_h[0][a] > tk_h[1][b])) ? tk_h[0][a++] : tk_h[1][b++];
-            const uint32_t o = (uint32_t) (key >> 32), u = (o & 0x80000000u) ? (o & 0x7fffffffu) : ~o;
-            std::memcpy(&vals[i], &u, 4);
-            ids[i] = (int) ~(uint32_t) key;
+            key_out((b >= k || (a < k && tk_h[0][a] > tk_h[1][b])) ? tk_h[0][a++] : tk_h[1][b++], vals[i], ids[i]);
         }
         return k;
     }
@@ -1464,7 +1623,7 @@ static int draft_main(Model& M, Engine& E, const std::string& path, const std::v
     DraftRun a, b;
     int same = 0;
     for (size_t i = 0; i < prompts.size(); ++i) {
-        static const bool ref = !(env("MG_GEN_REF") && std::atoi(env("MG_GEN_REF")) == 0);   // MG_GEN_REF=0: with drafts only
+        const bool ref = !env("MG_GEN_REF") || (int) i < std::atoi(env("MG_GEN_REF"));   // MG_GEN_REF=N: only the first N prompts also without drafts
         const DraftRun y = draft_run(S, prompts[i], gen, WMAX - 1), x = ref ? draft_run(S, prompts[i], gen, 0) : y;
         size_t k = 0;
         while (k < std::min(x.out.size(), y.out.size()) && x.out[k] == y.out[k]) ++k;
@@ -1482,6 +1641,99 @@ static int draft_main(Model& M, Engine& E, const std::string& path, const std::v
     return 0;
 }
 
+
+// --wmodes "NW:JQ .." (30 Dec): the switches MG_NW and MG_JQ in one run (0:1 is 0:0). Every FILE:LAST of --tokens A:LAST,B:LAST,.. is read in chunks up to its last LAST tokens (0: none of it), those
+// go through windows of 4; their logits to DIR/<number of the file>.<NW:JQ>.bin. Windows of 1, 3, 5 and 8 must give the same bits. "r": the last tokens in a chunk too (DIR/<number>.r.bin). Then
+// the times of windows of 1 .. 8 tokens on the last file, --rounds of each
+static int wmodes_main(Model& M, Engine& E, const std::string& files, const std::string& modes, const std::string& dir, int rounds) {
+    auto split = [](const std::string& s, char by) {
+        std::vector<std::string> v;
+        for (size_t i = 0; i < s.size();) {
+            const size_t e = std::min(s.find(by, i), s.size());
+            if (e > i) v.push_back(s.substr(i, e - i));
+            i = e + 1;
+        }
+        return v;
+    };
+    std::vector<int> t;
+    std::vector<float> all;
+    auto prefix = [&](int from) {
+        for (int p = 0; p < from;) {
+            const int T = std::min(M.tmax, from - p);
+            E.run(t.data() + p, T, p, -1, nullptr, false);
+            p += T;
+        }
+    };
+    auto windows = [&](int from, int W) {   // the rows' logits, a check sum
+        const int n = (int) t.size();
+        if (n - from > M.tmax - WMAX) prefix(from);   // (further back than the window layers' rings hold)
+        unsigned long long h = 1469598103934665603ull;
+        all.resize((size_t) (n - from) * VOCAB);
+        for (int p = from, nx[WMAX]; p < n; p += W) {
+            const int T = std::min(W, n - p);
+            E.runw(t.data() + p, T, p, nx);
+            for (int c = 0; c < NC; ++c) {
+                CK(cudaSetDevice(c));
+                CK(cudaMemcpy2D(all.data() + (size_t) (p - from) * VOCAB + (size_t) c * VH, (size_t) VOCAB * 4, M.cards[c].logits, (size_t) VH * 4, (size_t) VH * 4, (size_t) T, cudaMemcpyDeviceToHost));
+            }
+        }
+        const unsigned long long* u = (const unsigned long long*) all.data();
+        for (size_t i = 0; i < all.size() / 2; ++i) h = (h ^ u[i]) * 1099511628211ull;
+        return h;
+    };
+    int no = 0;
+    for (const auto& fl : split(files, ',')) {
+        const size_t q = fl.find_last_of(':');
+        const std::string fn = fl.substr(0, q);
+        const int lastn = q == std::string::npos ? 0 : std::atoi(fl.c_str() + q + 1);
+        std::FILE* f = std::fopen(fn.c_str(), "rb");
+        if (!f) throw std::runtime_error("cannot open " + fn);
+        t.clear();
+        for (int v; std::fread(&v, 4, 1, f) == 1;) t.push_back(v);
+        std::fclose(f);
+        const int n = (int) t.size(), from = lastn > 0 ? std::max(0, n - lastn) : 0;
+        for (const auto& m : split(modes, ' ')) {
+            const std::string out = dir + "/" + std::to_string(no) + "." + m + ".bin";
+            prefix(from);
+            if (m == "r") {
+                std::FILE* fo = std::fopen(out.c_str(), "wb");
+                if (!fo) throw std::runtime_error("cannot write " + out);
+                for (int p = 0; p < n;) {
+                    const int T = std::min(M.tmax, n - p);
+                    E.run(t.data() + p, T, p, from < p + T ? std::max(0, from - p) : -1, fo, p + T >= n);
+                    p += T;
+                }
+                std::fclose(fo);
+                std::fprintf(stderr, "mg: %s, read in chunks: %d rows\n", fn.c_str(), n - from);
+                continue;
+            }
+            E.nw = std::atoi(m.c_str()), E.jq = m.find(':') == std::string::npos ? E.nw : std::atoi(m.c_str() + m.find(':') + 1);
+            const unsigned long long h = windows(from, 4);
+            if (std::FILE* fo = std::fopen(out.c_str(), "wb")) std::fwrite(all.data(), 4, all.size(), fo), std::fclose(fo);
+            std::string s;
+            for (int W : {1, 3, 5, 8}) s += " " + std::to_string(W) + (windows(from, W) == h ? " same" : " DIFFERENT");
+            std::fprintf(stderr, "mg: %s, mode %s, %d rows in windows of 4: %016llx; of%s\n", fn.c_str(), m.c_str(), n - from, h, s.c_str());
+        }
+        ++no;
+    }
+    const int n = (int) t.size();
+    std::string s;
+    for (int W = 1; W <= WMAX && n >= 8 * rounds; ++W) {
+        double a = 0;
+        int nx[WMAX];
+        for (int k = -4; k < rounds; ++k) {   // the first four: the cards' clocks settle
+            const int p = n - 8 * rounds + std::max(0, k) * W;
+            const double t0 = now_s();
+            E.runw(t.data() + p, W, p, nx);
+            if (k >= 0) a += now_s() - t0;
+        }
+        char b[32];
+        std::snprintf(b, sizeof b, " %.2f", a / rounds * 1e3);
+        s += b;
+    }
+    if (!s.empty()) std::fprintf(stderr, "mg: windows of 1..%d tokens at ~%d (ms):%s\n", WMAX, n, s.c_str());
+    return 0;
+}
 
 static int serve_main(int argc, char** argv) {
     const q4e::ServeArgs a = q4e::parse_serve_args(argc, argv);
@@ -1512,7 +1764,7 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    std::string model, tokf, dump, seqs, featd, modes, nlld;
+    std::string model, tokf, dump, seqs, featd, modes, wmodes, nlld;
     int rounds = 1;
     std::string drf;   // --drafter GGUF: greedy writing with drafts (through MgServe)
     int judge = 0, winw = 0, wfrom = 0;   // --wfrom P: the first P tokens in chunks, the windows after them   // --win W: the prompt in windows of W (all through k_lr), logits dumped; the bits must not depend on W
@@ -1528,6 +1780,7 @@ int main(int argc, char** argv) {
         else if (a == "--last") last = std::stoi(nx());
         else if (a == "--chunk") chunk = std::stoi(nx());
         else if (a == "--modes") modes = nx();
+        else if (a == "--wmodes") wmodes = nx();
         else if (a == "--nll") nlld = nx();
         else if (a == "--rounds") rounds = std::stoi(nx());
         else if (a == "--drafter") drf = nx();
@@ -1563,7 +1816,7 @@ int main(int argc, char** argv) {
         }
         if (!seqs.empty()) return feat_main(M, seqs, featd);
         std::vector<int> toks;
-        if (modes.empty()) {
+        if (modes.empty() && wmodes.empty()) {
             std::FILE* f = std::fopen(tokf.c_str(), "rb");
             if (!f) throw std::runtime_error("cannot open " + tokf);
             int v;
@@ -1571,6 +1824,7 @@ int main(int argc, char** argv) {
             std::fclose(f);
         }
         Engine E(M);
+        if (!wmodes.empty()) return wmodes_main(M, E, tokf, wmodes, dump, rounds);
         if (!drf.empty()) return draft_main(M, E, drf, {toks}, gen, dump);
         if (!modes.empty()) {
             // --modes "PF3:FA PF3:FA ..." (reading's product and attention, MG_PF3 and MG_FA) on every file of --tokens A,B,... in one run: the time, the

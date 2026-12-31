@@ -24,7 +24,7 @@ template <int T> static void sec_joint(Bench& B, Chain& b) {
     if constexpr (T <= TG) {   // the product that makes the partial sums, then the chain
         Cmp C{B, T, {}}; C.one("product + chain (now)", reset, [&b, i = 0]() mutable { stock_dense<T>(b.st, b.q, b.qd, b.gt(i), b.part, N, N); stock_chain<T>(b, b.part); ++i; }, outs, R);
         C.one("k_w_dense, k_w_joint", reset, [&b, i = 0]() mutable { dense<T, 19, 2, false>(b.st, b.q, b.qd, b.gt(i), b.part, N, N, nullptr); joint<T, 0, 3, false>(b, i, b.part); ++i; }, outs, R);
-        C.one("k_w_dense<PUT>, k_w_joint<SENT>", reset, [&b, i = 0]() mutable { dense<T, 19, 2, true>(b.st, b.q, b.qd, b.gt(i), b.part, N, N, b.xfw + (size_t) (i % XR) * TMAX * N); joint<T, 0, 3, true>(b, i, b.part); ++i; }, outs, R);
+        if (NSM >= JRG * HC) C.one("k_w_dense<PUT>, k_w_joint<SENT>", reset, [&b, i = 0]() mutable { dense<T, 19, 2, true>(b.st, b.q, b.qd, b.gt(i), b.part, N, N, b.xfw + (size_t) (i % XR) * TMAX * N); joint<T, 0, 3, true>(b, i, b.part); ++i; }, outs, R);
     }
     const size_t u = b.unread(); if (u) std::printf("T %d WRONG: %zu words of the slots were not put back\n", T, u);
 }
@@ -90,7 +90,7 @@ template <int T> static void sec_two(Chain* b, float** sink, float ev) {
         W.one(nm, f, [&](int c, int i, const float* p) { if (joint_at(i)) f(c, slot_at(i), p); else stock_chain<T>(b[c], p); });
     };
     constexpr std::integral_constant<int, 0> n0{}; constexpr std::integral_constant<int, 1> n1{}; constexpr std::integral_constant<int, 3> n3{};
-    jt("k_w_joint (LA 0, LB 3)", n0, n3); if constexpr (all_settings<T>) { jt("k_w_joint (LA 1, LB 3)", n1, n3); jt("k_w_joint (LA 0, LB 1)", n0, n1); jt("k_w_joint (LA 0, LB 0)", n0, n0); }
+    jt("k_w_joint (LA 0, LB 3)", n0, n3); { constexpr std::integral_constant<int, 2> n2{}; jt("k_w_joint (LA 0, LB 2)", n0, n2); } if constexpr (all_settings<T>) { jt("k_w_joint (LA 1, LB 3)", n1, n3); jt("k_w_joint (LA 0, LB 1)", n0, n1); jt("k_w_joint (LA 0, LB 0)", n0, n0); }
     for (int c = 0; c < 2; ++c) { const size_t u = b[c].unread(); if (u) std::printf("T %d WRONG: card %d: %zu words of the slots were not put back\n", T, c, u); }
     CK(cudaSetDevice(b[0].dev));
 }
@@ -100,9 +100,10 @@ template <bool ALL = false, class F> static void sizes(F f) {
     if constexpr (ALL) { f(std::integral_constant<int, 6>{}); f(std::integral_constant<int, 7>{}); }
     f(std::integral_constant<int, 8>{});
 }
+static int occ_joint() { int o = 0; CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o, k_w_joint<4>, JW * 32, JointT<4>::SM)); return o; }
 int main(int argc, char** argv) {
     const std::string what = argc > 1 ? argv[1] : ""; auto want = [&](const char* s) { return what.empty() || what == s; };
-    Bench B; B.init(); CK(cudaDeviceGetAttribute(&NSM, cudaDevAttrMultiProcessorCount, 0)); if (NSM < JRG * HC) { std::fprintf(stderr, "k_w_joint needs %d SMs, this card has %d\n", JRG * HC, NSM); return 1; }
+    Bench B; B.init(); CK(cudaDeviceGetAttribute(&NSM, cudaDevAttrMultiProcessorCount, 0)); if (NSM * occ_joint() < JRG * HC) { std::fprintf(stderr, "k_w_joint needs %d SMs, this card has %d\n", JRG * HC, NSM); return 1; }
     int most = 0; bool fits = true; CK(cudaDeviceGetAttribute(&most, cudaDevAttrMaxSharedMemoryPerBlock, 0)); std::printf("this card: %d SMs, a block may take %d bytes of shared memory\n", NSM, most);
     sizes<true>([&](auto t) {
         constexpr int T = decltype(t)::value; fits &= show("k_w_joint", T, k_w_joint<T>, JW * 32, JointT<T>::SM);

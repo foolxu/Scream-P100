@@ -164,7 +164,7 @@ Flash-Next as before.
 
 ### Tool calls and think ends
 
-Three parser rules for Qwen4, behind the same `"family": "qwen4"`, all seen with Qwen4-35B-A3B through OpenCode:
+Four parser rules for Qwen4, behind the same `"family": "qwen4"`. The first three were seen with Qwen4-35B-A3B through OpenCode:
 
 - A declared tool written in another case is that tool, under the declared name. OpenCode declares `bash`, and the model
   sometimes writes `<function=Bash>`, which v0.2.9 sent back as text and the turn ended. The fold applies only when it
@@ -174,13 +174,37 @@ Three parser rules for Qwen4, behind the same `"family": "qwen4"`, all seen with
   answer and its tool call stayed in the reasoning and nothing ran (Strata #8084). This is Strata main's rule with
   Niko1221/Strata#8249 and a fix for a code span that ends in a space.
 - A reply that ends on the first characters of a closing tag (`\n</` after its calls) does not show them as text.
+- (31 Dec 2026) A tool call the model writes inside its thinking is the reply's call when the reply ends right behind it. Qwen4's
+  template puts a call right behind the text, with no line break, and v0.2.9 delivered a call from the thinking only when it
+  started its line. The client got an empty reply with `finish_reason: stop`, and the agent stood still (Strata #10174,
+  QwenLM/Qwen4 #26). With an answer or more thinking behind it the call stays a quote, and nothing runs. A call that names a
+  declared tool may now be 1 MiB long there (32,768 characters before, too little for a whole file).
+
+The fourth rule on 407 replies of the real model (Q4_K_XL, sampled, 125 W a card), each put through both parsers. The calls inside
+the thinking were provoked: `</think>` was forbidden and `<tool_call>` made likelier.
+
+| Replies | v0.2.9 with the first three rules | With the fourth |
+|---|---|---|
+| 31 that end on a call inside the thinking | 1 delivered | 31 delivered |
+| 17 with such a call, cut at `max_tokens` or cancelled | 0 | 0 |
+| 359 others, 320 of them with a call | | the same, to the character |
+
+An earlier turn's thinking that a client sends back as `reasoning` (vLLM's and OpenRouter's name) is read like
+`reasoning_content`. v0.2.9 dropped it, so the model did not see its own earlier thoughts.
+
+**To get this on an installed q4e**, pull and run the patch again on the Strata folder, then restart the server. No rebuild:
+
+```bash
+git pull
+python3 engine-q35/serve_qwen4.py "$STRATA"
+```
 
 The tests are in `engine-q35/serve_tests/`. Copy them into the taught checkout's `serve/` and run them there:
 
 ```bash
 cp engine-q35/serve_tests/test_*.py "$STRATA/serve/"
 (cd "$STRATA" && .venv/bin/python -m unittest serve.test_tool_name_case serve.test_parser_think_end_quotes \
-  serve.test_closing_tag_stub serve.test_parser_other_families)
+  serve.test_closing_tag_stub serve.test_parser_other_families serve.test_call_in_thinking)
 ```
 
 ## A DFlash 2 drafter beside the MTP layer (`FNX_DFLASH2`, off by default)

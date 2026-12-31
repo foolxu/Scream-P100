@@ -21,11 +21,20 @@ struct Drafts {
     int nd, lookup;
     static constexpr int PB = 10;
     double c[TW + 1], shape[TW + 1], pace = 1, cd = 7;
-    static double usual(int k) { return 25 + 9.0 * (k - 1); }   // ms, two P100 at 125 W and two Xeon Bronze 3106
+    double usual(int k) const {   // ms, two P100 at 125 W and two Xeon Bronze 3106. Windows of more than FT tokens take the older launches: a step of 20 ms
+        static constexpr double now[8] = {23, 31, 40, 47, 67, 76, 86, 95};
+        return E.fresh && !HY41_P5000 ? now[std::min(std::max(k, 1), 8) - 1] : 25 + 9.0 * (k - 1);
+    }
+    int widest() const {   // the longest window worth taking even when every draft stands: longer blocks are not asked for (0.4 ms a draft), and a length that is only as good is left alone
+        int w = 1;
+        for (int k = 2; k <= TW; ++k) if (k / c[k] > 1.03 * w / c[w]) w = k;
+        return w;
+    }
     double hit[17], all[17], ph[PB], pa[PB];
     double gain = 1;   // what the drafter's rounds gave against windows of one token, lately
     size_t rest = 0;   // it rests until the conversation is so long
     int nap = 32;
+    FILE* trace = std::getenv("HY41_DRAFT_TRACE") ? std::fopen(std::getenv("HY41_DRAFT_TRACE"), "w") : nullptr;   // windows of one token, every block of drafts written down (bench/policy.py)
     long n_lk = 0, a_lk = 0, n_dr = 0, a_dr = 0, rounds = 0, wn[TW + 1] = {}, tried[PB] = {}, stood[PB] = {};
     Drafts(Engine& e, int n, int l) : E(e), nd(e.drafts ? std::min(n, DK) : 0), lookup(l) {
         for (int i = 0; i <= TW; ++i) c[i] = shape[i] = usual(i);
@@ -47,13 +56,14 @@ struct Drafts {
             ch *= hit[b] / all[b], e += ch;
             if (e / c[k + 1] > r) r = e / c[k + 1], best = k;
         }
+        if (trace) best = 0;
         d.resize((size_t) best);
         for (int k = 0; k < best; ++k) bucket.push_back(std::min(mm + k, 16));
-        if (nd > 0 && room > 0 && ctx.size() >= rest && r < 0.8 * TW / (c[TW] + cd)) {   // unless a long match promises almost as much as the drafter can
+        if (nd > 0 && room > 0 && (trace || (ctx.size() >= rest && r < 0.8 * TW / (c[TW] + cd)))) {   // unless a long match promises almost as much as the drafter can
             const double t = now_s();
             int h[DK];
             float su[DK];
-            const int n = E.draft(ctx.back(), (int) ctx.size() - 1, row, std::min(E.block_len(nd), room), h, su);
+            const int n = E.draft(ctx.back(), (int) ctx.size() - 1, row, std::min(trace ? rounds % 8 ? nd : 3 : std::min(E.block_len(nd), std::max(1, widest() - 1)), room), h, su);
             cd += 0.05 * ((now_s() - t) * 1e3 - cd);
             std::vector<int> hb;
             double e2 = 1, ch2 = 1, r2 = 1 / c[1];   // (the block is paid for already)
@@ -62,6 +72,11 @@ struct Drafts {
                 const int b = std::min(PB - 1, (int) (su[k - 1] * PB));
                 hb.push_back(b), ch2 *= ph[b] / pa[b], e2 += ch2;
                 if (e2 / c[k + 1] > r2) r2 = e2 / c[k + 1], keep = k;
+            }
+            if (trace) {
+                std::fprintf(trace, "%zu %d %.2f", ctx.size(), ctx.back(), (now_s() - t) * 1e3);
+                for (int k = 0; k < n; ++k) std::fprintf(trace, " %d:%.3f", h[k], su[k]);
+                std::fprintf(trace, "\n"), std::fflush(trace), keep = 0;
             }
             E.block_took(keep, n);
             const double paid = keep ? (r2 * c[keep + 1]) / (c[keep + 1] + cd) : 1 / (c[1] + cd);

@@ -1,4 +1,4 @@
-// cpu_exp: hy41_cpu's experts against plain FP32 arithmetic, and their speed (one processor; run it on each node). cpu_exp [threads] [first cpu] [gap] [experts]
+// cpu_exp: hy41_cpu's experts against plain FP32 arithmetic, and their speed (one processor; run it on each node). cpu_exp [threads] [first cpu] [gap] [experts]; DIGEST=1: only a number to compare two builds by
 #include "../src/hy41_cpu.hpp"
 #include <algorithm>
 #include <chrono>
@@ -7,6 +7,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 static float bf(const uint8_t* p) { uint16_t u; std::memcpy(&u, p, 2); const uint32_t v = (uint32_t) u << 16; float f; std::memcpy(&f, &v, 4); return f; }
 static float at(const uint8_t* W, const uint8_t* S, int G, int r, int c) {
     const uint8_t b = W[((size_t) (r / 16) * G + c / 128) * 1024 + (c % 128 / 8) * 64 + (r % 16) * 4 + c % 8 / 2];
@@ -33,7 +36,8 @@ int main(int argc, char** argv) {
         for (size_t i = OFF_GS; i < HALF_EXP; i += 2) { const float f = 0.004f + 0.0000002f * (float) (r() % 10000); uint32_t v; std::memcpy(&v, &f, 4); const uint16_t u = (uint16_t) (v >> 16); std::memcpy(H + e * HALF_EXP + i, &u, 2); }
     std::vector<float> lat(TW * LAT), out(TW * LAT);
     for (auto& v : lat) v = N01(r);
-    CpuExperts E(cp, P);
+    if (std::getenv("IDLE")) cp.push_back(c0 + (P < 4 ? P : P + 4));
+    CpuExperts E(cp, P, std::getenv("IDLE") != nullptr);
     {   // three experts, tokens 0 .. 6 spread over them, against doubles
         CpuJob J[3] = {{H, 5, {0, 1, 2, 4, 6}, {.1f, .2f, .3f, .4f, .5f}}, {H + 7 * HALF_EXP, 1, {1}, {.7f}}, {H + 9 * HALF_EXP, 2, {6, 0}, {.25f, .5f}}};
         E.run(J, 3, lat.data(), 7, out.data());
@@ -53,6 +57,97 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < ref.size(); ++i) a += (out[i] - ref[i]) * (out[i] - ref[i]), b += ref[i] * ref[i];
         std::printf("relative error %.2e\n", std::sqrt(a / b));
         if (!(std::sqrt(a / b) < 2e-2)) return 1;
+    }
+    if (std::getenv("DIGEST")) {   // 3,000 random lists of 1 to 9 experts and 1 to 8 tokens: a build for AVX-512 and one for AVX2 must print the same number
+        uint64_t d = 1469598103934665603ull;
+        for (int rep = 0; rep < 3000; ++rep) {
+            const int m = 1 + (int) (r() % 9), T = 1 + (int) (r() % TW);
+            std::vector<CpuJob> J(m);
+            for (auto& j : J) { j.half = H + (r() % std::max(NEX, 12)) * HALF_EXP, j.n = 0; for (int t = 0; t < T; ++t) if (r() % 3 || (!j.n && t == T - 1)) j.t[j.n] = t, j.w[j.n++] = .01f * (float) (r() % 100); }
+            E.run(J.data(), m, lat.data(), T, out.data());
+            for (size_t i = 0; i < (size_t) T * LAT; ++i) { uint32_t u; std::memcpy(&u, &out[i], 4); d = (d ^ u) * 1099511628211ull; }
+        }
+        std::printf("digest of 3000 lists %016llx\n", (unsigned long long) d);
+        return 0;
+    }
+    // the first w of m experts read ahead (300 us), then all of them asked for
+    if (std::getenv("MIX")) {
+        std::atomic<bool> stop{false};
+        std::vector<std::thread> gu;
+        const int G = atoi(std::getenv("MIX"));   // so many guests on the cores behind the threads of its own (and the idle thread's)
+        std::atomic<bool> calm{false};
+        std::vector<std::thread> noise;           // NOISE=N: so many threads that work for 0.2 .. 3 ms now and then, anywhere on this processor: as Linux's other programs
+        for (int i = 0; i < (std::getenv("NOISE") ? atoi(std::getenv("NOISE")) : 0); ++i) noise.emplace_back([&, i] {
+            std::vector<int> any;
+            for (int k = 0; k < 8; ++k) any.push_back(c0 + (k < 4 ? k : k + 4));
+            pin_to(any);
+            std::mt19937_64 q(i + 77);
+            while (!calm) {
+                std::this_thread::sleep_for(std::chrono::microseconds(500 + q() % 8000));
+                const auto t = std::chrono::steady_clock::now();
+                const auto d = std::chrono::microseconds(200 + q() % 2800);
+                while (std::chrono::steady_clock::now() - t < d) __builtin_ia32_pause();
+            }
+        });
+        const uint8_t* H0 = H;
+        int NX = NEX;
+        if (const char* h = std::getenv("HELD")) {   // an engine's experts as they lie in RAM (hold.py)
+            const int f = open(h, O_RDONLY);
+            NX = (int) (lseek(f, 0, SEEK_END) / HALF_EXP) - 1;
+            H0 = (const uint8_t*) mmap(nullptr, (size_t) NX * HALF_EXP, PROT_READ, MAP_SHARED | MAP_POPULATE, f, 0);
+            if (H0 == MAP_FAILED) return perror(h), 1;
+        }
+        for (int i = 0; i < G; ++i) gu.emplace_back([&, i] { const int k = 7 - i; pin_to({c0 + (k < 4 ? k : k + 4)}); E.help(7, [&] { return stop.load(); }); });
+        {   // guests that come and go: the numbers of one thread alone
+            CpuExperts one({c0}, 1);
+            std::vector<float> o2(TW * LAT);
+            std::atomic<bool> off{false};
+            std::thread fly([&] { pin_to({c0 + (P < 4 ? P : P + 4)}); while (!off) { const auto t = std::chrono::steady_clock::now(); E.help(7, [&] { return off.load() || std::chrono::steady_clock::now() - t > std::chrono::microseconds(130); }); std::this_thread::sleep_for(std::chrono::microseconds(50)); } });
+            int bad = 0;
+            for (int rep = 0; rep < 3000; ++rep) {
+                const int m = 1 + (int) (r() % 9), T = 1 + (int) (r() % 4);
+                std::vector<CpuJob> J(m);
+                const uint8_t* h[CpuExperts::WARM];
+                for (auto& j : J) { j.half = H + (r() % NEX) * HALF_EXP, j.n = 0, h[&j - &J[0]] = j.half; for (int t = 0; t < T; ++t) if (r() % 3 || (!j.n && t == T - 1)) j.t[j.n] = t, j.w[j.n++] = .01f * (float) (r() % 100); }
+                if (rep & 1) E.warm(h, m);
+                E.run(J.data(), m, lat.data(), T, out.data()), one.run(J.data(), m, lat.data(), T, o2.data());
+                bad += std::memcmp(out.data(), o2.data(), (size_t) T * LAT * 4) != 0;
+            }
+            off = true, fly.join();
+            std::printf("3000 lists with guests that come and go: %d with other numbers than one thread's\n", bad);
+            if (bad) return 1;
+        }
+        for (int T : {1, 2, 4}) for (int m : {1, 2, 4, 6, 9, 14}) {
+            std::printf("%2d x %d tokens:", m, T);
+            for (int w = 0; w <= std::min(m, 9); w += m > 4 ? 3 : m > 1 ? m / 2 : 1) {
+                std::printf("  %d warm", w);
+                {
+                    std::vector<double> all;
+                    for (int rep = 0; rep < 66; ++rep) {
+                        std::vector<CpuJob> J(m);
+                        const uint8_t* h[CpuExperts::WARM];
+                        for (int j = 0; j < m; ++j) { J[j].half = H0 + (r() % NX) * HALF_EXP, J[j].n = T, J[j].warm = j < w; if (j < w) h[j] = J[j].half; for (int i = 0; i < T; ++i) J[j].t[i] = i, J[j].w[i] = .1f; }
+                        const auto t1 = std::chrono::steady_clock::now();
+                        auto up = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count() >= 300e-6; };
+                        if (w) E.warm(h, w), E.warm_own(up);
+                        while (!up()) __builtin_ia32_pause();
+                        const auto t0 = std::chrono::steady_clock::now();
+                        E.run(J.data(), m, lat.data(), T, out.data());
+                        if (rep > 5) all.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+                    }
+                    std::sort(all.begin(), all.end());
+                    double sum = 0;
+                    for (double x : all) sum += x;
+                    std::printf(" %.0f (%.0f, %.0f)", all[all.size() / 2] * 1e6, sum / (double) all.size() * 1e6, all.back() * 1e6);
+                }
+            }
+            std::printf(" us\n");
+        }
+        std::printf("(median, in brackets mean and worst; %ld tasks computed again)\n", CpuExperts::again.load());
+        stop = true, calm = true;
+        for (auto& t : gu) t.join();
+        for (auto& t : noise) t.join();
+        return 0;
     }
     // read ahead into the caches for so long before they are asked for: 4 or 12 experts, a token or four, all of the list or half of it right
     for (int m : {1, 2, 4, 12}) for (int T : {1, 2, 4}) for (int us : {0, 200, 400}) {

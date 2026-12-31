@@ -989,6 +989,7 @@ struct Reader {
     Stage stage[2];            // [card] (two tiers)
     cudaStream_t xs[2];        // each card's exchange stream
     cudaEvent_t P[2][2], X[2][2];
+    cudaEvent_t H[2][2];               // Q4E_PF_XHALF: the partial sums for the other card made in f16
     cudaEvent_t M[2][2], G[2][2];      // Q4E_PF_HCSPLIT: a card's own rows of mixed made, the other card's rows copied to it
     cudaStream_t gs[2] = {nullptr, nullptr};   // Q4E_PF_GDNSIDE: each card's stream for the GDN recurrence
     cudaEvent_t GA[2][2], GB[2][2];            // a half's recurrence inputs made (main stream), its recurrence done (gs)
@@ -1015,6 +1016,7 @@ struct Reader {
             for (int h = 0; h < 2; ++h) {
                 CK(cudaEventCreateWithFlags(&P[c][h], cudaEventDisableTiming));
                 CK(cudaEventCreateWithFlags(&X[c][h], cudaEventDisableTiming));
+                CK(cudaEventCreateWithFlags(&H[c][h], cudaEventDisableTiming));
                 CK(cudaEventCreateWithFlags(&M[c][h], cudaEventDisableTiming));
                 CK(cudaEventCreateWithFlags(&G[c][h], cudaEventDisableTiming));
                 if (c == h) CK(cudaEventCreateWithFlags(&SD[h], cudaEventDisableTiming));   // card h makes half h's selection
@@ -1188,8 +1190,42 @@ struct Reader {
         v.full += (size_t) r0 * N;
         return v;
     }
+    // Q4E_PF_XHALF=1 / 2 (30 Dec; off without it; needs Q4E_PF_HCSPLIT): the exchanges of the own rows in f16, for cards on narrow
+    // links (x4, x8, Gen2), where the read waits for them. 1: the partial sums (3/4 of the bytes over the link). 2: mixed too
+    // (half the bytes); both cards then go on from mixed rounded to f16, so that they route and select alike. Not the same bits
+    static int xhalf() {
+        static const int v = [] {
+            const char* e = std::getenv("Q4E_PF_XHALF");
+            const int x = e ? std::atoi(e) : 0;
+            return x == 1 || x == 2 ? x : 0;
+        }();
+        return v;
+    }
+    // send_own in f16. No memory of its own: on each card the other card's rows of part and full are free here (recv = full, and
+    // only the own rows of full are written). The rows to send are made in full's, the rows that come land in part's once those
+    // are converted
+    void send_own_half(int h, int T) {
+        for (int c = 0; c < 2; ++c) {
+            CK(cudaSetDevice(en.k[c].dev));
+            CK(cudaEventRecord(P[c][h], en.k[c].st));
+            const size_t o = (size_t) own0(1 - c, T) * N, n = (size_t) ownn(1 - c, T) * N;
+            CK(cudaStreamWaitEvent(xs[c], P[c][h], 0));
+            k_pf_half<<<128, 256, 0, xs[c]>>>(b[c][h].part + o, (__half*) (b[c][h].full + o), n);
+            CK(cudaEventRecord(H[c][h], xs[c]));
+        }
+        for (int c = 0; c < 2; ++c) {
+            CK(cudaSetDevice(en.k[c].dev));
+            const size_t o = (size_t) own0(c, T) * N, n = (size_t) ownn(c, T) * N, f = (size_t) own0(1 - c, T) * N;
+            __half* in = (__half*) (b[c][h].part + f);
+            CK(cudaStreamWaitEvent(xs[c], H[1 - c][h], 0));
+            CK(cudaMemcpyPeerAsync(in, en.k[c].dev, b[1 - c][h].full + o, en.k[1 - c].dev, n * 2, xs[c]));
+            k_pf_add_half<<<128, 256, 0, xs[c]>>>(b[c][h].part + o, in, b[c][h].full + o, n);
+            CK(cudaEventRecord(X[c][h], xs[c]));
+        }
+    }
     // send for the cards' own rows: a card pulls the other's partial sums of its rows and adds them (card 0's + card 1's, as send)
     void send_own(int h, int T) {
+        if (xhalf()) return send_own_half(h, T);
         for (int c = 0; c < 2; ++c) {
             CK(cudaSetDevice(en.k[c].dev));
             CK(cudaEventRecord(P[c][h], en.k[c].st));
@@ -1236,8 +1272,13 @@ struct Reader {
             const size_t o = (size_t) own0(1 - c, T) * N, n = (size_t) ownn(1 - c, T) * N;
             CK(cudaStreamWaitEvent(xs[c], M[c][h], 0));   // (its own stream past the last layer's reads of these rows)
             CK(cudaStreamWaitEvent(xs[c], M[1 - c][h], 0));
-            CK(cudaMemcpyPeerAsync(b[c][h].mixed + o, en.k[c].dev, b[1 - c][h].mixed + o, en.k[1 - c].dev, n * 4, xs[c]));
-            k_pf_f16<<<128, 256, 0, xs[c]>>>(b[c][h].mixed + o, b[c][h].mixed_h + o, n);
+            if (xhalf() == 2) {   // the mixer made its rows in f16 too; f32 from f16 for every row, alike on both cards
+                CK(cudaMemcpyPeerAsync(b[c][h].mixed_h + o, en.k[c].dev, b[1 - c][h].mixed_h + o, en.k[1 - c].dev, n * 2, xs[c]));
+                k_pf_f32<<<128, 256, 0, xs[c]>>>(b[c][h].mixed_h, b[c][h].mixed, (size_t) T * N);
+            } else {
+                CK(cudaMemcpyPeerAsync(b[c][h].mixed + o, en.k[c].dev, b[1 - c][h].mixed + o, en.k[1 - c].dev, n * 4, xs[c]));
+                k_pf_f16<<<128, 256, 0, xs[c]>>>(b[c][h].mixed + o, b[c][h].mixed_h + o, n);
+            }
             CK(cudaEventRecord(G[c][h], xs[c]));
         }
     }
@@ -1339,6 +1380,7 @@ struct Reader {
             for (int c = 0; c < 2; ++c) CK(cudaEventSynchronize(cp[s][c]));
         kid = kid && pos0 + T + 1 <= en.kv_cache;   // (the MTP layer's rows one further; a chunk past the cache ends the identity)
         g_kid = kid;
+        en.ple_ask(toks, T, en.hist);
         for (int t = 0; t < T; ++t) {
             en.emb_row(toks[t], pos0 + t, h_emb[s] + (size_t) t * N);
             en.ple_rows(toks[t], h_pemb[s] + (size_t) t * N);
@@ -1645,6 +1687,9 @@ inline Reader* make_reader(Engine& en, bool mtp, bool slots = false) {
                  cv ? "" : slots ? " (the slots take the memory)" : " (by the free memory)", (f0 - f1) / 1e9, f1 / 1e9, mtp ? ", the MTP layer's cache too" : "");
     if (Reader::hcsplit())
         std::fprintf(stderr, "q4e: Q4E_PF_HCSPLIT=%d: the read's mixers over each card's own rows (after PLE layer %d)\n", Reader::hcsplit(), r->ple_last);
+    if (Reader::xhalf())
+        std::fprintf(stderr, Reader::hcsplit() ? "q4e: Q4E_PF_XHALF=%d: the read's exchanges of the own rows in f16\n"
+                                               : "q4e: Q4E_PF_XHALF=%d has no effect without Q4E_PF_HCSPLIT\n", Reader::xhalf());
     return r;
 }
 

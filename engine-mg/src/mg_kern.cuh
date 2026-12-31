@@ -36,7 +36,17 @@
 
 namespace mg {
 
-constexpr int NC = 2, N = 6656, NL = 52, NH = 32, NKV = 2, HD = 128, FF = 19968, VOCAB = 202048;
+// a small engine for tests (a few layers of the real model, the first rows of its vocabulary): -DMG_NL=2 -DMG_L0=2 -DMG_VOCAB=16384
+#ifndef MG_NL
+#define MG_NL 52
+#endif
+#ifndef MG_L0
+#define MG_L0 0
+#endif
+#ifndef MG_VOCAB
+#define MG_VOCAB 202048
+#endif
+constexpr int NC = 2, N = 6656, NL = MG_NL, NH = 32, NKV = 2, HD = 128, FF = 19968, VOCAB = MG_VOCAB;
 constexpr int QHC = NH / NC, QC = QHC * HD, FFC = FF / NC, VH = VOCAB / NC;
 constexpr int QK = 256, QB = 144;                  // Q4_K: 256 values, 144 bytes
 constexpr int NBN = N / QK, NBO = QC / QK, NBD = FFC / QK;   // blocks a row: 26 (input N), 8 (Wo's input on a card), 39 (Wdown's)
@@ -864,6 +874,18 @@ __global__ void k_probe(unsigned long long* p, int n, unsigned long long seed) {
 __global__ void k_softcap(float* __restrict__ l, int n, float scale, float cap) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) l[i] = cap > 0.f ? cap * tanhf(l[i] * scale / cap) : l[i] * scale;
+}
+// the same from NP column parts, n floats apart, into part 0
+template <int NP>
+__global__ void k_capsum(float* __restrict__ l, int n, float scale, float cap) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float a[NP];
+#pragma unroll
+    for (int s = 0; s < NP; ++s) a[s] = l[(size_t) s * n + i];
+#pragma unroll
+    for (int s = 1; s < NP; ++s) a[0] += a[s];
+    l[i] = cap > 0.f ? cap * tanhf(a[0] * scale / cap) : a[0] * scale;
 }
 // the largest of n logits and its index (base + i) as two floats; one block of 1024
 __global__ void __launch_bounds__(1024) k_argmax(const float* __restrict__ l, int n, int base, float* __restrict__ out) {

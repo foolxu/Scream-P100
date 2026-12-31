@@ -391,6 +391,7 @@ struct Input {
             const std::string cmd = line.substr(0, line.find(' '));
             const bool request = cmd == "GEN" || cmd == "GENI" || cmd == "BGEN" || cmd == "BGENI";
             std::lock_guard<std::mutex> lk(mu);
+            if (ending) return;
             long n = 0;
             if (request) {
                 n = ++seq;
@@ -421,10 +422,17 @@ struct Input {
         std::lock_guard<std::mutex> lk(mu);
         return eof && lines.empty();
     }
+    void finish() {   // (end_serving)
+        std::lock_guard<std::mutex> lk(mu);
+        ending = eof = true, stop_now = running > 0;
+        lines.clear();
+        cv.notify_one();
+    }
+    bool ending = false;
     void begin(long n) {
         std::lock_guard<std::mutex> lk(mu);
         running = n;
-        stop_now = stop_upto == n;
+        stop_now = ending || stop_upto == n;
     }
     void end() {
         std::lock_guard<std::mutex> lk(mu);
@@ -453,7 +461,15 @@ void say_once(const std::string& key, const std::string& what) {
     if (said.insert(key).second) std::fprintf(stderr, "q4e serve: %s\n", what.c_str());
 }
 
+std::mutex g_input_mu;
+std::weak_ptr<Input> g_input;   // serve()'s
+
 }  // namespace
+
+void end_serving() {
+    std::lock_guard<std::mutex> lk(g_input_mu);
+    if (const auto in = g_input.lock()) in->finish();
+}
 
 bool wants_serve(int argc, char** argv) {
     for (int i = 1; i < argc; ++i)
@@ -735,6 +751,7 @@ Finish generate(ServeEngine& e, int first, const GenRequest& r, const DraftHook&
 int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) {
     Output o{out, {}};
     auto inp = std::make_shared<Input>();   // the reader may outlive serve() (it waits on stdin)
+    { std::lock_guard<std::mutex> lk(g_input_mu); g_input = inp; }
     std::thread([inp, &in] { inp->run(in); }).detach();
     const DraftHook own = e.own_drafts(a.lookup), drafts = own ? own : default_drafts(e, a);
     const int nbatch = e.batch_slots();

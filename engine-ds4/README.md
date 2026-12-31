@@ -162,7 +162,8 @@ The server sees from the file which model it is, and speaks its template and its
 - **Going back** in a conversation: the compressed rows only grow, the short rings come from a copy in host memory, one a chunk (`DS4_CHUNK=8192`:
   3 to 4 % slower reading, twice as many places to go back to).
 - **Another conversation in between**: the one the cards hold is parked in RAM (its compressed rows, V4.1: 3.1 KB a token, and up to six copies of the short
-  rings) and comes back with its next turn, byte for byte (`DS4_PARK_MIB`).
+  rings) and comes back with its next turn, byte for byte (`DS4_PARK_MIB`). With `DS4_PARK_DIR` it goes to a file when RAM lets go of it and when
+  the engine ends, and the next start finds it there (`ds4_park_disk.cuh`).
 
 ## Opt-in 3 or 4 cards (`NCARD`)
 Two cards (`NCARD=2`) remain the default and keep the exact same exchange, split, and reduction order. Pass `NCARD=3` (DeepSeek V4.1 Flash) or `NCARD=4` (V4 / V4.1; compiled only so far, not yet run on four cards) to `build.sh` to compile a multi-card build:
@@ -252,7 +253,8 @@ beside the experts, the engine halves them by itself and says so at the start. I
 | `DS4_EG_AHEAD` | 1 | V4.1: a window's Engram rows are read by a thread while the cards work, each layer waits for its own only; 0: before the window |
 | `DS4_LOOKUP` | 3 | drafts from the conversation itself (server; 0: none) |
 | `DS4_CHUNK` / `DS4_CHUNK_MIN` | 16384 / 32 | a prompt's chunks; shorter reads go in windows of 4 |
-| `DS4_PARK_MIB` / `DS4_PARK_FREE` / `DS4_PARK_MIN` | 4096 / 6144 / 512 | RAM for conversations that another one interrupted (0: none); RAM that this leaves free, in MiB; the shortest prompt worth keeping |
+| `DS4_PARK_MIB` / `DS4_PARK_FREE` / `DS4_PARK_MIN` | 4096 / 6144 / 512 | RAM for conversations that another one interrupted (0: none, on disk neither); RAM that this leaves free, in MiB; the shortest prompt worth keeping |
+| `DS4_PARK_DIR` / `DS4_PARK_DISK_GIB` / `DS4_PARK_DISK_MIN` | none / 32 / 2048 | a folder for conversations that RAM lets go of and, when the engine ends, for all of them: the next start finds them there. The most they take; the shortest one written. The files are not encrypted |
 | `DS4_HEAT` / `DS4_HEAT_KEEP` | `~/.cache/ds4/heat.bin` (server) / 0 | how often each expert was missed; 1: only read |
 | `DS4_RAM_PROBE` / `DS4_RAM_KEEP_GB` | 1 / 10 | the experts in RAM by its speed; what the probing leaves free |
 | `DS4_RAM_LEAVE_GB` | 6 | the engine does not start when less than this would stay free beside its experts |

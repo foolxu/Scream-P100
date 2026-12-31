@@ -3,7 +3,7 @@
 serve/server.py) and its pre-tokenizer in the picture encoder (tools/vision/gguf_meta.h).
 
 The server's changes are behind the config's "family": "qwen4" (profile/qwen4-35b-q4_k_xl-768k.template.json sets it); a
-config without it runs as before, so one Strata checkout serves Flash-Next and Qwen4 alike. Seven changes:
+config without it runs as before, so one Strata checkout serves Flash-Next and Qwen4 alike. Eight changes:
   - the reasoning-effort words: Qwen4's template takes off / low / high (its default) / xhigh. A client's "medium" reads as high,
     "high" as high, "max" as xhigh, "none" turns thinking off (the template's empty <think></think>).
   - transformers' {% generation %} / {% endgeneration %} tags (the assistant-token mask) are dropped before Jinja compiles the
@@ -22,6 +22,9 @@ config without it runs as before, so one Strata checkout serves Flash-Next and Q
   - the parser's Qwen4 rules (frontend._QWEN4_PARSER, set by the same "family"), seen with Qwen4 through OpenCode: a declared
     tool written in another case is that tool (OpenCode's `bash` written `Bash`); a `</think>` right after closing inline
     code ends the thinking (Strata #8084); a reply that ends on "\n</" does not show it. Tests: engine-q35/serve_tests/.
+  - a tool call written inside the thinking, right behind the text, is the reply's call when the reply ends there (31 Dec;
+    Strata #10174, QwenLM/Qwen4 #26: v0.2.9 left it in the reasoning and an agent stood still); an earlier turn's thinking
+    sent back as "reasoning" is read like "reasoning_content".
 Idempotent: a file that has the change already is left alone. Run by setup.sh --model qwen4_35b.
 """
 import re
@@ -303,5 +306,194 @@ sub(fe, '''        if self.state == "reasoning" and self.buf == THINK_END:   # t
             # Held as a possible tag, it came out here as the answer's last text (a lone "</" in the chat); an answer never
             # ends on a bare closing tag's first characters, so it is dropped
             self.buf = ""
+''')
+# A tool call the model writes inside its thinking.  v0.2.9 delivers one only when it starts its line, but Qwen4's own template
+# writes a call right behind the text ("Let me read it.<tool_call>"), and so does the model there: the call stayed in the
+# reasoning, the reply came out empty with finish_reason "stop" and an agent stood still (Strata #10174, QwenLM/Qwen4 #26).
+#   - such a call (also one behind a code fence or a backtick the thinking left open) is held, and is the reply's call when the
+#     reply ends right behind it, with or without `</think>`; with an answer or more thinking behind it, it stays a quote;
+#   - a held call that names a declared tool may be 1 MiB long (32,768 characters before: a whole file being written was lost);
+#   - "reasoning_close_retry" does not start the engine again when a held call is the reply;
+#   - an earlier turn's thinking sent back as "reasoning" (vLLM's and OpenRouter's name) is read like "reasoning_content".
+sub(fe, '''            out["_call_id"] = m.get("tool_call_id")
+        if m.get("reasoning_content"):
+            out["reasoning_content"] = m["reasoning_content"]
+        if m.get("tool_calls"):
+            calls = []
+            for c in _object_list(m["tool_calls"], "tool_calls"):
+''', '''            out["_call_id"] = m.get("tool_call_id")
+        if m.get("reasoning_content"):
+            out["reasoning_content"] = m["reasoning_content"]
+        elif _QWEN4_PARSER and isinstance(m.get("reasoning"), str) and m["reasoning"]:   # the name vLLM and OpenRouter clients use
+            out["reasoning_content"] = m["reasoning"]
+        if m.get("tool_calls"):
+            calls = []
+            for c in _object_list(m["tool_calls"], "tool_calls"):
+''')
+sub(fe, '''    return ToolCall(name=name, arguments=args)
+
+
+RCALL_MAX = 32768        # the most of a `<tool_call>` inside the reasoning that is held while waiting for its end (#804)
+
+
+''', '''    return ToolCall(name=name, arguments=args)
+
+
+RCALL_MAX_QWEN4 = 1 << 20    # ... and of one that names a declared tool: a whole file being written
+RCALL_MAX = 32768        # the most of a `<tool_call>` inside the reasoning that is held while waiting for its end (#804)
+
+
+''')
+sub(fe, '''                 recover: bool = False, declared_only: bool = False):
+        self.state = "reasoning" if thinking else "content"
+        self.buf = ""
+        self.lead = False
+        self.schemas = {t.get("name"): t for t in tools or []}
+        # #804/#3075: in the answer too, a call counts only for a tool the request declared.  With tools declared a
+''', '''                 recover: bool = False, declared_only: bool = False):
+        self.state = "reasoning" if thinking else "content"
+        self.buf = ""
+        self.late = []               # Qwen4: such calls with `</think>` right behind them
+        self.loose = False           # Qwen4: a call held in the reasoning that did not start its line
+        self.lead = False
+        self.schemas = {t.get("name"): t for t in tools or []}
+        # #804/#3075: in the answer too, a call counts only for a tool the request declared.  With tools declared a
+''')
+sub(fe, '''                    self._line_parts.append(part)
+        return text
+
+    def _opener_ok(self) -> bool:
+        """The reasoning text so far puts a `<tool_call>` at the start of a line, outside a code fence and outside
+        inline code."""
+''', '''                    self._line_parts.append(part)
+        return text
+
+    def _declared_head(self, body: str) -> bool:
+        """The call held in the reasoning opens with `<function=NAME>` of a declared tool."""
+        m = re.match(r"\\s*<function=\\s*([^<>\\s]+)\\s*>", body[:512])
+        return bool(m) and self.aliases.get(m.group(1), m.group(1)) in self.schemas
+
+    def _opener_ok(self) -> bool:
+        """The reasoning text so far puts a `<tool_call>` at the start of a line, outside a code fence and outside
+        inline code."""
+''')
+sub(fe, '''                if raw:
+                    out.append(Event("reasoning", self._track(raw)))
+        self.pending = []
+        return out
+
+    def _reset_scan(self):
+''', '''                if raw:
+                    out.append(Event("reasoning", self._track(raw)))
+        self.pending = []
+        self.loose = False
+        return out
+
+    def _reset_scan(self):
+''')
+sub(fe, '''                    out.append(Event("reasoning", self._track(self.buf[:len(CALL_START) + think])))
+                    self.buf = body[think:]
+                    self.state = "reasoning"
+                elif len(body) > RCALL_MAX:          # a tag in the prose that never closes: stop holding the thinking back
+                    out += self._release(False)
+                    out.append(Event("reasoning", self._track(self.buf)))
+                    self.buf = ""
+''', '''                    out.append(Event("reasoning", self._track(self.buf[:len(CALL_START) + think])))
+                    self.buf = body[think:]
+                    self.state = "reasoning"
+                elif len(body) > (RCALL_MAX_QWEN4 if _QWEN4_PARSER and self._declared_head(body) else RCALL_MAX):          # a tag in the prose that never closes: stop holding the thinking back
+                    out += self._release(False)
+                    out.append(Event("reasoning", self._track(self.buf)))
+                    self.buf = ""
+''')
+sub(fe, '''                    if self.buf.startswith(CALL_START):
+                        self.state = "rcall"
+                    elif self.buf.startswith(THINK_END):
+                        out += self._release(True)
+                    elif CALL_START.startswith(self.buf) or THINK_END.startswith(self.buf):
+                        return out
+                    else:
+''', '''                    if self.buf.startswith(CALL_START):
+                        self.state = "rcall"
+                    elif self.buf.startswith(THINK_END):
+                        # one that did not start its line: a quote when an answer follows, the reply's call when nothing does
+                        late = [c for _, c in self.pending if c is not None] if self.loose else []
+                        out += self._release(not self.loose)
+                        self.late = late
+                    elif CALL_START.startswith(self.buf) or THINK_END.startswith(self.buf):
+                        return out
+                    else:
+''')
+sub(fe, '''                if tool >= 0 and (i < 0 or tool < i):
+                    if tool:
+                        out.append(Event("reasoning", self._track(self.buf[:tool])))
+                    if self._opener_ok():
+                        self.buf = self.buf[tool:]
+                        self.state = "rcall"
+                    else:                            # mid-sentence, in a fence or in inline code: a quote
+''', '''                if tool >= 0 and (i < 0 or tool < i):
+                    if tool:
+                        out.append(Event("reasoning", self._track(self.buf[:tool])))
+                    strict = self._opener_ok()
+                    kind = "text"
+                    if not strict and _QWEN4_PARSER and self.recover:
+                        # Qwen4's template writes a call right behind the text, with no line break: inside the thinking such a call
+                        # (or one behind a code fence or a backtick left open) is held too; it counts only when the reply ends
+                        # right behind it (see _release)
+                        kind = self._follower(self.buf[tool + len(CALL_START):].lstrip())
+                        if kind == "wait":
+                            self.buf = self.buf[tool:]
+                            return out
+                    if strict or kind == "call":
+                        self.loose = self.loose or not strict
+                        self.buf = self.buf[tool:]
+                        self.state = "rcall"
+                    else:                            # mid-sentence, in a fence or in inline code: a quote
+''')
+sub(fe, '''                    if not stripped:
+                        self.buf = ""
+                        return out
+                    self.buf, self.lead = stripped, False
+                i = self.buf.find(CALL_START)
+                stray = self._stray_think_at() if self.after_think else -1
+                if stray >= 0 and (i < 0 or stray < i):
+''', '''                    if not stripped:
+                        self.buf = ""
+                        return out
+                    self.buf, self.lead, self.late = stripped, False, []
+                i = self.buf.find(CALL_START)
+                stray = self._stray_think_at() if self.after_think else -1
+                if stray >= 0 and (i < 0 or stray < i):
+''')
+sub(fe, '''                    pass
+        if self.pending:
+            out += self._release(reason in (None, "stop") and self.state == "reasoning" and not self.buf)
+        if self.state == "call" and self.bare and function_end(self.buf) >= 0:
+            i = function_end(self.buf)          # recover: a bare call is whole at its </function>
+            body, rest = self.buf[:i], self.buf[i:].strip()
+''', '''                    pass
+        if self.pending:
+            out += self._release(reason in (None, "stop") and self.state == "reasoning" and not self.buf)
+        if self.late and self.state == "content" and self.lead and not self.buf.strip() and reason in (None, "stop"):
+            out += [Event("tool_call", call=c) for c in self.late]
+            self.late, self.buf = [], ""
+            return out
+        if self.state == "call" and self.bare and function_end(self.buf) >= 0:
+            i = function_end(self.buf)          # recover: a bare call is whole at its </function>
+            body, rest = self.buf[:i], self.buf[i:].strip()
+''')
+sub(D / "server.py", '''                            continue
+                        if (self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
+                                and not answered and not wrap and not opens and parser.state == "reasoning"
+                                and parser.buf != THINK_END         # #537: not after a held </think>, the end
+                                and (stops is None or stops.hit is None) and not cancel.is_set()):
+                            # #1053: the model wrote its reasoning and stopped before </think>: the client would get
+''', '''                            continue
+                        if (self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
+                                and not answered and not wrap and not opens and parser.state == "reasoning"
+                                and not parser.pending          # a call held in the thinking is the reply: finish() delivers it
+                                and parser.buf != THINK_END         # #537: not after a held </think>, the end
+                                and (stops is None or stops.hit is None) and not cancel.is_set()):
+                            # #1053: the model wrote its reasoning and stopped before </think>: the client would get
 ''')
 print(f"serve_qwen4.py: {D}: {done} change(s)" if done else f"serve_qwen4.py: {D}: already taught Qwen4")

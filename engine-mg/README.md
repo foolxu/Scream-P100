@@ -7,42 +7,56 @@ the P100 build and its bits are unchanged.
 - The model is a dense 30B in the `muse-glimmer` GGUF, with INT4 weights stored losslessly as Q4_K.
 - The math follows llama.cpp's `src/models/muse-glimmer.cpp`.
 - Meta's DFlash 2 drafter for the model runs on the cards too. A reply is the same with it and without it, only faster.
+- Since 30 Dec 2026 it writes 18 % faster, with what we learned from **Junk GPU Lab**'s [404 Engine](https://github.com/junkgpulab/404-engine) 🙏
+  ([how, and our thanks](#writing-after-404-engines-ideas-30-dec-2026)).
 - It comes with an OpenAI-compatible server that keeps conversations and reads only what a new turn adds. It talks to the engine over
   [Strata](https://github.com/Niko1221/Strata)'s line protocol, and the speed graphs on its monitor page come from Strata too.
 
-## Speed (22 Dec 2026)
+## Speed (30 Dec 2026)
 
-| | 125 W (the cards' own limit here) | 185 W (reading: opt-in `MG_READ_POWER`) | 20 Dec, 125 / 185 W |
+Writing, at 125 W a card (the cards' own limit here):
+
+| | 30 Dec | 22 Dec | 20 Dec |
 |---|---|---|---|
-| writing with the DFlash 2 drafter, average of 20 prompts | **88 tok/s** (code up to 130) | 94 tok/s ¹ | |
-| the same, 16 new prompts written after the tuning: code, reasoning, prose | **84 tok/s** (54-116) | | |
-| writing without a drafter | **52 tok/s** | | 48 / 49.3 |
-| rewriting a Python file (a function renamed, an argument added), through the server | **162 tok/s** | | |
-| reading 3,635 tokens (chunks of 1024) | **433 tok/s** | | 349 / 399 |
-| reading 32,715 tokens | **401 tok/s** | | 325 / 372 |
-| through the server: reading 4,043 / 30,543 tokens | | **486** / 455 tok/s | |
-| a turn that adds 175 tokens, reading | 0.53 s | | 0.79 s |
-| a turn that adds 40 tokens, reading | 0.19 s | | 0.35 s |
-| the next question after a long reasoned answer (16.5k-token chat) | 0.3-1.3 s of reading | | 43 s |
-| through the server: a 98,394-token document | | 405 tok/s, then 63-68 tok/s writing at that depth | |
+| with the DFlash 2 drafter, average of 16 prompts that had no part in its tuning: code, reasoning, prose, 400 tokens each | **100 tok/s** (65-146) | 84 (54-116) | |
+| without a drafter | **59 tok/s** | 52 | 48 |
+| new code, through the server (two replies of 600 tokens) | **139 tok/s** | 118 | |
+| rewriting a Python file (a function renamed, an argument added), through the server | **196 tok/s** | 162 | |
+| sampled at temperature 1, average of 6 replies | **102 tok/s** | | |
+| the 20 prompts the drafter's rules were tuned on | not run again | 88 (code up to 130); 94 with the cards at 185 W | |
 
-¹ With both cards set to 185 W by hand. `MG_READ_POWER` raises the limit only while a long prompt is read.
+Reading, measured on 22 Dec. Its kernels are the same since, and so are its bits:
+
+| | 125 W | 185 W (opt-in `MG_READ_POWER`) | 20 Dec, 125 / 185 W |
+|---|---|---|---|
+| 3,635 tokens (chunks of 1024) | **433 tok/s** | | 349 / 399 |
+| 32,715 tokens | **401 tok/s** | | 325 / 372 |
+| through the server: 4,043 / 30,543 tokens | | **486** / 455 tok/s | |
+| a turn that adds 175 tokens | 0.53 s | | 0.79 s |
+| a turn that adds 40 tokens | 0.19 s | | 0.35 s |
+| the next question after a long reasoned answer (16.5k-token chat) | 0.3-1.3 s | | 43 s |
+| through the server: a 98,394-token document | | 405 tok/s, then 63-68 tok/s writing at that depth ¹ | |
+
+¹ With the writing kernels of 22 Dec; the new ones have not been timed that deep.
 
 - **Context:** the full 1,048,576 tokens fit, with the drafter too (15.7 GB a card in all, f16 K/V). The 39 sliding-window layers
   keep a ring of window + chunk rows; only the 13 global layers keep every position.
 - **Reading is close to the card's limit.** A dense 30B costs ~25 GFLOP a card a token, so the f16 peak of two P100s caps reading at
   ~740 tok/s even at 100 % efficiency. At 125 W the power limit holds the clock down as well (~1,100 MHz).
-- **Correctness** against llama.cpp on the CPU (`ref_dump`, Q8_K activations), `tools/compare.py`:
+- **Correctness** against llama.cpp on the CPU (`ref_dump`, Q8_K activations), the build of 30 Dec: the mean KL, and how often the most likely token is the same:
 
-  | Test | KL mean | Same top-1 |
-  |---|---|---|
-  | 18 tokens | 0.0009 | 18/18 |
-  | 24 tokens | 0.003 | 23/24 (one near tie) |
-  | last 64 of 3,635 tokens, read in chunks | 0.00129 | 63/64 |
-  | the same, one token at a time (writing's kernels) | 0.00132 | |
+  | Test | read in chunks | in windows, as it writes | in the windows of 22 Dec (`MG_NW=0`) |
+  |---|---|---|---|
+  | 18 tokens | 0.0009, 18/18 | 0.0009, 18/18 | 0.0009, 18/18 |
+  | 24 tokens | 0.0031, 23/24 (one near tie) | 0.0033, 23/24 | 0.0032, 23/24 |
+  | last 64 of 3,635 tokens | 0.00129, 63/64 | 0.00127, 62/64 | 0.00127, 63/64 |
 
-  The 3,635-token row is from the current build, the others from the builds before the evening of 22 Dec.
-
+- **The writing kernels of 30 Dec** against those of 22 Dec (`MG_NW=0`):
+  - not the same bits: the products add their f16 values in another order, and the cards trade 15-bit integers instead of floats. On a build with two of the
+    layers the logits are 0.5 % (rms) from those of f32 products (0.4 % before, reading 0.3 %); the distance to llama.cpp is the same (the table);
+  - a token's bits do not depend on the window: 1, 3, 4, 5 and 8 tokens at once give the same logits, at the start and 3,635 tokens deep;
+  - with drafts and without them, 8 of 8 greedy replies are the same tokens. Against the build before, 5 of 16 greedy replies are the same to the last
+    letter, and the others part from it between tokens 66 and 303.
 - **The evening's reading kernels** (`k_gemm3`, `k_fa2`: +5 %, 414-423 -> 433-440 tok/s on 3,635 tokens, 379 -> 401 on 32,715) against the ones
   before them (`MG_PF3=0 MG_FA=1`):
   - not the same bits: a sum's two f16 halves are added in f16 before they go to f32, and the columns are added in another order;
@@ -66,8 +80,10 @@ the P100 build and its bits are unchanged.
   - half of the drafter, split the same way (1.0 GiB).
 - After Wo and after Wdown the partials meet. Both cards add card 0's and card 1's in the same order, so both keep the same hidden
   state bit for bit.
-  - Writing: the floats go card to card over P2P as they are, two to an 8-byte store (`k_joinp`, which also makes the next RMS norm).
-    A slot that has not arrived yet holds a NaN pattern no product can give, and the reader puts it back.
+  - Writing: the partials go card to card over P2P as 15-bit integers under a common power of two, eight values to a 16-byte store (`k_joinq`,
+    which also makes the next RMS norm and the next product's vector). Both cards add the rounded values, their own too, so their sums are the
+    same. The rounding, about 4e-5 of a value, is far below that of the f16 products behind it (2e-3). A slot that has not arrived yet holds a
+    pattern no packed word can have, and the reader puts it back. (`MG_JQ=0`: the floats as they are, two to an 8-byte store, `k_joinp`.)
   - Reading: a copy engine moves the f32 partials (`k_join_dma`). A chunk runs as two halves of 512 tokens on two streams
     (`MG_HALVES`): while one half's partials cross, the other half computes.
 
@@ -82,15 +98,58 @@ model's own GGUF repository. It has 5 layers of the model's width, and drafts a 
   passage costs little. How often a draft of a given confidence stands was measured on 7,719 positions of 20 replies, and the engine
   corrects that table by what it sees in the running reply: code the drafter knows well gets more drafts, free prose fewer.
 - **Blocks of 4 or 8 (`MG_D2_ROWS`):** the first three guesses of a block of 4 are as good as those of a block of 8 (1.23 stand against
-  1.24, on 5,004 positions), and the block takes 4.0 ms instead of 5.9. A round uses 4 rows, and 8 after a block of 4 whose guesses all
-  stood or were likely to, for as long as four or more drafts pay.
+  1.24, on 5,004 positions), and the block took 4.0 ms instead of 5.9 with the kernels of 22 Dec. A round uses 4 rows, and 8 after a block of 4
+  whose guesses all stood or were likely to, for as long as four or more drafts pay. With the kernels of 30 Dec a round's drafts take 4.0 ms on
+  average, both sizes together (4.6 before).
 - **Pauses (`MG_D2_HOLD`):** in free prose the model may reject most drafts, and then the drafter costs more than it saves. When the last
   ~32 rounds of a reply were 4 % slower than writing one token at a time, the drafts stop for 48 tokens and are tried again; each further
   pause is twice as long, up to 256 tokens. The features of up to 8 tokens go into the drafter's context at once, so a paused reply runs
   as fast as one without the drafter.
-- **What it gives:** 1.7 drafts stand of 2.6 offered, 2.7 tokens a round. Of a full block of 7, 2.97 stand (674 positions), the same number our
-  PyTorch copy of the drafter gets on the CPU (`tools/df2/`).
-- **A sampled reply** is drawn from the model's own logits with the same random numbers, with drafts or without.
+- **What it gives:** 1.7 drafts stand of 2.6 offered, 2.7 tokens a round (the 20 prompts of the tuning; 1.55 of 2.49 and 2.55 on the 16 others). Of a
+  full block of 7, 2.97 stand (674 positions), the same number our PyTorch copy of the drafter gets on the CPU (`tools/df2/`).
+- **A sampled reply** is drawn from the model's own logits, and it is the same reply with drafts or without. Since 30 Dec the draw and the drafter share
+  one noise (404 Engine's idea and file, `src/mg_noise.hpp`): the token at a place is the highest of logit / T + a Gumbel number made from the reply's seed,
+  the place and the token, so the drafter can guess the token that will be drawn instead of the likeliest one. The probabilities are the same; a `seed` gives another
+  reply than before (`Q4E_COUPLE=0`: the old random numbers).
+
+## Writing after 404 Engine's ideas (30 Dec 2026)
+
+> 🙏 **With thanks to Junk GPU Lab.** On 28 December they published **[404 Engine](https://github.com/junkgpulab/404-engine)** (MIT), a changed copy of our
+> `engine-q4e` on which one chat writes code twice as fast, and a [paper](https://zenodo.org/records/25764960) on how. Muse Glimmer 1.5 is dense and has other
+> layers, so their kernels do not fit here, but their ideas do. The kernels below are written anew for this model; `src/mg_noise.hpp` is their file.
+
+What came from them:
+
+- **The next weights are asked for before the present ones are multiplied** (`k_lw`, `src/mg_lw.cuh`), so the memory works while the SM computes.
+- **Fewer launches, and little code.** A layer takes 8 launches instead of 11, and all kernels of one window together stay under about 120 KB of code: an SM keeps
+  128 KB, and with more every launch would fetch its code anew.
+- **One noise for a sampled reply and its drafts** (`src/mg_noise.hpp`, above).
+
+What else is new, with the same goal, fewer instructions and bytes around the multiply-adds:
+
+- **`k_lw`: a block an SM.** All blocks of a product are on the card at once. Each keeps one of four column parts of x in shared memory and goes through its rows. A
+  sub-block of 32 weights is one f16 chain of 16 products a half (before: two chains of 8 and an f16 add), and its scales and minimums are cut out four at a time.
+- **`k_at1` (`src/mg_at1.cuh`): a window's attention in one launch** instead of four. A block makes the q, k and v it needs from the product's column parts, takes one split of
+  the positions for four heads and all tokens of the window, and then block z waits for the other splits and joins them for token z, with the gate and the vector
+  of the next product. All blocks have to be on the card at once: 14 splits x 4 groups of heads = the P100's 56 SMs.
+- **`k_joinq` (`src/mg_xq.cuh`): half the bytes between the cards** and one wait less: the sums for both RMS norms are made in one pass.
+- **The drafter through the same kernels:** each card has one of its convolutions' two taps and half of the selector, and the context's rows go into the K / V of all five
+  layers in one product.
+- **A sampled reply's 64 best logits come with the window** (`MG_TOPS`) instead of by a trip to the cards for every pick: 0.05 ms a round instead of 0.4.
+
+| Tokens in a window, 3,635 tokens deep, 125 W | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 |
+|---|---|---|---|---|---|---|---|---|
+| 22 Dec, ms | 19.1 | 21.4 | 23.4 | 26.8 | 30.6 | 33.5 | 38.8 | 38.7 |
+| 30 Dec, ms | **16.9** | **18.3** | **20.4** | **22.2** | **26.5** | **28.1** | **31.7** | **34.4** |
+
+A round of the 16 prompts takes 4.0 ms for the drafts and 21.4 for the window, where it took 4.6 and 24.9.
+
+- **Which cards:** the new kernels need 56 SMs. A card with fewer (Quadro P5000: 20) keeps the launches of 22 Dec, chosen at the start. We compiled the sm_61 build with these
+  changes, but have no such cards to run it on.
+- **Conversations on disk** (`MG_PARK_DIR`) from a build before 30 Dec are not used any more, because the drafter's rows lie in another order now. Such a chat is read again; delete
+  the old files once.
+- **A warning for whoever times kernels at a power limit:** a short run on an idle card has a clock that no reply ever sees. Under a steady load at 125 W one of our choices turned
+  around: from two tokens on, two rows a lane are better than one. `tools/lrbench.cu` and its kind are for a first look only.
 
 ## Kernels (`src/`)
 
@@ -168,7 +227,8 @@ tokens. An early version staged them in the wrong order, and speed and quality o
 
 ### `mg_lr.cuh`
 
-Writing's product for 1 to 8 tokens at once, and the weights' layout.
+Writing's product for 1 to 8 tokens at once from 22 to 30 Dec 2026 (`k_lw` [above](#writing-after-404-engines-ideas-30-dec-2026) took its place on the P100; it still runs on
+cards with fewer SMs and with `MG_NW=0`), and the weights' layout, which has stayed.
 
 - **IL32:** the Q4_K rows lie in groups of 32, interleaved by 16 bytes, so every load of a warp is one run of 512 bytes. The values
   are the same. Reading's `k_gemm` uses the same layout: +6 % at 3.6k, the same bits.
@@ -181,9 +241,9 @@ Writing's product for 1 to 8 tokens at once, and the weights' layout.
 
 ### `mg_wattn.cuh`
 
-A window's attention: a block takes all of the window's tokens x its heads over tiles of 128 positions, with f16 products as in
-`k_fa`. The tiles lie at absolute positions, so a token's bits do not depend on its window. It is why writing 98k tokens deep still
-runs at 63-68 tok/s.
+A window's attention before `k_at1`, and still that of cards with fewer SMs: a block takes all of the window's tokens x its heads over tiles of 128
+positions, with f16 products as in `k_fa`. The tiles lie at absolute positions, so a token's bits do not depend on its window. With it, writing 98k tokens
+deep ran at 63-68 tok/s.
 
 ### `mg_df2.cuh`, `mg_draft.cuh`
 
@@ -281,7 +341,8 @@ serve/run_server.sh ... --mmproj mmproj-Muse-Glimmer-1.5-30B-INT4.gguf
 
 Through the server:
 
-- six replies of 400 tokens, greedy and sampled: 76-110 tok/s with the drafter, 53-54 without it, the same text (125 W);
+- two programs of 600 tokens at 133 and 146 tok/s, a file edit at 196 (30 Dec, 125 W; 118 and 162 before);
+- six replies of 400 tokens, greedy and sampled: the same text with the drafter and without it (22 Dec);
 - a 98,394-token document with two hidden facts: both found; asked again, the answer came in 3.5 s;
 - the tool call came back as `get_weather {"city": "Ljubljana", "days": 3}`, with `days` typed as an integer.
 
@@ -354,6 +415,9 @@ defaults and bits are unchanged. GP104 runs FP16 arithmetic at 1/64 of f32, so t
   `k_gemm<DenseKT<true>>`; bank conflicts 13,829 → 3,252); `k_gemm32`/`k_gemm32_dp4a` have no HFMA2 loops and need no
   patching, and the sm_60 tool/default is unchanged.
 
+- **Writing's launches:** those of 22 Dec (`k_joinp` for the exchange). The P100's [new ones](#writing-after-404-engines-ideas-30-dec-2026) need 56 SMs, and the engine leaves them out by itself on a
+  card with fewer. This build has been compiled since 30 Dec, but not run: a report is welcome.
+
 The build is sm_61 only: it does not run on P100 (sm_60) cards, and the P100 build does not run on P5000s. Both builds
 compile (`sm_60` and `sm_61`). `k_gemm32` (all three tiles, M=300, T=37) was checked against a CPU f64 Q4_K
 dequantization: max abs 2.6e-3 on sums of magnitude ~100 (f32 rounding); `k_mv2` DT 1 against DT 0 in `mvbench`:
@@ -391,6 +455,8 @@ VOCAB=202048 python3 tools/compare.py REF_DIR DUMP_DIR 0
   time, the next token and a check sum of the logits. With `--nll DIR` it writes how likely each of the text's own next tokens was;
   `../engine-m5n/tools/nll.py DIR 2 NAMES` compares the two.
 - `--win W --wfrom P` reads in windows of W tokens from position P on (with `--dump`: do the logits depend on the window?).
+- `--wmodes "0:1 1:1" --tokens A:64,B:0 --dump DIR` puts the last 64 tokens of A and all of B through windows, once for each `MG_NW:MG_JQ`, says whether windows of 1, 3, 5 and 8 tokens give the
+  bits of windows of 4, writes the logits, and times windows of 1 to 8 (`--rounds R`). `MG_GEN_REF=N` with `--drafter`: only the first N prompts also without drafts.
 
 ### Switches (environment variables)
 
@@ -400,13 +466,20 @@ VOCAB=202048 python3 tools/compare.py REF_DIR DUMP_DIR 0
 | `MG_DOT=0\|1\|2` | per matrix (sm_60: 2; sm_61: 1) | one dot for all. `MG_DOT=1` (f32) is 40.7 tok/s with the f16 tiles on sm_60; the best f32 tiles (16,2 / 8,4 / 32,4 / 32,4 / 32,8) give 42.75 and are the sm_61 defaults. `MG_DOT=2` (f16) is slow on GP104 |
 | `MG_PF_F16` | 0 (sm_61 only) | 1: the P100's f16 prompt `k_gemm` instead of the f32 `k_gemm32` (slow on GP104, comparison only) |
 | `MG_PF_DP4A` | 0 (off) | engine-mg P5000 build (`MG_P5000`): the Q4_K prompt products (`k_gemm32_dp4a`) on int8 activations + native DP4A instead of `k_gemm32`; only when `MG_PF_HALF=0`. **Lossy**: relative rms 3.59e-3-4.18e-3; standalone 19,968 x 6,656 x 1,024: 64.22 ms f32 vs 53.53 ms DP4A (~1.2x) |
-| `MG_DRAFTER` (server), `--drafter` | none | Meta's DFlash 2 drafter: 52 -> 88 tok/s, the same replies |
+| `MG_DRAFTER` (server), `--drafter` | none | Meta's DFlash 2 drafter: 59 -> 100 tok/s, the same replies |
+| `MG_DATES` (server) | off | 1: one date per conversation and a time on each new user turn, fixed when first seen: midnight changes no prompt (#112) |
+| `MG_DATES_FILE` (server) | `~/.cache/mg_server/dates.json` | where `MG_DATES` keeps them (history hashes, no message text) |
+| `MG_NW` | 1 (cards with fewer than 56 SMs: 0) | the [writing kernels of 30 Dec](#writing-after-404-engines-ideas-30-dec-2026). 0: those of 22 Dec with their exchange and their drafter's block, and the model's bits of then |
+| `MG_JQ` | 1 | the windows' exchange as 15-bit integers. 0: the floats as they are. Counts only with `MG_NW=1` |
+| `MG_D2_NW` | 1 | 0: the drafter's block with the kernels of 22 Dec, the model with the new ones |
+| `MG_TOPS` | 1 | a sampled reply's best logits come with every window. 0: a trip to the cards for every pick. The same replies |
+| `Q4E_COUPLE` | 1 | a sampled reply shares its noise with its drafts (404 Engine's idea). 0: the random numbers of before 30 Dec. The probabilities are the same |
 | `MG_D2_ROWS` | 0 | the drafter's block. 0: 4 or 8 rows as the text goes; 2-8: always this many (the last token and one draft less) |
 | `MG_D2_HOLD` | 48 | tokens of the first pause when drafts do not pay (0: drafts always). The replies are the same |
 | `MG_D2_QMIN` | 0 | 0: the planned number of drafts; above 0: drafts up to the first one with a confidence under it |
-| `MG_LR` | 1 | the interleaved rows and `k_lr`. 0: the 20 Dec kernels (ggml's row order, one token at a time, no drafter, no snapshots) |
-| `MG_WATTN` | 1 | the windows' f16 attention (0: `k_attn_part`) |
-| `MG_XW` | 2 | floats a store of the windows' exchange (1: a count and a float) |
+| `MG_LR` | 1 | the interleaved rows and the windows' kernels. 0: the 20 Dec kernels (ggml's row order, one token at a time, no drafter, no snapshots) |
+| `MG_WATTN` | 1 | with `MG_NW=0`: the windows' f16 attention (0: `k_attn_part`) |
+| `MG_XW` | 2 | with `MG_JQ=0`: floats a store of the windows' exchange (1: a count and a float) |
 | `MG_HALVES` | 1 | reading: a chunk in two halves on two streams, the same bits, +5 % |
 | `MG_PF3` | 4 | reading's product (sm_60; with `MG_PF_F16=1` on sm_61): 4 `k_gemm3`, 3 the same with the plain decoder everywhere, 0 `k_gemm` |
 | `MG_FA` | sm_60: 3; sm_61: 0 | reading's attention: 3 `k_fa2`, 2 the same without the one-head blocks, 1 `k_fa`, 0 the f32 kernels (`k_attn_part<2>` + `k_attn_comb`, the sm_61 default) |
@@ -478,4 +551,6 @@ Other switches:
 - The drafter is Meta's DFlash 2; its math follows llama.cpp's `dflash.cpp` and `dflash2.cpp`, and its attention and top-16 come from our
   engine-inkling2.
 - The split-card exchange, the server and the tokenizer come from engine-m5n; the GGUF reader comes from engine-q4e.
+- **Junk GPU Lab**'s [404 Engine](https://github.com/junkgpulab/404-engine) (MIT; [paper](https://zenodo.org/records/25764960)) gave writing's kernels of 30 Dec their ideas
+  ([which ones](#writing-after-404-engines-ideas-30-dec-2026)); `src/mg_noise.hpp` is their `q4e_noise.hpp`, unchanged but for its first comment line. Thank you!
 - Pictures (`serve/mg_vis.cpp`, `--mmproj`) are Neon-Pumpkin's work (#85), on llama.cpp's mtmd, and so is the monitor page (`serve/monitor.html`, #89).

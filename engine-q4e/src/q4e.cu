@@ -1947,10 +1947,11 @@ struct Engine {
     std::vector<std::vector<Image>> sgeo = std::vector<std::vector<Image>>(1);
     bool p2p = false, use_graph = true;
     bool fold_ok = false;   // the fold can run: card to card, the token table registered for the cards
-    // the fold's token rows to f32 on the card (k_fold_emb: IQ4_NL, or Q6_K for UD-Q5_K_XL's table)
+    // the fold's token rows to f32 on the card (k_fold_emb: IQ4_NL, Q6_K for UD-Q5_K_XL, or Q8_0 for UD 3.5)
     void fold_emb(Card& kc, int T) {
-        if (tok_embd->type == G_Q6_K) k_fold_emb<true><<<T, 256, 0, kc.st>>>(kc.d_tokt, tok_embd->row_bytes(), kc.f_tok, kc.m_e);
-        else k_fold_emb<false><<<T, 256, 0, kc.st>>>(kc.d_tokt, tok_embd->row_bytes(), kc.f_tok, kc.m_e);
+        if (tok_embd->type == G_Q6_K) k_fold_emb<1><<<T, 256, 0, kc.st>>>(kc.d_tokt, tok_embd->row_bytes(), kc.f_tok, kc.m_e);
+        else if (tok_embd->type == G_Q8_0) k_fold_emb<2><<<T, 256, 0, kc.st>>>(kc.d_tokt, tok_embd->row_bytes(), kc.f_tok, kc.m_e);
+        else k_fold_emb<0><<<T, 256, 0, kc.st>>>(kc.d_tokt, tok_embd->row_bytes(), kc.f_tok, kc.m_e);
     }
     // Q4E_DFLASH2 (21 Dec, q4e_d2.hpp): the DFlash 2 drafter beside the MTP layer; loaded before the windows' graphs are captured (they
     // copy its layers' mixed rows)
@@ -2035,6 +2036,14 @@ struct Engine {
                          tables_pin() ? ", PLE's page-locked" : "",
                          (tok_embd->nbytes + ple_tab->nbytes) / 1e9,
                          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        } else {
+            // PLE's rows are read at random: without this each missing one brings in the kernel's read-ahead (128 KiB) around it.
+            // A hint: the same bytes, and nothing is lost where the kernel ignores it.
+            const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE), lo = (uintptr_t) ple_data / page * page;
+            const int rc = madvise((void*) lo, (uintptr_t) ple_data + ple_tab->nbytes - lo, MADV_RANDOM);
+            ple_file = true;
+            std::fprintf(stderr, "q4e: Q4E_TABLES_RAM=0: PLE's table (%.1f GB) read from its file, %s\n", ple_tab->nbytes / 1e9,
+                         rc ? "with the kernel's read-ahead" : "a row at a time");
         }
         ple_mult = g.ua("qwen4exp.ple.layer_multipliers");
         ple_off = g.ua("qwen4exp.ple.head_offsets");
@@ -2074,10 +2083,10 @@ struct Engine {
         std::fprintf(stderr, "q4e: exchange through %s, %s\n", p2p ? "card to card (p2p)" : "page-locked host memory",
                      use_graph ? "one CUDA graph a card a token" : "no graphs");
         // the fold reads token rows on the card: the own copy of the token table page-locked and mapped (Q4E_FOLD=0: no fold).
-        // Its row reader takes IQ4_NL (Unsloth) and Q6_K (Unsloth's UD-Q5_K_XL, 12 Dec); another table (ggml-org's Q4_K token_embd):
+        // Its row reader takes IQ4_NL (Unsloth), Q6_K (Unsloth's UD-Q5_K_XL, 12 Dec) and Q8_0 (Unsloth UD 3.5); another table (ggml-org's Q4_K token_embd):
         // no fold
         const char* fv = std::getenv("Q4E_FOLD");
-        if (tok_own && use_graph && (tok_embd->type == G_IQ4_NL || tok_embd->type == G_Q6_K) && !(fv && std::string(fv) == "0")) {
+        if (tok_own && use_graph && (tok_embd->type == G_IQ4_NL || tok_embd->type == G_Q6_K || tok_embd->type == G_Q8_0) && !(fv && std::string(fv) == "0")) {
             if (cudaHostRegister((void*) tok_data, tok_embd->nbytes, cudaHostRegisterMapped | cudaHostRegisterPortable) == cudaSuccess) {
                 for (auto& kc : k) {
                     CK(cudaSetDevice(kc.dev));
@@ -3262,8 +3271,28 @@ struct Engine {
         return none;
     }
     static bool joint_on(const Card& kc) {   // an exchange with a mixer behind it goes into the joint launch
-        return s_T >= 1 && s_T <= 8 && kc.x_fw && !noxchg() && !skip("combine") && !skip("hc") && on("joint") && nsm() >= JRG * HC;
+        return s_T >= 1 && s_T <= 8 && kc.x_fw && !noxchg() && !skip("combine") && !skip("hc") && on("joint") && joint_fits();
     }
+    // the joint launch's 56 blocks wait for each other: all must be on the card at once. One an SM (GP100), or two (Q4E_TITAN: k_w_joint's bound, 48 registers a thread; GP102, 30 SMs)
+#ifdef Q4E_TITAN
+    static constexpr int JLB = 2;   // up's rows behind the second meeting: with 48 registers di's and up's do not fit side by side (Titan Xp, 30 Dec: 3 rows 31.4 us, 34.4 with LB 3)
+    static bool joint_fits() {
+        static const bool v = [] {
+            bool ok = true;
+            auto fit = [&](auto tt) {
+                constexpr int T = decltype(tt)::value;
+                ok = ok && nsm() * occupancy(k_w_joint<T, 0, JLB>, JW * 32, JointT<T>::SM) >= JRG * HC;
+            };
+            fit(std::integral_constant<int, 1>{}), fit(std::integral_constant<int, 2>{}), fit(std::integral_constant<int, 3>{}), fit(std::integral_constant<int, 4>{});
+            fit(std::integral_constant<int, 5>{}), fit(std::integral_constant<int, 6>{}), fit(std::integral_constant<int, 7>{}), fit(std::integral_constant<int, 8>{});
+            return ok;
+        }();
+        return v;
+    }
+#else
+    static constexpr int JLB = 3;
+    static bool joint_fits() { return nsm() >= JRG * HC; }
+#endif
     // Q4E_ON=leap (28 Dec, q4e_leap.cuh; with joint): the step behind a mixer in the mixer's launch (leapin: the recurrence's and the attention's input matrix, leaprt: the router),
     // the recurrence with its output matrix (leapout, with gdns and its log; leapput: that matrix's rows straight into the other card's slot). leapflow: these launches without meetings
     // (q4e_flow.cuh; not part of "leap"). leapatt, with leapflow: the attention's parts added up and its output matrix in one launch
@@ -3387,8 +3416,10 @@ struct Engine {
             const size_t o = (size_t) s_jslot[kc.c] * TMAX * N;
             const JointCall j{kc.w_res, norm, kc.w_sqp, EPS, di.q8, di.q8d, di.nrows, kc.w_lip, kc.w_li, up.q8, up.q8d, kc.w_mixed, kc.w_part, kc.x_fw + o, kc.r_fw + o, kc.c, kc.d_jb, sent,
                               flow() ? kc.f_lip : nullptr, kc.f_rsm, on("mix5") ? kc.f_mix5 : nullptr};
-            if (dn && leap("leapin") && leap_dense(s_T, j, *dn, kc.st)) return true;
-            if (rn && leap("leaprt") && leap_route(s_T, j, *rn, kc.st)) return true;
+            if (nsm() >= JRG * HC) {   // (their blocks take an SM each)
+                if (dn && leap("leapin") && leap_dense(s_T, j, *dn, kc.st)) return true;
+                if (rn && leap("leaprt") && leap_route(s_T, j, *rn, kc.st)) return true;
+            }
             if (solo_on(kc) && leap_mix(s_T, j, kc.st)) return false;
             with_T([&](auto tt) {
                 constexpr int T = decltype(tt)::value;
@@ -3396,11 +3427,11 @@ struct Engine {
                     const size_t sm = JointT<T>::SM;
                     const dim3 g(JRG, HC);
                     if (sent) {   // (leapput)
-                        k_w_joint<T, 0, 3, true><<<g, JW * 32, sm, kc.st>>>(kc.w_res, norm, kc.w_sqp, EPS, di.q8, di.q8d, di.nrows, kc.w_lip, kc.w_li, up.q8, up.q8d, kc.w_mixed,
+                        k_w_joint<T, 0, JLB, true><<<g, JW * 32, sm, kc.st>>>(kc.w_res, norm, kc.w_sqp, EPS, di.q8, di.q8d, di.nrows, kc.w_lip, kc.w_li, up.q8, up.q8d, kc.w_mixed,
                                                                           kc.w_part, kc.x_fw + o, kc.r_fw + o, kc.c, kc.d_jb);
                         return;
                     }
-                    k_w_joint<T><<<g, JW * 32, sm, kc.st>>>(kc.w_res, norm, kc.w_sqp, EPS, di.q8, di.q8d, di.nrows, kc.w_lip, kc.w_li, up.q8, up.q8d, kc.w_mixed,
+                    k_w_joint<T, 0, JLB><<<g, JW * 32, sm, kc.st>>>(kc.w_res, norm, kc.w_sqp, EPS, di.q8, di.q8d, di.nrows, kc.w_lip, kc.w_li, up.q8, up.q8d, kc.w_mixed,
                                                           kc.w_part, kc.x_fw + o, kc.r_fw + o, kc.c, kc.d_jb);
                 }
             });
@@ -3636,11 +3667,11 @@ struct Engine {
     }
     // Q4E_ON=qhead (28 Dec 2026, 404 Engine; q4e_head.cuh): the winner by a pass over 4 bits a weight and the file's weights for the few rows left. The logits themselves are made when somebody asks
     static inline bool s_hout = false;
-    static bool qhead_ok(const Card& kc, int T) { return T >= 1 && T <= 5 && nsm() == 56 && kc.hq.P && on("qhead") && on("khead") && !kc.out.q8 && kc.out.type == T_Q6_K; }
+    static bool qhead_ok(const Card& kc, int T) { return T >= 1 && T <= 5 && nsm() == 56 && kc.x_fw && kc.hq.P && on("qhead") && on("khead") && !kc.out.q8 && kc.out.type == T_Q6_K; }
     void head_copies() {
         for (auto& kc : k) {
             CK(cudaSetDevice(kc.dev));
-            if (nsm() != 56 || !on("qhead") || kc.out.q8 || kc.out.type != T_Q6_K) continue;
+            if (nsm() != 56 || !on("qhead") || !kc.x_fw || kc.out.q8 || kc.out.type != T_Q6_K) continue;
             if (!kc.hq.P) {
                 kc.hq = head_copy(kc.out.d, VOCAB / 2, nullptr, false, kc.st);
                 CK(cudaMalloc(&kc.hq_w, HEAD_WORDS * 4));
@@ -5176,6 +5207,7 @@ struct Engine {
             auto& h = slot_hist(s);
             if ((int) h.size() + lay[s] > scap(s)) throw std::runtime_error("q4e: a slot is full");
             pos[(size_t) s] = (int) h.size(), mpos[(size_t) s] = (int) h.size() + 1;
+            ple_ask(toks + row, lay[s], h);
             for (int j = 0; j < lay[s]; ++j, ++row) {
                 emb_row(toks[row], (int) h.size(), k[0].h_wemb + row * N, s);
                 ple_rows(toks[row], k[0].h_wple + row * N, h);
@@ -5405,6 +5437,7 @@ struct Engine {
         Acc accw{t_win, n_win};
         const auto wt0 = std::chrono::steady_clock::now();
         if (T < 1 || T > TMAX) throw std::runtime_error("q4e: window size");
+        ple_ask(toks, T, hist);
         for (int t = 0; t < T; ++t) {
             emb_row(toks[t], pos0 + t, k[0].h_wemb + t * N);
             ple_rows(toks[t], k[0].h_wple + t * N);
@@ -5834,6 +5867,47 @@ struct Engine {
         }
     }
 
+    // Q4E_TABLES_RAM=0: a row that is not in the page cache is a read from the disk, and ple_rows would wait for them one at a time.
+    // This asks for the rows of n tokens after history h at once (MADV_WILLNEED starts the reads and returns), so they overlap; the
+    // rows are the ones ple_rows takes, and a hint changes no byte. With the table in the engine's own memory: nothing.
+    bool ple_file = false;
+    std::vector<uintptr_t> ple_pages;
+    void ple_ask(const int* toks, int n, const std::vector<int>& h) {
+        if (!ple_file) return;
+        const long nh = (long) h.size();
+        auto at = [&](long i) {
+            const int t = i < 0 ? -1 : i < nh ? h[(size_t) i] : toks[i - nh];
+            return t >= IMAGE_TOK ? ple_image : t;
+        };
+        static const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
+        const size_t rb = ple_tab->row_bytes();
+        ple_pages.clear();
+        for (long p = nh; p < nh + n; ++p) {
+            int ctx[3] = {at(p), 0, 0};
+            bool cut = false;
+            for (int s = 1; s < 3; ++s) {
+                const int t = cut ? -1 : at(p - s);
+                cut = cut || t < 0 || t == ple_eos;
+                ctx[s] = cut ? ple_eos : t;
+            }
+            for (int m = 2; m <= 3; ++m) {
+                uint64_t mixed = (uint64_t) (int64_t) ctx[0] * ple_mult[0];
+                for (int j = 1; j < m; ++j) mixed ^= (uint64_t) (int64_t) ctx[j] * ple_mult[j];
+                for (int gi = 0; gi < 8; ++gi) {
+                    const int hd = (m - 2) * 8 + gi;
+                    const uintptr_t a = (uintptr_t) (ple_data + (mixed % ple_voc[hd] + ple_off[hd]) * rb);
+                    for (uintptr_t q = a / page * page; q < a + rb; q += page) ple_pages.push_back(q);
+                }
+            }
+        }
+        std::sort(ple_pages.begin(), ple_pages.end());
+        for (size_t i = 0; i < ple_pages.size();) {   // neighbouring pages in one call
+            size_t j = i + 1;
+            while (j < ple_pages.size() && ple_pages[j] <= ple_pages[j - 1] + page) ++j;
+            madvise((void*) ple_pages[i], ple_pages[j - 1] + page - ple_pages[i], MADV_WILLNEED);
+            i = j;
+        }
+    }
     void ple_rows(int tok, float* e) { ple_rows(tok, e, hist); }
     void ple_rows(int tok, float* e, const std::vector<int>& h) {
         // the token and its two predecessors; an EOS (or the sequence start) cuts the window; an image cell is the image token
@@ -5946,6 +6020,7 @@ struct Engine {
         if (!use_graph && MAXPOS > DENSE_MAX)   // Q4E_PROF past DENSE_MAX: windows only (--window)
             throw std::runtime_error("q4e: without graphs a token alone is dense: the context is at most " + std::to_string(DENSE_MAX));
         emb_row(tok, pos, k[0].h_emb);
+        ple_ask(&tok, 1, hist);
         ple_rows(tok, k[0].h_pe);
         std::memcpy(k[1].h_emb, k[0].h_emb, N * 4);
         std::memcpy(k[1].h_pe, k[0].h_pe, N * 4);

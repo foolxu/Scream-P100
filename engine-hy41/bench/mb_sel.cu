@@ -12,6 +12,11 @@ using namespace hy41;
 static void CK(cudaError_t e) { if (e) std::printf("CUDA: %s\n", cudaGetErrorString(e)), std::exit(1); }
 template <class T> T* up(const std::vector<T>& v) { T* p; CK(cudaMalloc(&p, v.size() * sizeof(T))), CK(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice)); return p; }
 template <class T> std::vector<T> down(const T* p, size_t n) { std::vector<T> v(n); CK(cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost)); return v; }
+// the window's table of turns, as k_start writes it; a block a token
+__global__ void k_turns(const int* pos, float2* rope, float b0, float b1) {
+    const int i = threadIdx.x;
+    rope_row(rope, blockIdx.x, i / (ROT / 2), i % (ROT / 2), pos[blockIdx.x], i < ROT / 2 ? b0 : b1);
+}
 int main() {
     std::mt19937_64 r(3);
     std::normal_distribution<float> N01;
@@ -25,6 +30,7 @@ int main() {
     const float *q = up(iq), *w = up(iw);
     float *a0 = up(std::vector<float>((size_t) TM * (G + 512))), *a1 = up(std::vector<float>((size_t) TM * (G + 512)));
     int *l0 = up(std::vector<int>(TM * TOPPOOL)), *l1 = up(std::vector<int>(TM * TOPPOOL)), *n0 = up(std::vector<int>(TM)), *n1 = up(std::vector<int>(TM));
+    float2* rope = up(std::vector<float2>((size_t) RP_N * TW * (ROT / 2)));
     auto us = [&](const std::function<void()>& f) {
         for (int i = 0; i < 5; ++i) f();
         CK(cudaDeviceSynchronize());
@@ -38,7 +44,8 @@ int main() {
         std::vector<int> ps(T);
         for (int t = 0; t < T; ++t) ps[t] = g * 4 + 2 + t;
         const int* pos = up(ps), groups = (ps[T - 1]) / KPOOL;
-        const double s0 = us([&] { k_idx_score<<<dim3((groups + 7) / 8, T), 256>>>(q, w, pooled, pos, groups, 1e7f, a0); }), k0 = us([&] { k_idx_topk<<<T, 1024>>>(a0, groups, pos, 0, l0, n0); });
+        k_turns<<<T, RP_N * ROT / 2>>>(pos, rope, 1e7f, 1e7f);
+        const double s0 = us([&] { k_idx_score<<<dim3((groups + 7) / 8, T), 256>>>(q, w, pooled, pos, groups, rope + TW * (ROT / 2), a0); }), k0 = us([&] { k_idx_topk<<<T, 1024>>>(a0, groups, pos, 0, l0, n0); });
         const double k1 = us([&] { k_idx_top<<<T, 1024>>>(a0, groups, pos, 0, l1, n1); });
         int bad = 0, bad2 = 0;
         {

@@ -189,8 +189,8 @@ struct Parker {
                 }
             if (dr)
                 for (auto& L : dr->D[c].L) {
-                    const size_t n = (size_t) std::min(D2RING, s.pos + WMAX) * D2KV * HD * 2;
-                    cp(L.K, n), cp(L.V, n);
+                    const size_t n = (size_t) std::min(D2RING, s.pos + WMAX) * HD * 2;
+                    for (int g = 0; g < D2KV; ++g) cp(L.K + (size_t) g * D2RING * HD, n), cp(L.V + (size_t) g * D2RING * HD, n);   // (a ring a KV head)
                 }
             CK(cudaStreamSynchronize(K.st));
         });
@@ -360,7 +360,7 @@ struct Parker {
         std::string lay = "mg-park 1|" + file_id(model) + "|" + (dr ? file_id(drafter) : std::string("no drafter")) + "|NC " + std::to_string(NC) +
                           " NL " + std::to_string(NL) + " HD " + std::to_string(HD) + " global " + std::to_string(nglob) + " cap " + std::to_string(cap) +
                           " window " + std::to_string(M.swa_window) + " tmax " + std::to_string(M.tmax);
-        if (dr) lay += " D2 " + std::to_string(D2L) + " " + std::to_string(D2RING) + " " + std::to_string(D2KV) + " " + std::to_string(WMAX);
+        if (dr) lay += " D2 rings " + std::to_string(D2L) + " " + std::to_string(D2RING) + " " + std::to_string(D2KV) + " " + std::to_string(WMAX);
         uint64_t h = 1469598103934665603ull;
         for (const unsigned char ch : lay) h = (h ^ ch) * 1099511628211ull;
         fp = h;

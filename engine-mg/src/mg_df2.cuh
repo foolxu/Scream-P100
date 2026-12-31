@@ -9,12 +9,16 @@
 //  - head: the target's output rows (raw logits), a top-16 a card; the host merges them and walks the selector's lattice
 #pragma once
 #include "mg_lr.cuh"
+#include "mg_xq.cuh"
 
 namespace mg {
 
-constexpr int D2L = 5, D2H = QHC, D2KV = 4, D2G = 16, D2NG = N / D2G, D2DYN = 4 * D2NG, D2K = 16, D2R = 256, DBLK = WMAXB;
-constexpr int D2WIN = 2048, D2RING = 3072, D2KC = 32, D2QKV = QC + 2 * D2KV * HD, D2FC = 5 * N, D2MASK = 201818, D2SEG = 13;
-static_assert(D2H / D2KV == 4, "k_d2_attn: 4 query heads a KV head");
+#ifndef MG_D2L
+#define MG_D2L 5
+#endif
+constexpr int D2L = MG_D2L, D2H = QHC, D2KV = 4, D2G = 16, D2NG = N / D2G, D2DYN = 4 * D2NG, D2K = 16, D2R = 256, DBLK = WMAXB;
+constexpr int D2WIN = 2048, D2RING = 3072, D2QKV = QC + 2 * D2KV * HD, D2FC = 5 * N, D2MASK = VOCAB > 201818 ? 201818 : 5, D2SEG = 13;
+static_assert(D2H / D2KV == 4, "the attention kernels: 4 query heads a KV head");
 __device__ __forceinline__ float warp_max(float v) {
     for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
     return v;
@@ -81,14 +85,15 @@ __global__ void k_d2_conv(const float* __restrict__ y, const float* __restrict__
     if (t > 0) o += (b[N + e] + dt[D2NG + e / D2G]) * y[(size_t) (t - 1) * N + e];
     out[(size_t) t * N + e] = o;
 }
-// q, k heads of the rows: rms (eps 1e-5) * norm, NeoX RoPE (pairs i, i + 64); K and V to the ring (f16). Grid (heads, T) blocks of 128:
-// heads 0 .. nq - 1 are q's (in place), then D2KV of k. row: q | k | v floats (nq = 0: k | v only), stride apart
+// q, k heads of the rows: rms (eps 1e-5) * norm, RoPE; K and V to the rings [KV head][D2RING][HD] (f16). Grid (heads, T, layers) blocks of 128:
+// heads 0 .. nq - 1 are q's (in place), then D2KV of k. row: q | k | v floats (nq = 0: k | v only, the layers' rows one after another), stride apart.
+// The model rotates dims (i, i + 64); its q and k rows lie here as i, i + 64, i + 1, i + 65 .. (up_cat's neox), so the pairs are neighbours as the target's
 template <int NSEG>
 __global__ void __launch_bounds__(HD) k_d2_heads(float* __restrict__ qkv, int stride, int nq, const float* __restrict__ qw, const float* __restrict__ kw,
                                                  int pos0, float base, __half* __restrict__ Kc, __half* __restrict__ Vc, size_t ss = 0) {
     __shared__ float red[32], sv[HD];
-    const int h = blockIdx.x, t = threadIdx.x, pos = pos0 + blockIdx.y;
-    float* row = qkv + (size_t) blockIdx.y * stride;
+    const int h = blockIdx.x, t = threadIdx.x, pos = pos0 + blockIdx.y, il = blockIdx.z;
+    float* row = qkv + (size_t) blockIdx.y * stride + il * 2 * D2KV * HD;
     auto pt = [&](int i) {
         float a[NSEG];
 #pragma unroll
@@ -98,20 +103,21 @@ __global__ void __launch_bounds__(HD) k_d2_heads(float* __restrict__ qkv, int st
         return a[0];
     };
     float* x = row + h * HD;
-    const float* w = h < nq ? qw : kw;
+    const float* w = h < nq ? qw : kw + il * HD;
     float val = pt(h * HD + t);
     val = val * rsqrtf(block_sum(val * val, red) / HD + EPS) * w[t];
     sv[t] = val;
     __syncthreads();
-    const int j = t & 63;
-    const float th = (float) pos * powf(base, -2.0f * j / HD), cs = cosf(th), sn = sinf(th);
-    const float a = sv[j], b = sv[j + 64];
-    val = t < 64 ? a * cs - b * sn : a * sn + b * cs;
+    const float ts = powf(base, -2.0f / HD);   // (as k_wrot: the block's queries and the context's keys turn by the same angles)
+    float th = (float) pos;
+    for (int i = 0; i < t >> 1; ++i) th *= ts;
+    const float cs = cosf(th), sn = sinf(th), a = sv[t & ~1], b = sv[t | 1];
+    val = t & 1 ? a * sn + b * cs : a * cs - b * sn;
     if (h < nq) {
         x[t] = val;
     } else {
         const int g = h - nq;
-        const size_t r = ((size_t) (pos % D2RING) * D2KV + g) * HD + t;
+        const size_t r = ((size_t) (il * D2KV + g) * D2RING + pos % D2RING) * HD + t;
         Kc[r] = __float2half(val);
         Vc[r] = __float2half(pt((nq + D2KV + g) * HD + t));
     }
@@ -280,85 +286,151 @@ __global__ void k_d2_feat(const float* __restrict__ x, int T, int k, float* __re
     if (f) f[o] = x[i];
     if (f16) f16[o] = __float2half(x[i]);
 }
-// the block's attention, a part of D2KC keys of one KV head for all R rows x 4 query heads at once (the keys and values are read once):
-// keys j in [j0, j0 + D2KC) of the ring (row j % D2RING), row t sees lo + t <= j < hi (lo = P - 2047, hi = P + R); out (m, l, acc[HD])
-// per (t, head, part). Threads: 8 warps; scores lane = key, warp w = queries 4w..4w+3 (query = t * 4 + head in the group)
-__global__ void __launch_bounds__(256) k_d2_attn(const float* __restrict__ q, const __half* __restrict__ kc, const __half* __restrict__ vc,
-                                                 int lo, int hi, int R, float* __restrict__ part, int nparts) {
-    __shared__ __align__(16) float qs[DBLK * 4][HD];   // 16 KB
-    __shared__ __align__(16) __half ks[D2KC][HD + 2];   // padded: lane j reads row j, banks apart
-    __shared__ __align__(16) __half vs[D2KC][HD];
-    __shared__ float ps[DBLK * 4][D2KC];
-    const int p = blockIdx.x, g = blockIdx.y, tid = threadIdx.x, w = tid >> 5, l = tid & 31;
-    const int j0 = max(0, lo) + p * D2KC, j1 = min(hi, j0 + D2KC), nq = R * 4;
-    for (int i = tid; i < nq * HD; i += 256) {   // q row t, head g * 4 + h: q[t][g * 4 + h][d]
-        const int qi = i / HD, dd = i % HD;
-        qs[qi][dd] = q[(size_t) (qi >> 2) * D2QKV + (g * 4 + (qi & 3)) * HD + dd];
-    }
-    for (int i = tid; i < D2KC * HD / 2; i += 256) {
-        const int jj = i / (HD / 2), dd = (i % (HD / 2)) * 2, j = j0 + jj;
-        __half2 kv = __float2half2_rn(0.0f), vv = kv;
-        if (j < j1) {
-            const size_t r = (size_t) (j % D2RING) * (D2KV * HD) + g * HD + dd;
-            kv = *(const __half2*) (kc + r);
-            vv = *(const __half2*) (vc + r);
-        }
-        *(__half2*) &ks[jj][dd] = kv;
-        *(__half2*) &vs[jj][dd] = vv;
+// ---- 30 Dec 2026: the block through the windows' new kernels (k_lw, k_at1, k_silup). What is its own is of k_joinq's kind (mg_xq.cuh): a row's columns in LWP blocks, a column part of
+// the next product each, that meet once. A card has the convolutions' projections of one tap only (half of 2 x 22 MB a layer to read) and gets the other tap's from the other card
+constexpr int D2GB = QK / D2G;   // groups a superblock
+// the input side: tap c of both sides (dp: [D2SEG][R][2 sides][D2NG]) summed and sent as plain floats, the other tap's received: both to d (for the output side); then the convolution
+// of the rows y straight into the product's vectors. Grid (R, LWP) blocks of XQT
+__global__ void __launch_bounds__(XQT) k_d2_convq(const float* __restrict__ y, const float* __restrict__ dp, int R, const float* __restrict__ b, float* __restrict__ d,
+                                                  uint4* __restrict__ send, uint4* __restrict__ recv, unsigned k, int c, LrX P) {
+    constexpr int GP = D2GB * ((NBN + LWP - 1) / LWP);
+    __shared__ __align__(16) float ds[2][GP];   // the input side's taps, this part's groups
+    __shared__ float redm[XQT / 32];
+    const int t = blockIdx.x, kp = blockIdx.y, tid = threadIdx.x, bb = lw_b(NBN, kp), nb = lw_b(NBN, kp + 1) - bb, u0 = bb * 32, nu = nb * 32;
+    const bool on = tid < nu;
+    const int u = u0 + (on ? tid : 0), base = 64 * (u >> 3) + 4 * (u & 7), g0 = bb * D2GB, nw = nb * D2GB / 4;
+    const size_t row = (size_t) t * N;
+    const F8 y0 = f8ld(y + row, base), y1 = f8ld(y + (t ? row - N : row), base), b0 = f8ld(b, base), b1 = f8ld(b + N, base);
+    if (tid < 2 * nw) {
+        const int side = tid >= nw, w = tid - side * nw, g = g0 + 4 * w;
+        const float* const p = dp + (size_t) t * 2 * D2NG + side * D2NG + g;
+        float4 a[D2SEG];
+#pragma unroll
+        for (int s = 0; s < D2SEG; ++s) a[s] = __ldg((const float4*) (p + (size_t) s * R * 2 * D2NG));
+#pragma unroll
+        for (int s = 1; s < D2SEG; ++s) a[0] = f4add(a[0], a[s]);
+        const size_t slot = (size_t) (k % XSLOTS) * WMAXB * XQN + (size_t) t * XQN + kp * 64 + tid;
+        st128(send + slot, make_uint4(__float_as_uint(a[0].x), __float_as_uint(a[0].y), __float_as_uint(a[0].z), __float_as_uint(a[0].w)));
+        float* const o = d + (size_t) t * D2DYN + side * 2 * D2NG + g;
+        *(float4*) (o + c * D2NG) = a[0];
+        if (!side) *(float4*) &ds[c][4 * w] = a[0];
+        const uint4 r = xq_wait(recv + slot, k);
+        st128(recv + slot, make_uint4(XNIL, XNIL, XNIL, XNIL));
+        const float4 q = make_float4(__uint_as_float(r.x), __uint_as_float(r.y), __uint_as_float(r.z), __uint_as_float(r.w));
+        *(float4*) (o + (1 - c) * D2NG) = q;
+        if (!side) *(float4*) &ds[1 - c][4 * w] = q;
     }
     __syncthreads();
-    const float sc = 1.0f / sqrtf((float) HD);
-    for (int qq = 0; qq < 4; ++qq) {
-        const int qi = w * 4 + qq;
-        if (qi >= nq) break;
-        const int j = j0 + l, t = qi >> 2;
-        float s = -INFINITY;
-        if (j < j1 && j >= lo + t) {
-            float a = 0.0f;
-#pragma unroll 8
-            for (int dd = 0; dd < HD; dd += 2) {
-                const float2 kf = __half22float2(*(const __half2*) &ks[l][dd]);
-                a += qs[qi][dd] * kf.x + qs[qi][dd + 1] * kf.y;
-            }
-            s = a * sc;
-        }
-        const float m = warp_max(s);
-        const float e = m == -INFINITY ? 0.0f : expf(s - m);
-        const float sum = warp_sum(e);
-        ps[qi][l] = e;
-        float* o = part + (((size_t) t * D2H + g * 4 + (qi & 3)) * nparts + p) * (HD + 2);
-        if (l == 0) { o[0] = m; o[1] = sum; }
+    float v[8], v1[8], w0[8], w1[8], mx = 0.f;
+    f8_to(y0, v), f8_to(y1, v1), f8_to(b0, w0), f8_to(b1, w1);
+    const int gl = base / D2G - g0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int g = gl + (i >> 2) * (32 / D2G);
+        v[i] *= w0[i] + ds[0][g];
+        if (t > 0) v[i] += (w1[i] + ds[1][g]) * v1[i];
+        mx = fmaxf(mx, fabsf(v[i]));
     }
-    __syncwarp();
-    for (int qq = 0; qq < 4; ++qq) {
-        const int qi = w * 4 + qq;
-        if (qi >= nq) break;
-        const int t = qi >> 2;
-        float a0 = 0, a1 = 0, a2 = 0, a3 = 0;
-        for (int jj = 0; jj < D2KC; ++jj) {
-            const float pj = ps[qi][jj];
-            const uint2 vw = *(const uint2*) &vs[jj][l * 4];   // 8 bytes a lane: no bank conflict
-            const float2 v01 = __half22float2(*(const __half2*) &vw.x), v23 = __half22float2(*(const __half2*) &vw.y);
-            a0 += pj * v01.x; a1 += pj * v01.y; a2 += pj * v23.x; a3 += pj * v23.y;
+    lr_part(P, t, NBN, kp, u, on, v, block_max1(on ? mx : 0.f, redm));
+}
+// a token's LWP blocks meet: the sum of their a (meet, n: as k_joinq)
+__device__ __forceinline__ float d2_meet(float a, uint4* meet, unsigned n, int t, int kp, unsigned k, float* red) {
+    const int tid = threadIdx.x;
+    if (t == 0 && tid < WMAXB) st128(meet + (((n + 1) & 1) * WMAXB + tid) * LWP + kp, make_uint4(XNIL, XNIL, XNIL, XNIL));
+    a = block_sum(a, red);
+    uint4* const mt = meet + ((n & 1) * WMAXB + t) * LWP;
+    const uint32_t w = __float_as_uint(a);
+    if (tid == 0) st128(mt + kp, make_uint4(w, w, w, w));
+    float b[LWP];
+#pragma unroll
+    for (int i = 0; i < LWP; ++i) b[i] = __uint_as_float(xq_wait(mt + i, k).x);
+#pragma unroll
+    for (int i = 1; i < LWP; ++i) b[0] += b[i];
+    return b[0];
+}
+// the end of a sublayer: each card convolves its own partial (the convolution is linear), then the exchange of k_joinq; x += the sum, xn = rms(x) wn (f32, for the next projections).
+// Grid (R, LWP) blocks of XQT
+template <int NSEG>
+__global__ void __launch_bounds__(XQT) k_d2_joinq(const float* __restrict__ part, size_t ss, uint4* __restrict__ send, uint4* __restrict__ recv, unsigned k, const float* __restrict__ d,
+                                                  const float* __restrict__ b, float* __restrict__ x, const float* __restrict__ wn, float* __restrict__ xn, uint4* __restrict__ meet, unsigned n) {
+    __shared__ float red[32];
+    const int t = blockIdx.x, kp = blockIdx.y, tid = threadIdx.x, u0 = lw_b(NBN, kp) * 32, nu = lw_b(NBN, kp + 1) * 32 - u0;
+    const bool on = tid < nu;
+    const int u = u0 + (on ? tid : 0), base = 64 * (u >> 3) + 4 * (u & 7), g = base / D2G;
+    const size_t row = (size_t) t * N, slot = (size_t) (k % XSLOTS) * WMAXB * XQN + (size_t) t * XQN + u;
+    F8 p[NSEG], q[NSEG];
+#pragma unroll
+    for (int s = 0; s < NSEG; ++s) p[s] = f8ld(part + (size_t) s * ss + row, base);
+    if (t > 0)
+#pragma unroll
+        for (int s = 0; s < NSEG; ++s) q[s] = f8ld(part + (size_t) s * ss + row - N, base);
+    const F8 x0 = F8{*(const float4*) (x + row + base), *(const float4*) (x + row + base + 32)}, b0 = f8ld(b, base), b1 = f8ld(b + N, base), ww = f8ld(wn, base);
+    const float* const dt = d + (size_t) t * D2DYN + 2 * D2NG + g;
+    const float d0[2] = {__ldg(dt), __ldg(dt + 32 / D2G)}, d1[2] = {__ldg(dt + D2NG), __ldg(dt + D2NG + 32 / D2G)};
+#pragma unroll
+    for (int s = 1; s < NSEG; ++s) p[0].lo = f4add(p[0].lo, p[s].lo), p[0].hi = f4add(p[0].hi, p[s].hi);
+    if (t > 0)
+#pragma unroll
+        for (int s = 1; s < NSEG; ++s) q[0].lo = f4add(q[0].lo, q[s].lo), q[0].hi = f4add(q[0].hi, q[s].hi);
+    float v[8], v1[8], w0[8], w1[8], xx[8], wq[8], o[8], sq = 0.f;
+    f8_to(p[0], v), f8_to(b0, w0), f8_to(b1, w1), f8_to(x0, xx), f8_to(ww, wq);
+    if (t > 0) f8_to(q[0], v1);
+    if (on) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            v[i] *= w0[i] + d0[i >> 2];
+            if (t > 0) v[i] += (w1[i] + d1[i >> 2]) * v1[i];
         }
-        float* o = part + (((size_t) t * D2H + g * 4 + (qi & 3)) * nparts + p) * (HD + 2) + 2 + l * 4;
-        o[0] = a0; o[1] = a1; o[2] = a2; o[3] = a3;
+        st128(send + slot, xq_pack(v));
+        xq_unpack(xq_wait(recv + slot, k), o);
+        st128(recv + slot, make_uint4(XNIL, XNIL, XNIL, XNIL));
+#pragma unroll
+        for (int i = 0; i < 8; ++i) xx[i] += v[i] + o[i], sq = fmaf(xx[i], xx[i], sq);
+    }
+    const float sc = rsqrtf(d2_meet(sq, meet, n, t, kp, k, red) / N + EPS);
+    if (on) {
+        *(float4*) (x + row + base) = make_float4(xx[0], xx[1], xx[2], xx[3]);
+        *(float4*) (x + row + base + 32) = make_float4(xx[4], xx[5], xx[6], xx[7]);
+        *(float4*) (xn + row + base) = make_float4(xx[0] * sc * wq[0], xx[1] * sc * wq[1], xx[2] * sc * wq[2], xx[3] * sc * wq[3]);
+        *(float4*) (xn + row + base + 32) = make_float4(xx[4] * sc * wq[4], xx[5] * sc * wq[5], xx[6] * sc * wq[6], xx[7] * sc * wq[7]);
     }
 }
-__global__ void __launch_bounds__(128) k_d2_comb(const float* part, int nparts, float* out) {   // out [R][D2H][HD]
-    const int t = blockIdx.y, h = blockIdx.x;
-    const float* p = part + ((size_t) t * D2H + h) * nparts * (HD + 2);
-    float M = -INFINITY;
-    for (int i = 0; i < nparts; ++i) M = fmaxf(M, p[(size_t) i * (HD + 2)]);
-    float L = 0.0f, acc = 0.0f;
-    for (int i = 0; i < nparts; ++i) {
-        const float* pi = p + (size_t) i * (HD + 2);
-        if (pi[1] == 0.0f) continue;
-        const float f = expf(pi[0] - M);
-        L += pi[1] * f;
-        acc += pi[2 + threadIdx.x] * f;
+// fc's halves (h: [NSEG][T][N / 2], card c has the rows c N / 2 ..) to both cards; the vector rms(x) wn of the K / V rows into P. Two of a token's LWP blocks are this card's own
+static_assert(LWP == 4 && lw_b(NBN, 2) * QK == N / 2, "k_d2_fcq: a column part lies in one card's half");
+template <int NSEG>
+__global__ void __launch_bounds__(XQT) k_d2_fcq(const float* __restrict__ h, size_t ss, uint4* __restrict__ send, uint4* __restrict__ recv, unsigned k, int c, const float* __restrict__ wn,
+                                                LrX P, uint4* __restrict__ meet, unsigned n) {
+    __shared__ float red[32], redm[XQT / 32];
+    const int t = blockIdx.x, kp = blockIdx.y, tid = threadIdx.x, u0 = lw_b(NBN, kp) * 32, nu = lw_b(NBN, kp + 1) * 32 - u0;
+    const bool on = tid < nu, mine = (kp >> 1) == c;
+    const int u = u0 + (on ? tid : 0), base = 64 * (u >> 3) + 4 * (u & 7);
+    const size_t slot = (size_t) (k % XSLOTS) * WMAXB * XQN + (size_t) t * XQN + u;
+    const F8 ww = f8ld(wn, base);
+    float v[8], wq[8], sq = 0.f, mx = 0.f;
+    f8_to(ww, wq);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] = 0.f;
+    if (on) {
+        if (mine) {
+            F8 p[NSEG];
+            const float* const r = h + (size_t) t * (N / 2);
+#pragma unroll
+            for (int s = 0; s < NSEG; ++s) p[s] = f8ld(r + (size_t) s * ss, base - c * (N / 2));
+#pragma unroll
+            for (int s = 1; s < NSEG; ++s) p[0].lo = f4add(p[0].lo, p[s].lo), p[0].hi = f4add(p[0].hi, p[s].hi);
+            f8_to(p[0], v);
+            st128(send + slot, xq_pack(v));
+        } else {
+            xq_unpack(xq_wait(recv + slot, k), v);
+            st128(recv + slot, make_uint4(XNIL, XNIL, XNIL, XNIL));
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) sq = fmaf(v[i], v[i], sq);
     }
-    out[((size_t) t * D2H + h) * HD + threadIdx.x] = acc / L;
+    const float sc = rsqrtf(d2_meet(sq, meet, n, t, kp, k, red) / N + EPS);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] *= sc * wq[i], mx = fmaxf(mx, fabsf(v[i]));
+    lr_part(P, t, NBN, kp, u, on, v, block_max1(on ? mx : 0.f, redm));
 }
 
 // a top-16 (values descending, ties: the smaller id first) of the entries [p * span, min(n, (p + 1) * span)) of row r (r = blockIdx.x,
@@ -366,9 +438,11 @@ __global__ void __launch_bounds__(128) k_d2_comb(const float* part, int nparts, 
 // entry's index + id0, or ids_in[] at the same place. Out: [rows][gridDim.y][16]. Two passes make a row's top-16 (D2TS parts, then
 // the D2TS x 16 kept): ~30 us for 7 rows of 100k instead of 1.2 ms with one block a row (27. 11.)
 constexpr int D2TS = 32;
+// NP: the values come in NP column parts ss floats apart; the host can merge the first pass's lists itself (merge16, mg_draft.cuh)
 __device__ __forceinline__ bool d2_better(float a, int ia, float b, int ib) { return a > b || (a == b && ia < ib); }
+template <int NP = 1>
 __global__ void __launch_bounds__(128) k_d2_top16(const float* __restrict__ v, const int* __restrict__ ids_in, int ldv, int n, int span, int id0,
-                                                  float* __restrict__ ov, int* __restrict__ oi) {
+                                                  float* __restrict__ ov, int* __restrict__ oi, size_t ss = 0) {
     __shared__ float sv[128 * D2K];
     __shared__ int si[128 * D2K];
     __shared__ float rv[4];
@@ -382,7 +456,9 @@ __global__ void __launch_bounds__(128) k_d2_top16(const float* __restrict__ v, c
 #pragma unroll
     for (int k = 0; k < D2K; ++k) { tv[k] = -INFINITY; ti[k] = 0x7fffffff; }
     for (int i = e0 + tid; i < e1; i += 128) {
-        const float a = x[i];
+        float a = x[i];
+#pragma unroll
+        for (int s = 1; s < NP; ++s) a += x[(size_t) s * ss + i];
         const int id = xi ? xi[i] : i + id0;
         if (id >= 0 && d2_better(a, id, tv[D2K - 1], ti[D2K - 1])) {   // an unrolled swap chain: the list stays in registers
             float ca = a;

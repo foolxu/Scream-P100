@@ -46,7 +46,8 @@ steps() {
   fi
   nvcc $F -c -o "$W/gguf_min.o" "$D/src/gguf_min.cpp"
   nvcc $F -c -o "$W/q4e_serve.o" "$D/src/q4e_serve.cpp"
-  nvcc -arch="$ARCH" -ccbin "$CXX" -o "$OUT.new" "$W/m5n.o" "$W/gguf_min.o" "$W/q4e_serve.o" -lcublas
+  "$CXX" -O3 -std=c++17 -Wall -c -o "$W/m5n_cpu.o" "$D/src/m5n_cpu.cpp"   # (M5N_CPU: the file asks for AVX-512 itself, and the engine looks at the processor before it uses it)
+  nvcc -arch="$ARCH" -ccbin "$CXX" -o "$OUT.new" "$W/m5n.o" "$W/gguf_min.o" "$W/q4e_serve.o" "$W/m5n_cpu.o" -lcublas
 }
 rm -f "$OUT.new"
 (renice -n 5 $BASHPID > /dev/null; steps > "$OUT.log" 2>&1) &

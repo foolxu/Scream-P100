@@ -618,7 +618,7 @@ the P100's kernels and bits.
 | `Q4E_PARK_CHECK` | 0 | (30 Dec, a test) 1: every parked piece is summed when it is parked and when it comes back; differences are counted in the log |
 | `Q4E_PARK_THREADS` | 8, or half the machine's | (30 Dec) threads a card for the copies in RAM |
 | `Q4E_PAGEABLE_CCACHE=1` | off | the park pool (`--conversation-cache-mib` / `Q4E_PARK_MIB`, the conversation cache) is ordinary pageable host memory, committed as conversations are parked and swappable, instead of CUDA's page-locked allocation; CUDA copies through it take the pageable staging path. For a machine short of RAM. On our cards (29 Dec 2026) parking a 27k-token conversation (435 MB a card) takes 1.4 s where the pool's memory is used for the first time and 0.14-0.17 s after that; page-locked 0.12 s |
-| `Q4E_TABLES_RAM` | 1 | PLE's table (~11 GB) copied into the engine's own RAM at load; 0: read from the model file's mapping |
+| `Q4E_TABLES_RAM` | 1 | PLE's table (~11 GB) copied into the engine's own RAM at load; 0: read from the model file's mapping, a row at a time without read-ahead, all rows of a window or a chunk asked for at once (30 Dec: a Q8_0 table of 21.8 GB on a SATA SSD, 48 GB of RAM: new text 39-89 -> 169-293 tok/s, a first read of 38.8k tokens ~390 -> ~1,410) |
 | `Q4E_TABLES_PIN` | 0 (M40: 1) | 1: that copy is page-locked, so the kernel cannot swap it out when RAM runs short ([below](#parked-conversations)); the same bits |
 | `Q4E_PARK_MIN` | 256 | shorter conversations are not parked |
 | `Q4E_PARK_PROMPT_MAX` | no limit (32768 before 30 Dec) | prompts of up to this many positions are parked as read |
@@ -640,6 +640,7 @@ the P100's kernels and bits.
 | `Q4E_CKP_EVERY` | 65536 | positions between host checkpoints of a read |
 | `Q4E_PF_CHUNK` | by free memory | the read's chunk (4096 / 3072 / 2048; 2048 with `--batch` above 1) |
 | `Q4E_PF_DP4A` | 0 (off) | 1: the sm_61 build's 32-token prompt products (Dense8, HcUp, MoeGU, MoeDown) on int8 activations (q8 per 32) and native DP4A, **lossy** against the f32 path; 2: only MoeGU/MoeDown, Dense8/HcUp stay f32. Read 8192 in 4096-chunks: 865 → 1185 tok/s (`=1`) or 951 (`=2`); `=1` gives KL median 2.7e-2 against the windows on four short prompts, `=2` 2.2e-2; 16 greedy tokens identical to f32 chunks on all 9 long/short test prompts (`=1`). Only the sm_61 build has it |
+| `Q4E_PF_XHALF` | 0 (off) | for cards on a narrow link (x4, x8, Gen2), with `Q4E_PF_HCSPLIT`: the read's exchanges in f16. 1: the partial sums (3/4 of the bytes over the link); 2: the mixed rows too (half of them), the faster one. **Not the same bits** ([below](#cards-on-a-narrow-link-the-reads-exchange-in-f16-30-dec-2026)) |
 | `Q4E_DRAFT_MIN_P` | 0.6 | the MTP draft gate |
 | `Q4E_XCHG=host` | P2P (checked) | exchanges through pinned host memory (for cards without P2P, e.g. passed through to a VM). Since 11 Dec (#49) the chunked read's copies between the cards take the host path too, and since 13 Dec the MTP layer stays folded into the window there too (the fold's argmax rows go through mapped host memory): the same bits. `Q4E_XCHG=p2p`: card to card even where the check finds it slower than host memory |
 | `Q4E_P2P_PROBE=0` | probe | skips both P2P checks: the child process's (below) and the in-process test (#49), where with peer access reported 1 MiB goes each way by copy and by a kernel's stores, and on a mismatch (an IOMMU translating DMA without `iommu=pt` delivers zeros with no CUDA error) the engine exchanges through host memory and says so in the log |
@@ -828,6 +829,47 @@ same exact read: mean KL 0.046, before 0.082. Chunks of 2048 and 4096 give the s
 Writing runs the same code as before. The 12 fresh test replies average 153.0 tok/s (before 155.6): some are worded differently after
 the new read, and one that wrote at 184 is now another text at 163. Sampled replies went from 140.4 to 143.6.
 
+### Cards on a narrow link: the read's exchange in f16 (30 Dec 2026)
+
+Reading, the cards trade rows twice a layer: with `Q4E_PF_HCSPLIT=1` half a chunk's partial sums and half its mixed rows each
+time, in f32. That is 16 KB a token and layer each way, 0.65 MB a token over the 40 layers: 20 GB for a 31k prompt. Two x16 links
+carry it beside the work. On a board where one card has x4 (3 GB/s), card 0 waits for it 30 % of that read (6.0 of 20.6 s,
+`Q4E_PF_TIMING=1`, "combine (waits)").
+
+`Q4E_PF_XHALF=2` (opt-in) sends f16 instead:
+
+- **The partial sums** are rounded on the card that made them, held inside f16's range, and added in f32 to the receiver's own
+  part, which stays exact.
+- **The mixed rows** cross as the f16 copy the mixer makes anyway. Both cards then go on from that copy made f32 again, their own
+  rows too, so that they route and select alike.
+- No extra memory: a card's place for the other card's rows is free while they cross. `=1` sends only the partial sums in f16.
+- Short chunks (under 128 tokens), the layers up to the last PLE layer, the residual at a chunk's end and QSA's lists cross as before.
+
+Measured on two P100 (PCIe 3.0, one x16, one x4 behind the chipset; P2P works; 200 W; i7-6700K, 48 GB of RAM), UD-Q4_K_XL, chunks of 4096, one
+binary, tok/s:
+
+| Prompt | without | `Q4E_PF_XHALF=2` | |
+|---|---:|---:|---:|
+| 30,832 tokens, the first long read after loading | 1,475-1,477 | **1,844-1,849** | +25 % |
+| 30,607 tokens | 1,484-1,489 | **1,858-1,864** | +25 % |
+| 26,801 tokens | 1,489-1,496 | **1,870-1,871** | +25 % |
+| 113,595 tokens | 1,446 | **1,813** | +25 % |
+| 24 texts of 3k-9k tokens, standalone, everything on the cards | 1,638 | **2,049** | +25 % |
+
+The first four rows through the server, three slots (262k + 2 x 128k), `Q4E_TABLES_PIN=1`, a fresh engine each, off on on off. `=1` gives less: +3 % on the 24 texts, +10 % on
+the 30k reads.
+
+**Not the same bits**, but as near to the exact read in windows (`Q4E_PF=0`) as the read without it:
+
+| against the exact read | without | `Q4E_PF_XHALF=2` |
+|---|---:|---:|
+| 64 pieces of 700 tokens, first-token KL: median / mean | 0.0017 / 0.0114 | 0.0013 / 0.0094 |
+| the same most likely token | 62 of 64 | 61 of 64 |
+| 12 texts of 3k-9k tokens (docs, Go, Python, Svelte): median / mean | 0.0025 / 0.0041 | 0.0024 / 0.0043 |
+| 40 codes hidden in a 113.6k document, found (greedy, no thinking) | 33 | 35 |
+
+Off, the logits of 24 texts are `main`'s to the bit. On two x16 links it has not been measured; there the read hardly waits, so expect little.
+
 ## Parked conversations
 
 > **Since 30 Dec 2026** the pool is made of pieces that the forms of one conversation share ([below](#shared-pieces-30-dec-2026)). What
@@ -990,6 +1032,11 @@ exercises with unit tests, two rounds, temperature 0.2.
 | llama.cpp b12974, MTP | 53.0 | 6.4 | 912 | 20/24 |
 | Strata 0.2.29, MTP | 81.6 | 4.7 | 1,212 | 21/24 |
 | **q4e, `ARCH=sm_61`, MTP 3** | **121.8** | **3.2** | 840 | 20/24 |
+
+**404 Engine's writing kernels** (30 Dec 2026): `Q4E_ON=joint,kdense,khead,leap,moetg,rt1`. `joint`'s 56 blocks wait for each other and GP102 has
+30 SMs, so this build puts two of them on an SM (`__launch_bounds__(608, 2)`, 48 registers a thread). Inside the engine, 300 tokens, the same bits:
+story 135.5 → 153.7 tokens/s, Italian 123.0 → 138.7, code 159.0 → 185.2. `gdns` is slower with two blocks an SM and stays off.
+Outside the `#ifdef` this adds one condition on the number of SMs, which 56 SMs always pass; the P100's kernels are the ones from before.
 
 Limits: no pictures (the 24 GB cards below do take them); prompts read slower than llama.cpp (1,150 tokens/s) and Strata (1,212) on the same cards; Titan Xp
 only (a GTX 1080 Ti's 11 GB will most likely not fit); 64k of context (K/V past 6,144 positions in host memory; 128k does not

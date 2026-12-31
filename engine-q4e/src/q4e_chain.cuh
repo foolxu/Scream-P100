@@ -19,6 +19,13 @@ static_assert(N == 2048 && HC == 4 && LR == 256 && TMAX == 16, "q4e_chain.cuh: i
 // What a block may take on a GP100: 48 KB of its SM's 64 KB of shared memory (engine/src/p5000_rows.cuh, docs/SWITCHES.md), so x of 5 tokens and little else; and at 19 or 20 warps
 // 96 registers a thread: an SM is two halves of 32,768 registers given out 8 at a time, and 10 of the warps share one half (cuda_occupancy.h)
 constexpr size_t BLK_SM = 48 * 1024;
+// Titan Xp (GP102, 30 SMs of 128 cores, 256 KB of registers and 96 KB of shared memory each): the 56 blocks that wait for each other are all on the card with two of them an SM,
+// if a thread takes no more than half of what it may take on a GP100 (ptxas: 48 registers at 19 warps)
+#ifdef Q4E_TITAN
+#define Q4E_BOUND2(NT) __launch_bounds__(NT, 2)
+#else
+#define Q4E_BOUND2(NT) __launch_bounds__(NT)
+#endif
 
 // The bits: ptxas may fuse a product with the sum it goes into, or not, and the rounding differs. Every such place is written out here as the stock kernel was compiled
 // (read off results/q4e-base.sass): fmaf where it fused, __fmul_rn / __fadd_rn where it did not.
@@ -346,7 +353,7 @@ __device__ __forceinline__ void joint_run(float* res, const float* nw, float* sq
     }
 }
 template <int TT, int LA = 0, int LB = 3, bool SENT = false, int DC = -1>
-__global__ void __launch_bounds__(JW * 32) k_w_joint(float* res, const float* nw, float* sqp, float eps, const int8_t* diq, const __half* did, int M, float* lip, float* li,
+__global__ void Q4E_BOUND2(JW * 32) k_w_joint(float* res, const float* nw, float* sqp, float eps, const int8_t* diq, const __half* did, int M, float* lip, float* li,
                                                      const int8_t* upq, const __half* upd, float* mixed, const float* part, float* xout, unsigned* xin, int c, unsigned* jb) {
     joint_run<TT, LA, LB, SENT, DC, NextNone>(res, nw, sqp, eps, diq, did, M, lip, li, upq, upd, mixed, part, xout, xin, c, jb, NextNone::Args{});
 }

@@ -40,6 +40,8 @@ node and bridge) asks: /health (loaded: false while the engine loads), /props, /
   xhigh / max -> xhigh; none given: MG_EFFORT (high; the template's own default is xhigh).
 - Date: chat_template_kwargs.current_date, else MG_CURRENT_DATE (YYYY-MM-DD) for the whole server; none given: the template's
   strftime_now (today's local date, re-stamped on every render).
+- MG_DATES=1: one date per conversation and a time on each new user turn, fixed the first time the server sees them, so midnight
+  changes no prompt and its K/V stays good (Dates, #112). Off: the same prompt bytes as before.
 - Sampling: the request's temperature, top_p, top_k, min_p, penalties and seed; none given: the GGUF's (temperature 1.0, top_p 0.95,
   top_k 64; MG_TEMP, MG_TOP_P, MG_TOP_K).
 - One generation at a time; the others wait (SSE comments while they do). A client that leaves stops its generation.
@@ -91,6 +93,136 @@ sub('return EFFORT.get(str(v).lower(), EFFORT_DEFAULT) if v is not None else EFF
     'return EFFORT.get(str(v).lower(), EFFORT_DEFAULT) if v is not None else EFFORT.get(EFFORT_DEFAULT, "high")\n\n\n'
     'def date_of(body):\n    v = (body.get("chat_template_kwargs") or {}).get("current_date")\n'
     '    return v if isinstance(v, str) and v.strip() else None')
+# MG_DATES (29 Dec 2026, #112): one date per conversation and a time on each new user turn (Dates, dated)
+DATES_CODE = r'''STAMP_RE = re.compile(r"\[(Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d{4}-\d{2}-\d{2} \d{2}:\d{2}[^\]\n]*\]")
+
+
+class Dates:
+    """MG_DATES=1 (29 Dec 2026, #112): one date per conversation and a time on each new user turn. The template's "Current date:" line
+    sits at the top of the prompt; stamped from the clock on every render, it changes at local midnight, and the first request of the
+    new day reads the whole conversation again. With MG_DATES=1 the server fixes what a prompt says about time the first time it sees it:
+    - current_date: the day of a conversation's first request (keyed by a hash of its history up to its first user message), for good.
+      chat_template_kwargs.current_date or MG_CURRENT_DATE still wins.
+    - the user message a request ends with gets the time it arrived, which the template's own render_timestamp / timestamp print as
+      "[Tue 2026-12-29 09:15 MST] ", and keeps it on every later request: a stamp on each user turn, Meta's format, so the latest turn
+      tells the model the date and time. It counts as arriving now unless the same request came within KEEP (an hour: a retry, a
+      regenerate), so a new conversation that opens with an older one's words (an agent's or a cron job's daily prompt, "hello") gets
+      today, and the older one keeps its bytes: each entry also holds the stamp of the user turn before it and the conversation's date,
+      and a turn with another one behind it takes its stamp from that one's entry, which belongs to its own conversation only. A user message the server did not see arrive (history from before) gets none, so a
+      conversation first seen with history keeps the prompt it had (today's date, as strftime_now gave it); one the client stamped (its
+      own timestamp, or text that starts with such a stamp) is left as it is.
+    - MG_DATES_FILE (default ~/.cache/mg_server/dates.json): history hashes and what they render, no message text; entries unused for
+      90 days are dropped. A file that does not read is moved aside (.corrupt-TIME), loudly, and a new one is started.
+    TZ sets local time (a POSIX rule such as MST7MDT,M3.2.0,M11.1.0 needs no tzdata). Off (default): the prompt is the same bytes."""
+
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+        self.d = {}   # history hash -> [its turn's stamp, last used, first seen, the stamp of the user turn before it, the conversation's date]
+        if os.path.exists(path):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    d = json.load(f)
+                if not isinstance(d, dict):
+                    raise ValueError("not a mapping")
+                old = time.time() - 90 * 86400
+                self.d = {k: v for k, v in d.items() if isinstance(v, list) and len(v) == 5 and isinstance(v[0], str) and v[1] >= old}
+            except (OSError, ValueError, TypeError) as ex:
+                aside = f"{path}.corrupt-{time.strftime('%Y%m%d-%H%M%S')}"
+                os.replace(path, aside)
+                print(f"mg_server: MG_DATES: {path} does not read ({ex}): moved to {aside}; the conversations it dated will be read again",
+                      file=sys.stderr, flush=True)
+        else:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+
+    @staticmethod
+    def _canon(m):   # a message as the prompt sees it (a picture by a hash of its part)
+        def part(x):
+            if isinstance(x, dict) and x.get("type") in ("image_url", "image", "input_image"):
+                return {"img": hashlib.sha256(json.dumps(x, sort_keys=True).encode()).hexdigest()}
+            return x
+        c = m.get("content")
+        c = [part(x) for x in c] if isinstance(c, list) else c
+        return json.dumps([m.get("role"), c, m.get("tool_calls"), m.get("tool_call_id"), m.get("name")], sort_keys=True, ensure_ascii=False)
+
+    @staticmethod
+    def _stamped(m):   # the client stamped it: its own timestamp, or text that starts with a stamp
+        if m.get("render_timestamp") and m.get("timestamp"):
+            return True
+        c, t = m.get("content"), ""
+        if isinstance(c, str):
+            t = c
+        elif isinstance(c, list):
+            t = next((x.get("text") or "" for x in c if isinstance(x, dict) and x.get("type") == "text"), "")
+        return bool(STAMP_RE.match(t.lstrip()))
+
+    KEEP = 3600   # s: the same request again within this time (a retry, "regenerate") keeps its stamp
+
+    def apply(self, messages, record=True):
+        """-> (the messages, each new user turn with the time it arrived; the conversation's date, None without a user message)"""
+        msgs = list(messages or [])
+        turns, h = [], hashlib.sha256()   # the user turns: (index, the key of the history up to it)
+        for i, m in enumerate(msgs):
+            if isinstance(m, dict):
+                h.update(self._canon(m).encode() + b"\0")
+                if m.get("role") == "user":
+                    turns.append((i, h.hexdigest()[:32]))
+        if not turns:
+            return msgs, None
+        now, stamps = time.time(), [None] * len(turns)
+        with self.lock:
+            # a turn with another one behind it takes its stamp from that one's entry: its own may have been renewed since by another
+            # conversation that begins with the same words
+            old = [self.d.get(k) for _, k in turns]
+            if old[-1] and turns[-1][0] == len(msgs) - 1 and now - old[-1][2] > self.KEEP:
+                old[-1] = None   # it arrives now, not when somebody first wrote the same
+            date = next((e[4] for e in reversed(old) if e), None) or time.strftime("%Y-%m-%d")
+            for t, (i, k) in enumerate(turns):
+                nxt = old[t + 1] if t + 1 < len(turns) else None
+                if self._stamped(msgs[i]):
+                    stamps[t] = ""
+                elif nxt:
+                    stamps[t] = nxt[3]
+                elif old[t]:
+                    stamps[t] = old[t][0]
+                else:
+                    stamps[t] = time.strftime("%a %Y-%m-%d %H:%M %Z").strip() if i == len(msgs) - 1 else ""
+            for t, (i, k) in enumerate(turns):
+                if record and (t == len(turns) - 1 or k not in self.d or self.d[k][0] == stamps[t]):
+                    self.d[k] = [stamps[t], now, old[t][2] if old[t] else now, stamps[t - 1] if t else "", date]
+                if stamps[t]:
+                    msgs[i] = dict(msgs[i], render_timestamp=True, timestamp=stamps[t])
+            if record:
+                self._write()
+        return msgs, date
+
+    def _write(self):
+        tmp = self.path + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.d, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.path)
+        except OSError as ex:
+            print(f"mg_server: MG_DATES: writing {self.path} failed ({ex})", file=sys.stderr, flush=True)
+
+
+DATES = None   # MG_DATES=1: a Dates, made at start
+
+
+def dated(body, record=True):
+    """A request's messages and date. MG_DATES off: as they come, with chat_template_kwargs.current_date (render() falls back to
+    MG_CURRENT_DATE, then the template's strftime_now). On: the client's date, else MG_CURRENT_DATE, else the conversation's (Dates)."""
+    if DATES is None:
+        return body.get("messages") or [], date_of(body)
+    msgs, conv = DATES.apply(body.get("messages") or [], record)
+    d = date_of(body)
+    if d is None and CURRENT_DATE_DEFAULT:
+        d = CURRENT_DATE_DEFAULT
+    return msgs, (d if d is not None else conv)
+'''
+sub('    return v if isinstance(v, str) and v.strip() else None\n', '    return v if isinstance(v, str) and v.strip() else None\n\n\n' + DATES_CODE)
 # tool calls' arguments as mappings (the template refuses strings)
 sub('''                calls.append({"id": tc.get("id") or f"call_{i}", "type": "function",
                               "function": {"name": fn.get("name") or "", "arguments": fn.get("arguments") or {}}})''',
@@ -326,6 +458,12 @@ sub('''ids, emb, keys = prompt_ids(render(msgs, tools, effort_of(body)), pics)''
 sub('''            pp = Parts()''', '''            pp = Parts(tools)''')
 sub('''render(body.get("messages") or [], body.get("tools"), effort_of(body), "<s>")''',
     '''render(body.get("messages") or [], body.get("tools"), effort_of(body), "<|begin_of_text|>", body.get("response_format"), date_of(body))''')
+sub('            msgs, pics = take_images(body.get("messages") or [])\n            ids, emb, keys = prompt_ids(render(msgs, tools, effort_of(body), "", body.get("response_format"), date_of(body)), pics)',
+    '            dmsgs, date = dated(body)\n            msgs, pics = take_images(dmsgs)\n            ids, emb, keys = prompt_ids(render(msgs, tools, effort_of(body), "", body.get("response_format"), date), pics)')
+sub('                return self._send(200, {"prompt": render(body.get("messages") or [], body.get("tools"), effort_of(body), "<|begin_of_text|>", body.get("response_format"), date_of(body))})',
+    '                dmsgs, date = dated(body, False)   # (MG_DATES: what the request would render, nothing recorded)\n                return self._send(200, {"prompt": render(dmsgs, body.get("tools"), effort_of(body), "<|begin_of_text|>", body.get("response_format"), date)})')
+sub('    ENGINE = Engine()\n',
+    '    if os.environ.get("MG_DATES", "").lower() in ("1", "true", "yes", "on"):\n        DATES = Dates(os.environ.get("MG_DATES_FILE") or os.path.join(os.path.expanduser("~"), ".cache", "mg_server", "dates.json"))\n        print(f"mg_server: MG_DATES: one date per conversation and a time on each new user turn, kept in {DATES.path} ({len(DATES.d)} entries)",\n              file=sys.stderr, flush=True)\n    ENGINE = Engine()\n')
 sub('"build_info": "m5n"', '"build_info": "mg"')
 sub('"owned_by": "m5n"', '"owned_by": "mg"')
 src = src.replace("m5n_server", "mg_server").replace("M5N_", "MG_")

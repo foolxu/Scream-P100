@@ -1844,6 +1844,9 @@ none of them was measured on another machine.
   live only in RAM, so traffic over PCIe is part of the work: missing experts are copied in for each decode window, and a
   long read stages every missing expert of each layer (up to 568 MiB a layer) for each chunk. Expect reading to slow
   down clearly and writing to slow down less (fewer copies per token). Gen2 x16 is like Gen3 x8.
+  Measured on a user's machine (adude00, [#116](https://github.com/Megla123/Scream-P100/issues/116), 30 Dec 2026: i5-11400F, 64 GB, both cards on Gen3 x8, 6.35 GB/s each at once, 250 W;
+  IQ3_S, `--ram 64`): fresh 55.0 tok/s (ours 63.8), edits 57.7 / 64.1 (93.6 / 99.2), a 39k read 921 (807). With `FNX_PREFETCH_WANT=3` and `FNX_PREFETCH_MIN_T=2`, the same
+  answers, the edits go to **64.7 / 70.7**. So on x8 edits lose most, for their windows need the most experts at once.
 - **More RAM** does not make IQ3_S faster; the cards' PCIe links are the limit. With UD-Q4_K_XL, about 128 GB would keep
   its lookup table in RAM, so the first long read after a load would run like the later ones; writing would stay the same. With **64 GB** use the 64 GB mode (see
   "64 GB of RAM"); less than that does not load.

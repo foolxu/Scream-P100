@@ -651,8 +651,13 @@ struct Engine {
             sigemptyset(&m), sigaddset(&m, SIGTERM), sigaddset(&m, SIGINT), sigaddset(&m, SIGHUP);
             int sig = 0;
             sigwait(&m, &sig);
-            quitting = true;
             if (g_crash) sig = g_crash;
+            else if (ending.load()) {   // the serving loop ends by itself, puts its conversations on disk and leaves; what follows is for when it does not
+                std::fprintf(stderr, "ds4: signal %d, the conversations go to disk first\n", sig);
+                ending.load()();
+                for (int i = 0; i < 900 && !g_crash; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            quitting = true;
             const bool got = busy.try_lock_for(std::chrono::seconds(g_crash ? 1 : 20));
             std::fprintf(stderr, "ds4: signal %d, giving the RAM back%s\n", sig, got ? "" : " (work still running)");
             quit_with(128 + sig);
@@ -661,6 +666,7 @@ struct Engine {
     }
     std::timed_mutex busy;               // held while the cards or the loader use the experts' RAM
     std::atomic<bool> quitting{false};
+    std::atomic<void (*)()> ending{nullptr};   // set when there is something to save
     struct Hold {
         Engine& E;
         explicit Hold(Engine& e) : E(e) {

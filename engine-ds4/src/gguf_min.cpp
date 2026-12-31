@@ -136,7 +136,7 @@ void GgufMin::load(const std::string& path, bool meta, bool extra) {
     m.size = (size_t) st.st_size;
     m.base = mmap(nullptr, m.size, PROT_READ, MAP_SHARED, m.fd, 0);
     if (m.base == MAP_FAILED) throw std::runtime_error("gguf_min: cannot map " + path);
-    maps_.push_back(m);
+    maps_.push_back(m), files.push_back(path);
     const uint8_t* base = (const uint8_t*) m.base;
     Rd r{base, base + m.size};
     if (r.get<uint32_t>() != 0x46554747u) throw std::runtime_error("gguf_min: not a GGUF file: " + path);

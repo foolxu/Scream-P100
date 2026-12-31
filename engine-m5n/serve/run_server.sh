@@ -13,12 +13,15 @@ export M5N_READ_POWER="${M5N_READ_POWER-}"
 export M5N_MTP="${M5N_MTP:-1}"
 # ... picked from the 65,536 most common tokens: a draft costs half as much (0: from the whole vocabulary; your own list: tools/mtp_tokens.py)
 export M5N_MTP_TOKENS="${M5N_MTP_TOKENS-$D/serve/mtp_tokens.bin}"
-# ... and as many as pay: what windows of 1 to 4 tokens cost on two P100 at the start, in ms (30 Dec 2026; the server measures the ones it uses, on any card)
-export M5N_WCOST="${M5N_WCOST-8.4,9.9,11.9,14.2}"
+# ... and as many as pay: what windows of 1 to 4 tokens cost on two P100 at the start, in ms (31 Dec 2026; the server measures the ones it uses, on any card)
+export M5N_WCOST="${M5N_WCOST-7.9,8.9,10.9,13.1}"
 # a reply at a temperature shares its noise with its drafts (after 404 Engine), so more of them stand; the same probabilities, a seed gives other words than without it (0: off)
 export Q4E_COUPLE="${Q4E_COUPLE:-1}"
 # drafts from the conversation itself, checked in windows: the same answers, faster where a reply repeats the conversation (0: none)
 export M5N_LOOKUP="${M5N_LOOKUP:-3}"
+# the experts a window misses in VRAM are computed by the processor beside each card while the bus brings others: the same bits, no waiting (README.md, "How it works"). auto: five threads a card
+# where every card has eight cores of its own and they know AVX-512; a number: that many; 0: they all go over PCIe, as before 31 Dec 2026
+export M5N_CPU="${M5N_CPU:-auto}"
 # prompts are read in FP16 with short sums, 1.5x faster than FP32 with no loss we can measure; M5N_PF_HALF=0: in FP32 (README.md, "Reading in FP16 or FP32")
 # auto: FP16 if the engine was built for sm_60, FP32 if not (a GP102 or GP104 runs FP16 at 1/64 of its FP32 rate)
 export M5N_PF_HALF="${M5N_PF_HALF:-auto}"
