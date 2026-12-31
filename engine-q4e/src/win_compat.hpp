@@ -115,6 +115,28 @@ inline std::string exe_path() {
 #define SYS_move_pages 1
 #endif
 
+// 31 Dec 2026: Q4E_TABLES_RAM=0 (q4e.cu) uses sysconf(_SC_PAGESIZE) and madvise(MADV_RANDOM /
+// MADV_WILLNEED) for the file-backed PLE table's page cache. Windows has neither; the real
+// page size comes from GetSystemInfo, and madvise is an optional hint, so -1 (ignored) is safe.
+#ifndef _SC_PAGESIZE
+#define _SC_PAGESIZE 8
+#endif
+#ifndef MADV_NORMAL
+#define MADV_NORMAL 0
+#endif
+#ifndef MADV_RANDOM
+#define MADV_RANDOM 1
+#endif
+#ifndef MADV_SEQUENTIAL
+#define MADV_SEQUENTIAL 2
+#endif
+#ifndef MADV_WILLNEED
+#define MADV_WILLNEED 3
+#endif
+#ifndef MADV_DONTNEED
+#define MADV_DONTNEED 4
+#endif
+
 namespace q4e_win {
 
 inline std::mutex& map_mutex() {
@@ -167,6 +189,22 @@ inline long syscall_impl(long n, ...) {
     return 0;
 }
 
+// Page size for sysconf(_SC_PAGESIZE); only q4e.cu's Q4E_TABLES_RAM=0 path asks for it.
+inline long sysconf_impl(int name) {
+    if (name == _SC_PAGESIZE) {
+        SYSTEM_INFO si{};
+        GetSystemInfo(&si);
+        return (long) si.dwPageSize;
+    }
+    return -1;
+}
+// madvise is only a page-cache hint (MADV_RANDOM / MADV_WILLNEED); Windows has no equivalent,
+// and q4e.cu ignores the return value apart from the log line, so -1 keeps the honest message.
+inline int madvise_impl(void* addr, size_t len, int advice) {
+    (void)addr; (void)len; (void)advice;
+    return -1;
+}
+
 // Absolute path of the running executable. POSIX uses readlink("/proc/self/exe"); Windows uses GetModuleFileNameA.
 inline std::string exe_path() {
     char buf[4096];
@@ -212,6 +250,11 @@ inline int popcount_impl(unsigned int x) {
 #define mmap q4e_win::mmap_impl
 #define munmap q4e_win::munmap_impl
 #define syscall q4e_win::syscall_impl
+#define sysconf q4e_win::sysconf_impl
+#ifdef madvise
+#undef madvise
+#endif
+#define madvise q4e_win::madvise_impl
 #define q4e_exe_path q4e_win::exe_path
 #ifdef getuid
 #undef getuid
