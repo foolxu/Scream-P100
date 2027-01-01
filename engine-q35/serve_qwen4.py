@@ -3,7 +3,7 @@
 serve/server.py) and its pre-tokenizer in the picture encoder (tools/vision/gguf_meta.h).
 
 The server's changes are behind the config's "family": "qwen4" (profile/qwen4-35b-q4_k_xl-768k.template.json sets it); a
-config without it runs as before, so one Strata checkout serves Flash-Next and Qwen4 alike. Eight changes:
+config without it runs as before, so one Strata checkout serves Flash-Next and Qwen4 alike. Eleven changes:
   - the reasoning-effort words: Qwen4's template takes off / low / high (its default) / xhigh. A client's "medium" reads as high,
     "high" as high, "max" as xhigh, "none" turns thinking off (the template's empty <think></think>).
   - transformers' {% generation %} / {% endgeneration %} tags (the assistant-token mask) are dropped before Jinja compiles the
@@ -25,6 +25,12 @@ config without it runs as before, so one Strata checkout serves Flash-Next and Q
   - a tool call written inside the thinking, right behind the text, is the reply's call when the reply ends there (31 Dec;
     Strata #10174, QwenLM/Qwen4 #26: v0.2.9 left it in the reasoning and an agent stood still); an earlier turn's thinking
     sent back as "reasoning" is read like "reasoning_content".
+  - loops ("loop_guard", serve/loops.py, 31 Dec): an agent that runs the same calls again and again with the same results gets a
+    note, and a reply that repeats the same block for long is ended. On for Qwen4; "loop_guard": false turns it off.
+  - the shared start ("auto_pin": true, 31 Dec): the system prompt with its tools, the same at the start of all of a program's
+    conversations, is marked for q4e (pin=N), so a new conversation reads only what follows it.
+  - pictures on the cards ("engine": true and "prep" in the config's "vision", 31 Dec): q4e's own encoder makes a picture's rows
+    (its command VIS); strata-vision on the CPU stays for what the engine cannot take.
 Idempotent: a file that has the change already is left alone. Run by setup.sh --model qwen4_35b.
 """
 import re
@@ -495,5 +501,327 @@ sub(D / "server.py", '''                            continue
                                 and parser.buf != THINK_END         # #537: not after a held </think>, the end
                                 and (stops is None or stops.hit is None) and not cancel.is_set()):
                             # #1053: the model wrote its reasoning and stopped before </think>: the client would get
+''')
+# Loops ("loop_guard", on for "family": "qwen4", false in the config turns it off).  serve/loops.py finds them, a function of the
+# text alone; a conversation and a reply without a loop are served as before, token for token.
+#   - an agent's turn that got the same results from the same calls 3 times in a row (or went round the same 2-5 steps twice) has a
+#     note after those results: what repeats, and to do something else.  When the model repeats the call all the same, it sees
+#     only the first copy and the note from then on.  Both depend on the messages alone, so the conversation's next request has
+#     the same prompt and the engine's cache holds;
+#   - a thinking that writes the same block again and again is closed like one over its budget, and the model answers;
+#   - an answer or a call's arguments that do so for long end the reply ("length"), instead of running to the context's end.
+guard = (Path(__file__).resolve().parent / "serve_extra" / "loops.py").read_text(encoding="utf-8")
+if not (D / "loops.py").is_file() or (D / "loops.py").read_text(encoding="utf-8") != guard:
+    (D / "loops.py").write_text(guard, encoding="utf-8")
+    done += 1
+sv = D / "server.py"
+sub(sv, '''from serve import lifeline  # noqa: E402
+''', '''from serve import lifeline  # noqa: E402
+from serve import loops  # noqa: E402
+''')
+sub(sv, '''REASONING_WRAP_UP = "\\n\\nI have thought about this long enough; time to give my answer.\\n</think>\\n\\n"
+''', '''REASONING_WRAP_UP = "\\n\\nI have thought about this long enough; time to give my answer.\\n</think>\\n\\n"
+LOOP_WRAP_UP = "\\n\\nI am repeating myself. I stop thinking here and go on with what I have.\\n</think>\\n\\n"   # "loop_guard"
+''')
+sub(sv, '''        self.reasoning_loop_recovery = False
+        self.reasoning_budget_configured = False         # the config named reasoning_budget_tokens (0 included): no family default
+''', '''        self.reasoning_loop_recovery = False
+        self.loop_guard = False                          # serve/loops.py: the config's "loop_guard" (Qwen4: on)
+        self.reasoning_budget_configured = False         # the config named reasoning_budget_tokens (0 included): no family default
+''')
+sub(sv, '''    svc.reasoning_loop_recovery = recovery
+    svc.gpu_index = (gpu_list(cfg) or [0])[0]           # the Monitor reads the card the engine runs on (issue #51)
+''', '''    svc.reasoning_loop_recovery = recovery
+    if not isinstance(cfg.get("loop_guard", False), bool):
+        raise SystemExit(f"[strata] config \\"loop_guard\\" must be true or false, not {cfg['loop_guard']!r}")
+    svc.loop_guard = cfg.get("loop_guard", svc.family == "qwen4")
+    svc.gpu_index = (gpu_list(cfg) or [0])[0]           # the Monitor reads the card the engine runs on (issue #51)
+''')
+sub(sv, '''        # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
+        for message in messages:
+            for part in message.get("content", []) if isinstance(message.get("content"), list) else []:
+''', '''        if self.loop_guard and tools:
+            messages, loop = loops.guarded(messages)
+            if loop is not None:
+                print(f"[strata] loop guard: {', '.join(dict.fromkeys(n for n, _ in loop.calls))}: {loop.n} times the same result "
+                      f"({loop.kind}): the model gets a note{', the repeats are left out' if loops.folded(loop) else ''}", file=sys.stderr, flush=True)
+        # Cached tool images are references in browser history, never arbitrary file paths or huge base64 strings.
+        for message in messages:
+            for part in message.get("content", []) if isinstance(message.get("content"), list) else []:
+''')
+sub(sv, '''        looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
+''', '''        looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
+        watch, loop_hit = loops.Watch() if self.loop_guard else None, None   # "loop_guard": the reply repeats a block
+''')
+sub(sv, '''                                if stops is not None and stops.hit is not None:
+                                    finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
+                                    break
+''', '''                                if stops is not None and stops.hit is not None:
+                                    finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
+                                    break
+                                if watch is not None:
+                                    hit = watch.feed({"reasoning": "think", "content": "text"}.get(parser.state, "call"), piece)
+                                    loop_hit = hit or loop_hit
+                                    if loop_hit and loop_hit[0] != "think":
+                                        break               # an answer or a call that repeats itself: "length"
+                                    if loop_hit and parser.state != "reasoning":
+                                        loop_hit = None     # the thinking ended by itself
+                                    elif loop_hit and not force and parser.clean and not detok.pending():
+                                        wrap = True         # closed below, as a thinking over its budget
+                                        break
+''')
+sub(sv, '''                            text = REASONING_WRAP_UP + (force or "")
+''', '''                            text = (LOOP_WRAP_UP if loop_hit else REASONING_WRAP_UP) + (force or "")
+''')
+sub(sv, '''                        if wrap:
+                            print(f"[strata] thinking budget reached ({thought} tokens): wrapping up the thinking",
+                                  flush=True)
+''', '''                        if wrap and loop_hit:
+                            print(f"[strata] loop guard: the thinking repeated a block of {loop_hit[2]} characters {loop_hit[1]:.1f} "
+                                  f"times ({n} tokens): closed, the model answers", file=sys.stderr, flush=True)
+                            loop_hit = None
+                        elif wrap:
+                            print(f"[strata] thinking budget reached ({thought} tokens): wrapping up the thinking",
+                                  flush=True)
+''')
+sub(sv, '''                    if cancel.is_set():
+                        finish = "cancel"
+                    elif looped:
+''', '''                    if cancel.is_set():
+                        finish = "cancel"
+                    elif loop_hit and loop_hit[0] != "think":
+                        print(f"[strata] loop guard: the {'answer' if loop_hit[0] == 'text' else 'tool call'} repeated a block of "
+                              f"{loop_hit[2]} characters {loop_hit[1]:.1f} times ({n} tokens): ended as \\"length\\" (\\"loop_guard\\": "
+                              "false in strata-<model>.json turns this off)", file=sys.stderr, flush=True)
+                    elif looped:
+''')
+# The shared start of a program's conversations ("auto_pin": true in the config, 31 Dec 2026).  An agent or an assistant opens
+# every conversation with the same instructions and tools, but a parked conversation helps only a prompt that starts with all of
+# it, so that start was read again for each new one (9 s for 22,000 tokens).  The server works out how many tokens it is and
+# marks it with the engine's pin=N (docs/Q4E.md, "A shared prefix kept parked"), as a request can by itself with "strata_prefix".
+sub(sv, r'''        self.stop_ids = end_token_ids(tokenizer)
+''', r'''        self.stop_ids = end_token_ids(tokenizer)
+        self.auto_pin = False                           # "auto_pin": true in the config: shared_start() below
+        self.starts: dict = {}                          # its shared starts' tokens, by their text
+        self.starts_lock = threading.Lock()
+''')
+sub(sv, r'''            if lead:
+                req["strata_prefix"] = {"messages": lead}
+''', r'''            if lead:
+                req["strata_prefix"] = {"messages": lead}
+        if self.auto_pin and req is not None and req.get("strata_prefix") is None and not images and not ds_pics:
+            pin = self.shared_start(messages, tools, kwargs, ids)
+            if pin:
+                req["strata_prefix"] = {"tokens": pin}
+''')
+sub(sv, r'''    @staticmethod
+    def deepseek_shared_start(messages) -> int:
+''', r'''    AUTO_PIN_MIN = 1024        # a shorter start is read in ~0.6 s: no entry of its own
+
+    def shared_start(self, messages, tools, kwargs, ids) -> int:
+        """"auto_pin": true in the config (Qwen4 on q4e): how many of the prompt's first tokens are the system prompt with
+        its tools.  Every new conversation of the same client starts with exactly these, but a parked conversation helps
+        only a prompt that starts with ALL of it, so the start was read again for each (9 s for 22,000 tokens).  The
+        engine parks it as an entry of its own (pin=N).  The start's tokens are kept by its text, so a request costs a
+        comparison, not another rendering.  0: no system message, nothing after it, or a short start."""
+        lead = self.deepseek_shared_start(messages)
+        if not lead:
+            return 0
+        key = hashlib.sha256(json.dumps([messages[:lead], tools, {k: str(v) for k, v in sorted(kwargs.items())}],
+                                        ensure_ascii=False, sort_keys=True, default=str).encode("utf-8", "surrogatepass")).digest()
+        with self.starts_lock:                          # (several requests are prepared at once)
+            head = self.starts.get(key)
+        if head is None or ids[:len(head)] != head:
+            n = self.resolve_prefix({"messages": lead}, messages, tools, kwargs, ids).get("tokens", 0)
+            head = ids[:n]
+            with self.starts_lock:
+                self.starts[key] = head
+                while len(self.starts) > 16:
+                    self.starts.pop(next(iter(self.starts)))
+        return len(head) if self.AUTO_PIN_MIN <= len(head) < len(ids) - 1 else 0
+
+    @staticmethod
+    def deepseek_shared_start(messages) -> int:
+''')
+sub(sv, r'''    svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
+''', r'''    svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
+    svc.auto_pin = cfg.get("auto_pin") is True          # Qwen4 on q4e: Service.shared_start()
+''')
+# Pictures on the cards (the vision section's "engine": true and "prep", 31 Dec 2026; docs/Q4E.md, "Pictures").  q4e has the
+# picture encoder in it: a small program (q4e_vis) decodes a picture and brings it to the encoder's size, the engine's command
+# VIS makes its rows on both cards, and the server puts them where strata-vision's went before: the same files, names and
+# cache.  What the engine cannot take goes through strata-vision on the CPU, started for that picture only.  Without the two
+# keys the server is as before.
+sub(sv, r'''        self.lines: queue.Queue = queue.Queue()
+        # --batch: concurrent requests''', r'''        self.lines: queue.Queue = queue.Queue()
+        self.vis_q: queue.Queue = queue.Queue()         # q4e: the answers to VIS (picture())
+        if "vis_lock" not in self.__dict__:             # (kept over a restart, as the admission state below)
+            self.vis_lock, self.vis_n = threading.Lock(), 0
+        # --batch: concurrent requests''')
+sub(sv, r'''        proc, lines = self.proc, self.lines             # this process's: a restart replaces both (#344)
+        slot_q = self.slot_q
+''', r'''        proc, lines = self.proc, self.lines             # this process's: a restart replaces both (#344)
+        slot_q, vis_q = self.slot_q, self.vis_q
+''')
+sub(sv, r'''            if line.startswith("BSTAT"):
+                sample = parse_batch_window_sample(line)
+''', r'''            if line.startswith(("VIS ", "ERR VIS")):    # q4e: a picture's answer, never a request's line
+                vis_q.put(line)
+                continue
+            if line.startswith("BSTAT"):
+                sample = parse_batch_window_sample(line)
+''')
+sub(sv, r'''        lines.put(None)
+        for q in slot_q:
+            q.put(None)
+''', r'''        lines.put(None)
+        vis_q.put(None)
+        for q in slot_q:
+            q.put(None)
+''')
+sub(sv, r'''    def vram(self, reserve_mib: int | None, timeout: float = 120.0) -> dict:
+''', r'''    def picture(self, pixels, rows, timeout: float = 120.0) -> int:
+        """q4e's `VIS <id> <pixels> <rows>` (31 Dec 2026): the engine's own encoder makes the rows of a picture q4e_vis has prepared and
+        writes them to the file `rows` -> how many.  Not a request: the engine takes it between two windows of a reply or two chunks of a
+        read, so it needs neither the control lines nor a slot, and its answers have a queue of their own (_pump).  RuntimeError with the
+        reason when there are no rows (EngineDied when the engine is gone)."""
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        if not self.info.get("vis"):
+            raise RuntimeError("the engine was started without its picture encoder")
+        with self.vis_lock:
+            self.vis_n += 1
+            q, me, end = self.vis_q, str(self.vis_n), time.monotonic() + timeout
+            self._send(f"VIS {me} {pixels} {rows}")
+            while True:
+                try:
+                    line = q.get(timeout=max(0.01, end - time.monotonic()))
+                except queue.Empty:
+                    raise RuntimeError(f"the engine did not answer VIS within {timeout:g} s") from None
+                if line is None:
+                    q.put(None)
+                    raise EngineDied("the engine ended")
+                f = line.split()
+                if f[0] == "VIS" and f[1] == me:
+                    return int(f[2])
+                m = re.match(r"ERR VIS(?: (\d+))?: *(.*)", line)
+                if m and m.group(1) in (None, me):
+                    raise RuntimeError(m.group(2).strip() or "the engine refused the picture")
+                # (else the answer to one this server gave up on: read past it)
+
+    def vram(self, reserve_mib: int | None, timeout: float = 120.0) -> dict:
+''')
+sub(sv, r'''            img, out = self.dir / f"{key}.img", self.dir / f"{key}.sve"
+            img.write_bytes(data)
+            try:
+                self.proc.stdin.write(f"ENC {img.name} {out.name}\n")      # relative to the encoder's cwd (#480)
+                self.proc.stdin.flush()
+                try:
+                    line = self._readline(VISION_ENCODE_S, "the image could not be read").strip()
+                except RuntimeError as e:                 # silent for VISION_ENCODE_S: the encoder was ended (#1317)
+                    self.stopped = True                   # alive() is False, so the next request starts it again
+                    raise ValueError(str(e)) from None
+            finally:                                                   # #352: also when the encoder's pipe is gone
+                img.unlink(missing_ok=True)
+            if not line.startswith("OK"):
+                raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
+                                                                     "the vision encoder stopped"))
+            self.cache[key] = (out, int(line.split()[1]))
+''', r'''            img, out = self.dir / f"{key}.img", self.dir / f"{key}.sve"
+            img.write_bytes(data)
+            try:
+                tokens = self._encode_file(img, out)
+            finally:                                                   # #352: also when the encoder's pipe is gone
+                img.unlink(missing_ok=True)
+            self.cache[key] = (out, tokens)
+''')
+sub(sv, r'''    def warn_if_over_limit(self, tokens: int) -> None:
+''', r'''    def _encode_file(self, img: Path, out: Path) -> int:
+        """One picture through the reader (self.lock is held): its embeddings in `out` -> how many image tokens."""
+        self.proc.stdin.write(f"ENC {img.name} {out.name}\n")          # relative to the encoder's cwd (#480)
+        self.proc.stdin.flush()
+        try:
+            line = self._readline(VISION_ENCODE_S, "the image could not be read").strip()
+        except RuntimeError as e:                         # silent for VISION_ENCODE_S: the encoder was ended (#1317)
+            self.stopped = True                           # alive() is False, so the next request starts it again
+            raise ValueError(str(e)) from None
+        if not line.startswith("OK"):
+            raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
+                                                                 "the vision encoder stopped"))
+        return int(line.split()[1])
+
+    def warn_if_over_limit(self, tokens: int) -> None:
+''')
+sub(sv, r'''def gpu_list(cfg: dict) -> list[int]:
+''', r'''class EnginePictures(Vision):
+    """q4e (31 Dec 2026), the vision section's "engine": true: the engine's own encoder makes a picture's embeddings on the cards (its
+    command VIS).  The process beside it ("prep": q4e_vis) only decodes the picture and brings it to the encoder's size: no weights and no
+    card, so a broken file never meets the engine.  What the engine cannot take (it was started without Q4E_VIT or is not running, the
+    picture needs more memory than it lends) goes through strata-vision on the CPU as before, started for that picture and ended after it."""
+
+    def __init__(self, cfg: dict, log=None, env: dict | None = None, lazy: bool = False):
+        self.service = None                             # the Service enters itself: its engine makes the embeddings
+        self.slow = ({k: v for k, v in cfg.items() if k not in ("engine", "prep", "elastic")}, log, env)
+        super().__init__({**cfg, "exe": cfg["prep"], "gpu": False, "elastic": False}, log=log, env=env, lazy=lazy)
+
+    @staticmethod
+    def reader_args(cfg: dict) -> list:
+        args = [os.path.abspath(cfg["exe"]), "--max-tokens", str(Vision.token_limit(cfg) or 4096)]
+        if cfg.get("min_tokens"):
+            args += ["--min-tokens", str(cfg["min_tokens"])]
+        return args
+
+    def _encode_file(self, img: Path, out: Path) -> int:
+        pixels, rows, t0 = out.with_suffix(".rgb"), out.with_suffix(".card"), time.monotonic()
+        try:
+            try:
+                super()._encode_file(img, pixels)
+            except ValueError as e:
+                if "too large" not in str(e):            # a file nobody can read stays the client's error
+                    raise
+                return self._on_the_cpu(img, out, str(e))
+            t1 = time.monotonic()
+            try:
+                tokens = self.service.engine.picture(pixels, rows)
+                os.replace(rows, out)
+            except (RuntimeError, OSError, AttributeError) as e:
+                return self._on_the_cpu(img, out, str(e))
+            print(f"[strata] images: {tokens} image tokens on the cards in {(time.monotonic() - t1) * 1e3:.0f} ms, the picture prepared in "
+                  f"{(t1 - t0) * 1e3:.0f} ms", flush=True)
+            return tokens
+        finally:
+            pixels.unlink(missing_ok=True)
+            rows.unlink(missing_ok=True)
+
+    def _on_the_cpu(self, img: Path, out: Path, why: str) -> int:
+        print(f"[strata] images: a picture goes through the CPU reader ({why})", flush=True)
+        cfg, log, env = self.slow
+        slow = Vision(cfg, log=log, env=env, lazy=True)
+        own, slow.dir = slow.dir, self.dir               # the files are here
+        try:
+            slow.restart()
+            return slow._encode_file(img, out)
+        except RuntimeError as e:
+            raise ValueError(f"the image could not be read: {e}") from None
+        finally:
+            slow.close()
+            shutil.rmtree(own, ignore_errors=True)
+
+
+def gpu_list(cfg: dict) -> list[int]:
+''')
+sub(sv, r'''        self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
+''', r'''        self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
+        if isinstance(vision, EnginePictures):
+            vision.service = self
+''')
+sub(sv, r'''                        if k in ("exe", "mmproj", "model") and isinstance(v, str) and not os.path.isabs(v) else v)
+''', r'''                        if k in ("exe", "mmproj", "model", "prep") and isinstance(v, str) and not os.path.isabs(v) else v)
+''')
+sub(sv, r'''            vision = Vision(vcfg, log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None,
+                            env=vision_env(cfg, env), lazy=lazy)
+''', r'''            pictures = EnginePictures if vcfg.get("engine") is True and vcfg.get("prep") else Vision     # q4e: on the cards
+            vision = pictures(vcfg, log=open(cfg["log"], "a", encoding="utf-8") if cfg.get("log") else None,
+                              env=vision_env(cfg, env), lazy=lazy)
 ''')
 print(f"serve_qwen4.py: {D}: {done} change(s)" if done else f"serve_qwen4.py: {D}: already taught Qwen4")

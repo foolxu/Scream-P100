@@ -24,6 +24,8 @@
              reads in chunks of 4096)
 --one-chat   with --engine q4e: one conversation at a time (qwen4-35b-q4e-768k-one.template.json: no extra slots, the read in
              chunks of 4096; docs/Q4E.md, "One chat or four")
+--tables-pin with --engine q4e: Q4E_TABLES_PIN=1, PLE's table (10.7 GB) page-locked, so the kernel cannot swap it out when RAM runs
+             short; the same bits. setup.sh gives it on machines with 64 GB of RAM or less (docs/Q4E.md, "Parked conversations")
 --mtp        the MTP draft layer's runtime folder (dense.bin, dense.txt, experts.bin; README, "The MTP draft layer")
 --tokenizer  the tokenizer folder (vocab.json, merges.txt, chat_template.jinja ...; README, "The tokenizer folder")
 --vision-exe Strata's strata-vision; leave it out to run without pictures (the "vision" block and --vision go)
@@ -149,6 +151,15 @@ def writing_before_30_dec(cfg, one_chat):
         cfg["env"]["Q4E_KV_KEEP_TIER_MIB"] = "1870"
 
 
+def pictures_on_the_cpu(cfg):
+    """q4e's own picture encoder (docs/Q4E.md, "Pictures") has run on two P100 only: other cards get strata-vision on the CPU, as before 31 Dec 2026
+    (to try it there, put the three keys into the written config). So does UD-Q5_K_XL: the encoder works in the memory of the read's chunk, and
+    a chunk of 1,024 tokens has too little for a screenshot."""
+    for k in ("engine", "prep"):
+        cfg.get("vision", {}).pop(k, None)
+    cfg["env"].pop("Q4E_VIT", None)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--models", required=True)
@@ -181,6 +192,8 @@ def main():
     ap.add_argument("--fast", action="store_true",
                     help="the fast UD-Q4_K_XL: Coder mask, FNX_ROUTE_PRIOR=1.0, FNX_ONEHOP=2 (lossy; docs/GUIDE.md, \"Fast UD-Q4_K_XL\")")
     ap.add_argument("--one-chat", action="store_true", help="with --engine q4e: one conversation at a time (reads faster)")
+    ap.add_argument("--tables-pin", action="store_true",
+                    help="with --engine q4e: Q4E_TABLES_PIN=1, PLE's table page-locked (setup.sh: with 64 GB of RAM or less)")
     ap.add_argument("--quant", choices=sorted(QWEN4_QUANTS), default="q4_k_xl",
                     help="--model qwen4_35b on q4e: q4_k_xl (default), q5_k_xl (one chat, 262,144 positions on 16 GB cards), "
                          "q3_k_xl (Unsloth's UD-Q3_K_XL) or abliterated (SC117's abliterated UD-Q4_K_XL; docs/Q4E.md, \"Other weights\")")
@@ -225,6 +238,8 @@ def main():
         a.engine = "q4e" if a.model == "qwen4_35b" else "split"
     if a.one_chat and a.engine != "q4e":
         sys.exit("--one-chat: with --engine q4e only")
+    if a.tables_pin and a.engine != "q4e":
+        sys.exit("--tables-pin: with --engine q4e only")
     if a.q4e_pf_dp4a and not (a.engine == "q4e" and a.p5000):
         sys.exit("--q4e-pf-dp4a: with --engine q4e and --p5000 only (the sm_61 P5000 build's Q4E_PF_DP4A)")
     if a.engine == "q4e":   # Qwen4-35B-A3B on q4e: its own template and build (pictures: the same encoder, --vision)
@@ -247,7 +262,8 @@ def main():
     values = {"{{RELEASE}}": str(RELEASE), "{{EXE}}": str(Path(a.exe).resolve()),
               "{{MODELS}}": str(Path(a.models).resolve()), "{{MTP}}": str(Path(a.mtp).resolve()),
               "{{TOKENIZER}}": str(Path(a.tokenizer).resolve()), "{{LOGS}}": str(Path(a.logs).resolve()),
-              "{{VISION_EXE}}": str(Path(a.vision_exe).resolve()) if a.vision_exe else "", "{{ROUTE_PRIOR}}": a.route_prior}
+              "{{VISION_EXE}}": str(Path(a.vision_exe).resolve()) if a.vision_exe else "", "{{ROUTE_PRIOR}}": a.route_prior,
+              "{{Q4E_VIS}}": str(Path(a.exe).resolve().parent / "q4e_vis")}   # beside q4e: engine-q4e/build.sh makes both
 
     def fill(x):
         if isinstance(x, str):
@@ -268,6 +284,8 @@ def main():
             if others and not a.p5000:
                 print(f"fill_profile: {', '.join(sorted(set(others)))}: written with the settings from before 30 Dec 2026 "
                       "(the new writing kernels are checked on two Tesla P100 only)", file=sys.stderr)
+        if a.p5000 or others or a.quant == "q5_k_xl":
+            pictures_on_the_cpu(cfg)
     if a.engine == "q4e" and a.quant != "q4_k_xl":
         name, cfg["model_name"] = QWEN4_QUANTS[a.quant]
         files = [name.format(i) for i in (1, 2)]
@@ -291,6 +309,10 @@ def main():
         # 1,820 tok/s) and still keeps ~191,000 positions on the cards
         cfg["env"]["Q4E_PF_CHUNK"] = "4096"
         cfg["env"]["Q4E_KV_KEEP_TIER_MIB"] = "2250"
+    if a.tables_pin:
+        # 30 Dec 2026, two P100 and 48 GB of RAM (#131): while the weights were read the kernel had swapped part of the table out.
+        # Pinned: the first long read 1,477 instead of 1,066-1,071 tok/s, writing 228-231 instead of 162-181
+        cfg["env"]["Q4E_TABLES_PIN"] = "1"
     cfg["gpu"] = ",".join(c.strip() for c in cards)
     if a.p5000 and a.engine == "q4e":
         # q4e's sm_61 prompt path is selected at compile time (engine-q4e/build.sh --p5000), and its windows are f32 already:
@@ -316,6 +338,7 @@ def main():
         cfg["args"][cfg["args"].index("--draft-vocab") + 1] = str(Path(a.draft_vocab).resolve())
     if not a.vision_exe:
         cfg.pop("vision", None)
+        cfg["env"].pop("Q4E_VIT", None)
         if "--vision" in cfg["args"]:
             cfg["args"].remove("--vision")
     if a.pictures_gpu:
@@ -401,7 +424,7 @@ def main():
     if mtp != "nextn":   # Qwen4-35B-A3B's draft layer is the GGUF's own: no runtime folder
         need += [mtp + "/dense.bin", mtp + ("/experts-q4_0.bin" if cfg["env"].get("FNX_MTP_EXPERTS") == "q4_0" else "/experts.bin")]
     if "vision" in cfg:
-        need += [cfg["vision"]["exe"], cfg["vision"]["mmproj"]]
+        need += [cfg["vision"][k] for k in ("exe", "mmproj", "prep") if k in cfg["vision"]]
     if "FNX_EXPERT_MASK" in cfg["env"]:
         need.append(cfg["env"]["FNX_EXPERT_MASK"])
     if "FNX_LATENT_PLE" in cfg["env"]:

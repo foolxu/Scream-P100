@@ -124,6 +124,14 @@ public:
     virtual void set_images(const std::vector<Image>& images) {
         if (!images.empty()) throw std::runtime_error("images are not supported by this engine");
     }
+    // the engine's own picture encoder (VIS, 31 Dec 2026; q4e: Q4E_VIT): a prepared picture (q4e_vis's file: int32 'RGB1', the grid of patches, the pixels)
+    // to its rows in a file, a record of GENI's; nx x ny of them. Called between two windows or two chunks of a read, whatever conversation is held or read: the
+    // engine lets what it has in flight end first and keeps nothing of the picture. Throws std::runtime_error with the reason, the engine as it was
+    virtual bool pictures() const { return false; }
+    virtual void picture(const std::string& pixels, const std::string& rows, int& nx, int& ny) {
+        (void) pixels, (void) rows, (void) nx, (void) ny;
+        throw std::runtime_error("this engine has no picture encoder");
+    }
 
     // ---- batch slots (--batch N, BGEN): conversations that decode together, one token each a window. 0: none
     virtual int batch_slots() const { return 0; }

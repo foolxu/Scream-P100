@@ -1854,6 +1854,10 @@ none of them was measured on another machine.
 - **P100 SXM2:** the same chip and should run; NVLink is not used. Not tried.
 - **Volta and newer cards** (sm_70 and up): the P100 kernels are used only below sm_70, so a build for those cards is
   Strata v0.2.10's split engine with a profile tuned for 16 GB P100s, older than current Strata. Use Strata there.
+  Two people run our own engines on two V100, each in a fork: Qwen4-35B-A3B on q4e at about 200 tok/s (duskglow,
+  [#135](https://github.com/Megla123/Scream-P100/issues/135)) and Mistral 5 Nano on m5n at 186 on average (MaximumEffort1976,
+  [#137](https://github.com/Megla123/Scream-P100/issues/137)). The numbers are theirs: we have no V100, and this repository does not have those
+  builds yet.
 - **Other Pascal cards** (P40, GTX 10x0, sm_61): not supported. The engine refuses an architecture it was not built for,
   and its kernels are built on FP16 arithmetic, which those chips run at a small fraction of the P100's rate.
 - **More than two P100** (measured on a user's machine): the engine runs on two of them; pick two from different CPUs,

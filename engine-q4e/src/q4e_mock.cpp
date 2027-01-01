@@ -283,7 +283,29 @@ public:
     }
     double batch_ms(int T, int n, bool) const override { return 8.0 + 2.0 * T + 0.5 * n; }
 
-    std::string info() const override { return "mock=1"; }
+    std::string info() const override { return std::string("mock=1") + (pictures() ? " vis=1" : ""); }
+    void set_pin_prefix(const int*, int n) override { log("{\"ev\":\"pin\",\"n\":" + std::to_string(n) + "}"); }
+    // VIS with Q4E_MOCK_VIT=1: a prepared picture's rows, 8 floats each: its first pixel's red, then the row's number; Q4E_MOCK_VIT_MS a picture; at most
+    // Q4E_MOCK_VIT_ROWS (1024)
+    bool pictures() const override { return vision_ && env_int("Q4E_MOCK_VIT", 0) != 0; }
+    void picture(const std::string& pixels, const std::string& rows, int& nx, int& ny) override {
+        std::ifstream f(pixels, std::ios::binary);
+        int32_t h[3] = {};
+        unsigned char red = 0;
+        if (!f.read((char*) h, sizeof h) || h[0] != 0x31424752 || !f.read((char*) &red, 1)) throw std::runtime_error(pixels + " is not a prepared picture");
+        nx = h[1] / 2, ny = h[2] / 2;
+        if (nx * ny > env_int("Q4E_MOCK_VIT_ROWS", 1024)) throw std::runtime_error("a picture of " + std::to_string(nx * ny) + " rows needs more memory than the reader lends");
+        std::this_thread::sleep_for(std::chrono::milliseconds(env_int("Q4E_MOCK_VIT_MS", 0)));
+        std::ofstream o(rows, std::ios::binary);
+        const int32_t hd[5] = {0x31455653, nx * ny, nx, ny, 8};
+        o.write((const char*) hd, sizeof hd);
+        for (int i = 0; i < nx * ny; ++i) {
+            const float v[8] = {(float) red, (float) i};
+            o.write((const char*) v, sizeof v);
+        }
+        if (!o.flush()) throw std::runtime_error("cannot write " + rows);
+        log("{\"ev\":\"picture\",\"nx\":" + std::to_string(nx) + ",\"ny\":" + std::to_string(ny) + ",\"held\":" + std::to_string(toks_.size()) + "}");
+    }
 
 private:
     std::vector<int>& hist(int e) { return e == 0 ? toks_ : sh_.at((size_t) e); }

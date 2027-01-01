@@ -514,7 +514,7 @@ g++ -O2 -std=c++17 -I$L/include -I$L/ggml/include -o engine-m5n/ref/ref_dump eng
 ### Other cards
 
 We build and test on the P100 (sm_60) only. Since 31 Dec a window's joined launches (`M5N_GDPS=2`, `M5N_SJ`, `M5N_GWR`) want 56 SMs a card, because their 56 blocks wait for each other. The engine looks at the cards at the start and keeps to the
-launches before on a GP102 (30 SMs) or GP104 (20). The rest of that day's work (the processors' experts, a window's attention at once) does not depend on it, but nobody has measured it on another card yet. Three reports from other machines, all of builds before:
+launches before on a GP102 (30 SMs) or GP104 (20). The rest of that day's work does not depend on it: a window's attention at once runs everywhere, the processors' experts where the processor has AVX-512. Three reports from other machines, the first two of that build too:
 
 - **Two Titan Xp 12 GB** (sm_61; dexmac221, [#81](https://github.com/Megla123/Scream-P100/issues/81)): `ARCH=sm_61 bash engine-m5n/build.sh`,
   which also makes FP32 the default read. (A GP102 or GP104 runs FP16 at 1/64 of its FP32 rate: on these cards the default sm_60 build,
@@ -524,9 +524,15 @@ launches before on a GP102 (30 SMs) or GP104 (20). The rest of that day's work (
   33 % of the experts fit on each card. Against llama.cpp's logits on the same file (its CPU path, on a Xeon without AVX2): mean KL
   0.0003–0.0024, the same top-1 on 20/20, 36/36 (short prose), 152/152 (code) and 60/64 positions (the 4,198-token document; in the
   other four llama.cpp's logits of the two candidates are within 0.14). 24 of 24 on a small coding test at `90f961a`, not repeated since.
+  **The build of 31 Dec** (`3d47b7a`) on the same machine, whose Xeon has AVX only, writes the same greedy replies as the one of 30 Dec (`2837ffa`) and as fast in a short conversation: **87.5 tok/s** against 88.6 (median of
+  six 400-token replies), new code 98 and 110 (first and second run), a file edited 139. After a 13,097-token prompt `M5N_ATW` gives 3 to 4 % more. The joined launches run there too with two blocks an SM, the same tokens,
+  but gain next to nothing, for with 64 registers a thread two of the three spill. So the check for 56 SMs stays.
 - **Two Tesla P40 24 GB** (sm_61; spamferkel, [#81](https://github.com/Megla123/Scream-P100/issues/81)): `main` at `0ee4cf9`, a Xeon E5-2697 v4, 188 GB of RAM (50 GiB in use), no P2P,
   the cards at 200 W: **70.6 tok/s** writing 512 tokens, 69 after a 14,493-token prompt, **1,178 tok/s** reading it (`-c 128k`; `-c 256k` the same). 72 to 83 % of the
   expert halves are in VRAM. The FP16 read is no use there (37 tok/s against 1,046), and the build chooses FP32 by itself.
+  **The build of 31 Dec** (`3d47b7a`, `-c 128k`, one run each, in a virtual machine with eight cores for both cards): **76.1 tok/s** warm and 74.0 over 512 tokens (75.8 and 73.7 with the build of 30 Dec),
+  **1,200 tok/s** reading the same prompt, the same greedy replies. It starts in 16.4 s, and in 24.1 with `M5N_HEXP_OWN`, `M5N_ATW` and `M5N_ATS` off: the experts in pages of the engine's own help the start on a
+  machine with neither 56 SMs a card nor AVX-512, too. This Xeon has no AVX-512, so the missing experts go over PCIe.
 - **Two P100 without P2P** (Dell R740; propane865, [#78](https://github.com/Megla123/Scream-P100/pull/78)): the engine finds that a test store between
   the cards does not arrive and exchanges through mapped host memory. A 4,198-token prompt read in chunks at 773 tok/s, and
   its 128 greedy tokens were the same as with the prompt read one token at a time (83 tok/s).

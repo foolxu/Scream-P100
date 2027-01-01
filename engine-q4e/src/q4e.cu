@@ -98,6 +98,7 @@
 #include "q4e_top.cuh"
 #include "q4e_serve.hpp"
 #include "q4e_d2.hpp"
+#include "q4e_vit.hpp"       // the picture encoder (Q4E_VIT, the command VIS)
 #include "q4e_draft_rate.hpp"
 #include "q4e_second.hpp"   // card 1's launches from a thread of their own (Q4E_ON=twohost)
 
@@ -2673,6 +2674,7 @@ struct Engine {
     // a checkpoint of the recurrent states (GDN S and conv, PLE's history) after ck_pos tokens: a request that repeats or extends
     // the conversation up to there reads on from it (the K/V rows are kept by position anyway)
     int ck_pos = -1;
+    int read_end = -1;   // slot 0's positions when its last prompt read ended (its checkpoint lies before the prompt's last tokens: reply_head)
     template <class F>
     void each_state(Card& kc, F f) {
         if (side) throw std::runtime_error("q4e: the recurrences' states are not where they are looked for");
@@ -2716,17 +2718,13 @@ struct Engine {
         hist.resize(ck_pos);
         cut_link(0, ck_pos);
     }
-    // checkpoints in page-locked host memory (5 Dec, long contexts): a chunked read leaves one every Q4E_CKP_EVERY (65536) positions
+    // checkpoints in page-locked host memory (5 Dec, long contexts; 31 Dec: only without a pool of parked conversations, see save_point): a chunked read leaves one every Q4E_CKP_EVERY (65536) positions
     // (~33 MB a card), so a request that shares only the start of a long conversation reads on from the last one before it differs
     struct HostCkpt {
         int pos = 0;
         float* h[2] = {};
     };
     std::vector<HostCkpt> hck;
-    static int ckp_every() {
-        static const int v = [] { const char* e = std::getenv("Q4E_CKP_EVERY"); return e ? std::atoi(e) : 65536; }();
-        return v;
-    }
     // queued on each card's stream: the states as they are when the stream gets there (after hist.size() tokens)
     void save_hckpt() {
         settle();
@@ -2756,19 +2754,25 @@ struct Engine {
         int best = ck_pos >= 0 && ck_pos <= p ? ck_pos : 0;
         for (const auto& c : hck)
             if (c.pos <= p && c.pos > best) best = c.pos;
+        for (const auto& c : points)
+            if (c.pos <= p && c.pos > best) best = c.pos;
         return best;
     }
-    // back to the latest checkpoint at or before p (the device's before the last prompt token, or a host one); its position, -1: none
+    // back to the latest checkpoint at or before p (the device's before the last prompt's reply, a host one, or a point); its position, -1: none
     int load_best_ckpt(int p) {
         int best = ck_pos >= 0 && ck_pos <= p ? ck_pos : -1;
         const HostCkpt* hb = nullptr;
         for (const auto& c : hck)
             if (c.pos <= p && c.pos > best) best = c.pos, hb = &c;
+        const Point* pb = nullptr;
+        for (const auto& c : points)
+            if (c.pos <= p && c.pos > best) best = c.pos, pb = &c;
         if (best < 0) return -1;
         if (kv_tier && !kv_ident()) kv_reident(best);   // a shorter conversation goes on: the identity back if it fits the cache
-        if (hb) {
+        if (hb || pb) {
             side = 0;
-            for (int i = 0; i < 2; ++i) {
+            if (pb) park_states(0, pb->st, false);
+            for (int i = 0; i < 2 && !pb; ++i) {
                 Card& kc = k[i];
                 CK(cudaSetDevice(kc.dev));
                 each_state(kc, [&](float* st, size_t o, size_t m) { CK(cudaMemcpyAsync(st, hb->h[i] + o, m * 4, cudaMemcpyHostToDevice, kc.st)); });
@@ -2780,6 +2784,7 @@ struct Engine {
             load_ckpt();
         }
         drop_hckpt(best);
+        while (!points.empty() && points.back().pos > best) points.pop_back();
         return best;
     }
     // extra slot s (not 0) empty: its tokens and recurrent states (K/V rows are written before they are read)
@@ -2802,7 +2807,8 @@ struct Engine {
     }
     // slot 0 holds another conversation now (Engine::copy_slot into it): its checkpoints are not of it
     void adopted() {
-        ck_pos = -1;
+        ck_pos = read_end = -1;
+        points.clear();
         drop_hckpt(-1);
     }
     void reset() {
@@ -2811,7 +2817,8 @@ struct Engine {
         hist.clear();
         cut_link(0, 0);
         set_slot_images(0, {});
-        ck_pos = -1;
+        ck_pos = read_end = -1;
+        points.clear();
         drop_hckpt(-1);
         for (auto& kc : k) {
             CK(cudaSetDevice(kc.dev));
@@ -3296,7 +3303,7 @@ struct Engine {
     // Q4E_ON=leap (28 Dec, q4e_leap.cuh; with joint): the step behind a mixer in the mixer's launch (leapin: the recurrence's and the attention's input matrix, leaprt: the router),
     // the recurrence with its output matrix (leapout, with gdns and its log; leapput: that matrix's rows straight into the other card's slot). leapflow: these launches without meetings
     // (q4e_flow.cuh; not part of "leap"). leapatt, with leapflow: the attention's parts added up and its output matrix in one launch
-    static bool leap(const char* what) { return on("leap") || on(what); }
+    static bool leap(const char* what) { return on(what) || (on("leap") && !off(what)); }   // (Q4E_OFF=leapmoe: "leap" without that one)
     static bool flow() { return on("leapflow"); }
     // Q4E_ON=solo (28 Dec, with mix5): the mixers without an exchange in front of them (the first layer's, the one behind PLE, the draft layer's first) and the two in front of a head in
     // k_w_mix5 as well, and the draft layer's last exchange in its mixer's launch
@@ -4570,9 +4577,15 @@ struct Engine {
         std::vector<Image> geo;                  // its pictures (no rows)
         std::vector<ParkPool::Piece> rows, st;   // its positions' pieces; its recurrent states, one run of bytes over these
         long used = 0;               // the last park or bring back (the oldest goes first)
+        long turn = 0;               // the prompt read then (park_turn)
         bool pin = false;            // never thrown out to make room (a decoding conversation parked for a moment; read_through_slot0 clears it)
         bool keep = false;           // pin='s prefix itself (Strata): never thrown out to make room either, and no read clears it
-        bool prompt = false;         // a prompt as read (park_slot at_ckpt), not a whole conversation
+        long mark = 0;               // when a request last gave it as its shared start (pin=; 0: never)
+        enum Kind { END, STEP, ASK, POINT } kind = END;   // a conversation's end; a prompt as read, its last message a tool's result or a question; a point
+        bool aside = false;          // a point or a dead branch: a prompt goes on from there only when it goes back
+        long id = 0, up = 0;         // its number; the longest other parked one that it goes on from (0: none), and that one's tokens
+        int uplen = 0;
+        double base = 0;             // shelf_clock at its last use
         std::vector<uint64_t> sums;  // Q4E_PARK_CHECK=1
     };
     static constexpr int PARK_LAG = 64;   // the MTP layer's rows follow the tokens (its last pairs wait for the next one): a conversation's last positions are copied once more when it has gone on
@@ -4612,30 +4625,43 @@ struct Engine {
     }
     // pin=N (a request's hint, Strata's semantics): the first N tokens are a shared read-only prefix (a long document many
     // short queries branch from). What makes the branches cheap is the prefix itself, in two parts: the read that passes the
-    // boundary checkpoints there (pin_boundary: the chunk ends at N and save_hckpt), so a branch from this conversation reads
-    // only its question (rewind's best_ckpt finds N); and the prefix is parked as an entry of its own (park_pin_prefix: the
-    // rows 0..N and the states at N), which park_find gives every branch off it even after another conversation has used
-    // slot 0 (its read overwrites the rows, its rewind drops the host checkpoint). The keep is that entry's — exactly ONE
-    // parked entry is kept, the branches go out by age. The keep is taken here, when pin= arrives and an entry already is
-    // the prefix (park_keep_target), or in park_slot's hstate mode when the prefix entry parks. A later pin= with another prefix
-    // moves the keep to that prefix's entry; the same prefix again (the next branch) leaves it be
+    // boundary takes a point there (pin_boundary: the chunk ends at N and save_point), so a branch from this conversation reads
+    // only its question, and the point is parked as an entry of its own (park_points: the rows 0..N and the states at N),
+    // which park_find gives every branch off it even after another conversation has used slot 0. The keep is that entry's,
+    // not its branches' (they go out by their worth). It is taken here, when pin= arrives and an entry already is the prefix
+    // (park_keep_target), or in park_slot when the prefix's point parks. (31 Dec) The prefixes marked before stay as well, the
+    // instructions of several programs side by side: the latest ones, as many as fit into a quarter of the pool together. Until
+    // now exactly one was kept, and a program's background task took the keep from the program's own instructions
     std::vector<int> pin_prefix;
     void set_pin_prefix(const int* ids, int n) {
-        const std::vector<int> want(ids, ids + n);
-        if (want == pin_prefix) return;
-        pin_prefix = want;
-        for (Parked& p : park) p.keep = false;   // (keep is set only here and in park_slot, so clearing every one moves it, not read_through_slot0's pins)
+        if (n == (int) pin_prefix.size() && std::equal(ids, ids + n, pin_prefix.begin())) return;
+        pin_prefix.assign(ids, ids + n);
         const int t = park_keep_target();
-        if (t >= 0) park[(size_t) t].keep = true;
+        if (t >= 0) park_mark(park[(size_t) t]);
     }
-    // the absolute position of pin='s prefix end when the read of ids[0..n) at pos0 passes it: the read starts at the
-    // conversation's beginning (pos0 0 — a branch rewinds to the boundary itself or to none), the prompt starts with the
-    // prefix, and the boundary lies inside the read. The chunk that would cross it ends there and a host checkpoint is
-    // taken there (Strata's checkpoint at the boundary: a branch from this conversation then reads only its question,
-    // best_ckpt finds N). -1: this read does not pass the boundary (no pin=, another prompt, the prefix already read)
+    void park_mark(Parked& p) {
+        p.mark = ++park_clock;
+        std::vector<Parked*> v;
+        for (Parked& q : park) {
+            q.keep = false;   // (keep is set only here: read_through_slot0's pins are another flag)
+            if (q.mark) v.push_back(&q);
+        }
+        std::sort(v.begin(), v.end(), [](const Parked* a, const Parked* b) { return a->mark > b->mark; });
+        int n = 0;
+        for (Parked* q : v) {
+            const int m = (int) (q->rows.size() + q->st.size());
+            if (q != v[0] && n + m > ppool.total / 4) continue;
+            q->keep = true, n += m;
+        }
+    }
+    // the absolute position of pin='s prefix end when the read of ids[0..n) at pos0 passes it: the chunk that would cross it ends
+    // there and a point is taken there (Strata's checkpoint at the boundary: a branch from this conversation then reads only its
+    // question). (31 Dec) Also a read that starts behind the conversation's beginning, at a point before the prefix's end. -1: this
+    // read does not pass the boundary (no pin=, another prompt, the prefix already read)
     int pin_boundary(const int* ids, int n, int pos0) const {
         const int np = (int) pin_prefix.size();
-        if (pos0 != 0 || np == 0 || np > n || !std::equal(pin_prefix.begin(), pin_prefix.end(), ids)) return -1;
+        if (np <= pos0 || np > pos0 + n || pos0 > (int) hist.size()) return -1;
+        if (!std::equal(pin_prefix.begin(), pin_prefix.begin() + pos0, hist.begin()) || !std::equal(pin_prefix.begin() + pos0, pin_prefix.end(), ids)) return -1;
         return np;
     }
     static size_t park_cap() {
@@ -4781,7 +4807,7 @@ struct Engine {
         for (; n; ++p, --n) h = (h ^ *p) * 0x100000001B3ull;
         return h;
     }
-    std::vector<uint64_t> park_sums(int s, int npos, const float* const* ck = nullptr) {
+    std::vector<uint64_t> park_sums(int s, int npos, const float* const* ck = nullptr, const std::vector<ParkPool::Piece>* pt = nullptr) {
         sync();
         std::vector<uint64_t> v;
         std::vector<uint8_t> t;
@@ -4806,7 +4832,15 @@ struct Engine {
             }
             std::map<const void*, size_t> cko;
             if (ck) each_state(kc, [&](float* p, size_t o, size_t) { cko[p] = o; });
-            each_slot_state(kc, s, [&](void* d, size_t n) { add(ck ? (const uint8_t*) (ck[kc.c] + cko.at(d)) : (const uint8_t*) d, n, false); });
+            size_t so = 0;
+            each_slot_state(kc, s, [&](void* d, size_t n) {
+                if (pt) {   // (a point's states: in its pieces since the read)
+                    std::vector<uint8_t> u(n);
+                    for (size_t x = 0; x < n; ++x) u[x] = park_pool[kc.c][(size_t) (*pt)[(so + x) / ppool.bytes]->id * ppool.bytes + (so + x) % ppool.bytes];
+                    add(u.data(), n, true);
+                } else add(ck ? (const uint8_t*) (ck[kc.c] + cko.at(d)) : (const uint8_t*) d, n, false);
+                so += n;
+            });
         }
         return v;
     }
@@ -4852,153 +4886,328 @@ struct Engine {
     static void park_tops(const std::vector<ParkPool::Piece>& rows, int from, int npos) {
         for (size_t i = (size_t) (from / PARK_POS); i < rows.size(); ++i) rows[i]->top = std::max(rows[i]->top, std::min(npos, ((int) i + 1) * PARK_POS));
     }
-    // the parked conversations that are older forms of h: one that shares at least 90 % of itself with it (an earlier turn's, which it goes on from; or a branch that left it near its end), and of
-    // the prompts parked as read that it goes on from all but the longest
-    std::vector<char> park_family(const std::vector<int>& h) const {
-        std::vector<char> f(park.size(), 0);
-        long top = -1;
-        for (size_t i = 0; i < park.size(); ++i) {
-            const std::vector<int>& q = park[i].toks;
-            const size_t m = std::min(q.size(), h.size()), c = (size_t) (std::mismatch(q.begin(), q.begin() + (long) m, h.begin()).first - q.begin());
-            if (!park[i].prompt) f[i] = c * 10 >= q.size() * 9;
-            else if (c == q.size()) {
-                if (top < 0 || park[(size_t) top].toks.size() < q.size()) {
-                    if (top >= 0) f[(size_t) top] = 1;
-                    top = (long) i;
-                } else f[i] = 1;
+    // ---- who goes when there is no room (31 Dec 2026). Until now first the older forms of the conversation being parked, then the oldest. With
+    // shared pieces an older form gives back little but its states, and it is what a prompt that differs near its end goes on from: a voice
+    // assistant whose requests of ~41,000 tokens each ended another way had the point at 36,864 thrown out by its own next turn, and from
+    // then on read every one of them whole, 17 s. Now each parked conversation has a worth: the tokens a prompt would have to read again
+    // without it (those behind the longest other one it goes on from) for each piece it gives back, counted from a clock that moves to the
+    // worth of whatever went last (GreedyDual): what is cheap to read again or takes much room goes first, and what is not used ages. One
+    // that costs more than PARK_CHEAP tokens and was used lately goes only when nothing else is left.
+    long shelf_ids = 0;
+    double shelf_clock = 0;
+    static constexpr int PARK_NEAR = 64;      // a conversation that goes on so few tokens behind a parked one is not parked beside it: they are read again sooner than copied
+    static constexpr int PARK_CHEAP = 4096;   // what is parked only for the case that a prompt goes back (points, prompts as read, dead branches) throws out what costs at most so many tokens, or
+    static constexpr int PARK_STALE = 64;     // was not used during so many prompts
+    long park_turn = 0;                       // prompts read
+    // parked conversation a starts with all of b: both hold the piece of b's last position, or their tokens say so
+    static bool park_starts(const Parked& a, const Parked& b) {
+        const size_t n = b.toks.size(), i = (n - 1) / PARK_POS;
+        if (a.toks.size() < n) return false;
+        if (i < a.rows.size() && i < b.rows.size() && a.rows[i] == b.rows[i]) return true;
+        return a.toks[n - 1] == b.toks[n - 1] && a.toks[n / 2] == b.toks[n / 2] && std::equal(b.toks.begin(), b.toks.end(), a.toks.begin());
+    }
+    void shelf_add(Parked&& p) {
+        p.id = ++shelf_ids, p.up = 0, p.uplen = 0, p.base = shelf_clock, p.turn = park_turn;
+        const int n = (int) p.toks.size();
+        for (Parked& q : park) {
+            const int m = (int) q.toks.size();
+            if (m < n && m > p.uplen && park_starts(p, q)) p.up = q.id, p.uplen = m;
+            else if (m > n && n > q.uplen && park_starts(q, p)) q.up = p.id, q.uplen = n;
+        }
+        park.push_back(std::move(p));
+    }
+    void shelf_drop(size_t i) {
+        const long id = park[i].id, up = park[i].up;
+        const int ul = park[i].uplen;
+        park.erase(park.begin() + (long) i);
+        for (Parked& q : park)
+            if (q.up == id) q.up = up, q.uplen = ul;   // (every other start of q that long is one of the dropped one's too)
+    }
+    void shelf_use(Parked& p) { p.used = ++park_clock, p.base = shelf_clock, p.turn = park_turn; }
+    static int shelf_loss(const Parked& p) { return (int) p.toks.size() - p.uplen; }
+    // the pieces that are p's alone: they come free when it goes (conversations share pieces from the start on, so p's own rows are its last ones)
+    static int shelf_frees(const Parked& p) {
+        int n = 0;
+        for (size_t i = p.rows.size(); i-- > 0 && p.rows[i].use_count() == 1;) ++n;
+        for (const auto& x : p.st) n += x.use_count() == 1;
+        return n;
+    }
+    static int shelf_gives(const Parked& p) { return std::max(1, shelf_frees(p)); }
+    // the pieces that come free when all go that shelf_room may throw out for a light one
+    int shelf_most(long guard) const {
+        std::vector<int> held((size_t) ppool.total, 0), uses((size_t) ppool.total, 0);
+        for (const Parked& q : park) {
+            if (q.pin || q.keep || q.used == guard || !shelf_light(q)) continue;
+            for (const auto* v : {&q.rows, &q.st})
+                for (const auto& x : *v) ++held[(size_t) x->id], uses[(size_t) x->id] = (int) x.use_count();
+        }
+        int n = 0;
+        for (size_t i = 0; i < held.size(); ++i) n += held[i] && held[i] == uses[i];
+        return n;
+    }
+    // loss tokens to read again for pieces given back; aside: a quarter of it (a point, a dead branch, or one that shelf_passed names)
+    static double shelf_rate(int loss, int pieces, bool aside) { return (aside ? 0.25 : 1.0) * loss / pieces; }
+    // is little lost with p? (what is parked only for the case that a prompt goes back throws out nothing else)
+    bool shelf_light(const Parked& p) const { return shelf_loss(p) <= PARK_CHEAP || park_turn - p.turn > PARK_STALE; }
+    // the ones no next turn needs, because it goes on from a longer one: that is the last prompt or its conversation's end; but a client that
+    // writes a turn without its thinking goes back to the prompt before it, so a prompt's own reply does not stand for the prompt, and one
+    // that does so once the turn is over goes back past all of its steps with tools, so those do not stand for the question's prompt
+    std::vector<char> shelf_passed() const {
+        std::map<long, size_t> at;
+        for (size_t i = 0; i < park.size(); ++i) at[park[i].id] = i;
+        std::vector<char> v(park.size(), 0);
+        for (const Parked& r : park) {
+            if (r.kind == Parked::POINT || !r.up || (r.kind == Parked::END && park[at[r.up]].kind != Parked::END)) continue;
+            const char w = r.kind == Parked::ASK ? 2 : 1;
+            for (long id = r.up; id;) {
+                const size_t i = at[id];
+                if (v[i] >= w || (w == 1 && park[i].kind == Parked::ASK)) break;
+                v[i] = w, id = park[i].up;
             }
         }
-        return f;
+        return v;
+    }
+    // a prompt's last message, before the opening of the reply at n: a tool's result, or a question?
+    static Parked::Kind park_kind(const std::vector<int>& h, int n) {
+        int i = n;
+        while (i > 0 && h[(size_t) i - 1] != 248045) --i;   // <|im_start|>, then the role
+        return i > 0 && i < n && h[(size_t) i] == 13766 ? Parked::STEP : Parked::ASK;
+    }
+    // free pieces for one more; the light ones go first, by worth, then, unless light, the others. light: only for one of worth mine at least.
+    // 1: there are; 0: what is left is worth more (the clock moves on all the same, so that it ages); -1: nothing more can go
+    int shelf_room(int need, double mine, bool light, long guard) {
+        if (light && (int) ppool.spare.size() < need && (int) ppool.spare.size() + shelf_most(guard) < need) return -1;   // (they would go for nothing)
+        while ((int) ppool.spare.size() < need) {
+            const std::vector<char> passed = shelf_passed();
+            long o = -1;
+            double w = 0;
+            bool heavy = false;
+            for (size_t i = 0; i < park.size(); ++i) {
+                const Parked& q = park[i];
+                const bool h = !shelf_light(q);
+                if (q.pin || q.keep || q.used == guard || (h && (light || (o >= 0 && !heavy)))) continue;
+                const double v = q.base + shelf_rate(shelf_loss(q), shelf_gives(q), q.aside || passed[i]);
+                if (o < 0 || (heavy && !h) || v < w) o = (long) i, w = v, heavy = h;
+            }
+            if (o < 0) return -1;
+            if (light && w >= mine) {
+                shelf_clock = std::max(shelf_clock, mine);
+                return 0;
+            }
+            shelf_clock = std::max(shelf_clock, w);
+            std::fprintf(stderr, "q4e: parked conversation of %zu tokens thrown out (%d of them behind the next one it goes on from; %d pieces)\n",
+                         park[(size_t) o].toks.size(), shelf_loss(park[(size_t) o]), shelf_gives(park[(size_t) o]));
+            shelf_drop((size_t) o);
+        }
+        return 1;
+    }
+    // the tokens of the longest parked conversation that h[0 .. n) starts with
+    int park_upto(const std::vector<int>& h, int n) const {
+        int len = 0;
+        park_find(h.data(), n, len);
+        return len;
+    }
+    // ---- points (31 Dec): slot 0's recurrent states along a chunked read, straight into pieces of the pool. Their rows are the conversation's
+    // own, so a point costs its states (~38 MB a card), and once the read has ended each is a parked conversation of its own: park_find
+    // gives it to every prompt that starts with it, whatever slot 0 has held since. Slot 0 keeps them too as long as it holds the
+    // conversation (the pieces are shared; points_thin: a few of them): when the pool has no room for the rows of a conversation of some
+    // hundred thousand tokens beside the other agents', a prompt that goes back in it still finds the states there
+    struct Point {
+        int pos = 0;
+        std::vector<ParkPool::Piece> st;
+        Parked::Kind kind = Parked::POINT;
+        std::vector<uint64_t> sums;   // Q4E_PARK_CHECK=1
+    };
+    std::vector<Point> points;   // by position
+    static bool point_in(const std::vector<Parked>& park, const Point& p) {   // is it a parked conversation already?
+        for (const Parked& q : park)
+            if (!q.st.empty() && q.st[0] == p.st[0]) return true;
+        return false;
+    }
+    // at most 12 of them, and 5 % of the pool; the last question's prompt stays (a client that leaves the thinking out once the turn is over
+    // goes back there), and of the others those that lie far behind the one before, measured by their distance to the end n
+    void points_thin(std::vector<Point>& v, int n) const {
+        const size_t most = (size_t) std::max(0, std::min(12, ppool.total / 20 / std::max(1, park_nst())));
+        while (v.size() > most) {
+            size_t o = 0, ask = v.size();
+            for (size_t i = 0; i < v.size() && most; ++i)
+                if (v[i].kind == Parked::ASK) ask = i;
+            double w = -1;
+            for (size_t i = 0; i < v.size(); ++i) {
+                const double x = (double) (v[i].pos - (i ? v[i - 1].pos : 0)) / (n - v[i].pos + PARK_CHEAP);
+                if (i != ask && (w < 0 || x < w)) o = i, w = x;
+            }
+            v.erase(v.begin() + (long) o);
+        }
+    }
+    // what the pool holds of parked conversation b's earlier positions, for slot 0 when b goes there
+    std::vector<Point> points_of(const Parked& b) const {
+        std::vector<Point> v;
+        for (const Parked& q : park) {
+            if (q.id == b.id || q.toks.size() >= b.toks.size() || q.st.empty() || !park_starts(b, q)) continue;
+            v.emplace_back();
+            v.back().pos = (int) q.toks.size(), v.back().st = q.st, v.back().kind = q.kind;
+        }
+        std::sort(v.begin(), v.end(), [](const Point& x, const Point& y) { return x.pos < y.pos; });
+        points_thin(v, (int) b.toks.size());
+        return v;
+    }
+    // slot 0's checkpoint as a point: a prompt just read whose rows found no room in the pool
+    void point_ckpt() {
+        if (!park_ready() || ck_pos <= 0 || ck_pos > (int) hist.size() || ppool.total / 20 < park_nst()) return;
+        size_t at = points.size();
+        while (at > 0 && points[at - 1].pos >= ck_pos) --at;
+        const int ns = park_nst(), back = at ? points[at - 1].pos : 0;
+        if ((at < points.size() && points[at].pos == ck_pos) || shelf_room(ns, shelf_clock + shelf_rate(ck_pos - back, ns, false), true, -1) <= 0) return;
+        Point p;
+        p.pos = ck_pos, p.kind = park_kind(hist, ck_pos);
+        while ((int) p.st.size() < ns) p.st.push_back(ppool.take());
+        const float* const ck[2] = {k[0].ck, k[1].ck};
+        park_states(0, p.st, true, ck);
+        points.insert(points.begin() + (long) at, std::move(p));
+        points_thin(points, (int) hist.size());
+    }
+    // is one due at b, the end of the chunk a .. b of a read that goes to end? One every Q4E_CKP_EVERY positions (65536; with the pool 4096
+    // near the end, and twice as far apart each time the distance to it doubles: a prompt that leaves this one d tokens before its end
+    // reads up to ~3 d)
+    bool ckpt_due(int a, int b, int end) {
+        static const char* const e = std::getenv("Q4E_CKP_EVERY");
+        const bool pool = park_ready();
+        long ce = e ? std::atol(e) : pool ? 4096 : 65536;
+        if (ce <= 0) return false;
+        if (pool) {
+            if (end - b < 1024) return false;   // (the prompt itself is parked)
+            while (end - b >= 2 * ce) ce *= 2;
+        }
+        return b / ce > a / ce;
+    }
+    // queued on each card's stream, as save_hckpt: the states as they are when the stream gets there. must: pin='s boundary
+    void save_point(bool must) {
+        if (!park_ready()) return save_hckpt();
+        settle();
+        const int ns = park_nst(), n = (int) hist.size(), back = std::max(points.empty() ? 0 : points.back().pos, park_upto(hist, n));
+        if (n - back < PARK_NEAR && !must) return;
+        if (shelf_room(ns, shelf_clock + shelf_rate(n - back, ns, true), !must, -1) <= 0) return;
+        Point p;
+        p.pos = n;
+        while ((int) p.st.size() < ns) p.st.push_back(ppool.take());
+        park_states(0, p.st, true);
+        points.push_back(std::move(p));
+    }
+    // the read has ended, or was stopped (the cards are done with it), or slot 0's conversation has just been parked: its points parked
+    void park_points(long guard = -1) {
+        while (!points.empty() && points.back().pos > (int) hist.size()) points.pop_back();
+        for (Point& p : points)
+            if (!point_in(park, p)) park_guard = guard, park_one(0, false, false, false, &p);
+        points_thin(points, (int) hist.size());
+    }
+    // the prompt goes on from all of slot 0's conversation: its end parked when it is a good way (Q4E_PARK_STEP, 512 tokens) behind the last
+    // parked one (a long reply), for a next prompt that goes back behind this one's start
+    void park_end() {
+        static const int step = std::getenv("Q4E_PARK_STEP") ? std::atoi(std::getenv("Q4E_PARK_STEP")) : 512;
+        const int n = (int) hist.size();
+        if (step > 0 && n >= step && park_cap() && n - park_upto(hist, n) >= step) park_slot(0, false, true);
     }
     // slot 0 right after a prompt read, before a token was written (park_slot: a read prompt)
     bool park_as_read(int s) const {
         static const bool rck = [] { const char* e = std::getenv("Q4E_PARK_READ_CKPT"); return !(e && std::string(e) == "0"); }();
-        return rck && s == 0 && ck_pos > 0 && ck_pos + 1 == (int) hist.size() && !k[0].slots.empty();
+        return rck && s == 0 && ck_pos > 0 && read_end == (int) hist.size() && !k[0].slots.empty();
     }
-    // slot s's conversation into the parked ones (none shorter than Q4E_PARK_MIN, 256; not twice; the oldest unpinned and
-    // unkept go to make room — one that is pinned or kept stays, and with only those left the new one is not parked, said on
-    // stderr).
-    // at_ckpt (slot 0): as it was at its checkpoint (ck_pos: a prompt read's last token but one; its rows up to there and the
-    // recurrent states the checkpoint holds), so the same prompt sent again reads only its last token
-    // hstate (pin='s prefix as an entry of its own, park_pin_prefix): slot 0's first upto tokens with the recurrent states
-    // at upto taken from that host checkpoint (the read went on past it; the rows have not moved)
+    // slot s's conversation into the parked ones (none shorter than Q4E_PARK_MIN, 256; not twice, nor one that ends up to PARK_NEAR tokens
+    // behind a parked one). Those of the least worth go to make room (shelf_room); one that is pinned or kept stays, and with only those left
+    // the new one is not parked, said on stderr.
+    // at_ckpt (slot 0): as it was at its checkpoint (ck_pos, before the opening of the prompt's reply: its rows up to there and the
+    // recurrent states the checkpoint holds), so the same prompt sent again, or one that goes on with the reply written another way,
+    // reads only what is new
+    // pt: slot 0's first pt->pos tokens with the states a point took there (the read went on past it; the rows have not moved); the one at
+    // the end of pin='s prefix is the entry that is kept
     // soft (17 Dec): a conversation the next prompt goes on from up to 90 % or more of it (a turn cut at the thinking budget and sent
-    // again with a wrap-up, a tool call written again): parked only into room older forms of it leave, never at another's cost
-    // whole: parked whole whatever the checkpoint (read_through_slot0 looks it up again by all its tokens)
-    void park_slot(int s, bool at_ckpt = false, bool soft = false, bool whole = false, const HostCkpt* hstate = nullptr, int upto = -1) {
-        settle();
+    // again with a wrap-up, a tool call written again). These three are parked for the case that a prompt goes back there: what they throw
+    // out is cheap to read again or has not been used for long (shelf_light), never the conversation of another agent at work (17 Dec: in
+    // two_agents.py with a small pool, the prompt park of the turn a swap had brought in threw out the one the swap had just parked)
+    // whole: parked whole whatever the checkpoint and whatever goes for it (read_through_slot0 and batch_grow look it up again by all its tokens)
+    void park_slot(int s, bool at_ckpt = false, bool soft = false, bool whole = false) {
         const long guard = park_guard;   // (one park_slot only, whatever it does)
+        const bool in = park_one(s, at_ckpt, soft, whole);
+        if (s != 0) return;
+        if (in) park_points(guard);   // (their rows are in the pool with it)
+        else if (at_ckpt) point_ckpt();
+    }
+    // true: the pool has it, now or already
+    bool park_one(int s, bool at_ckpt, bool soft, bool whole, const Point* pt = nullptr) {
+        settle();
+        const long guard = park_guard;
         park_guard = -1;
         static const int pmin = std::getenv("Q4E_PARK_MIN") ? std::atoi(std::getenv("Q4E_PARK_MIN")) : 256;
-        // a read prompt (23 Dec): slot 0 parked right after a prompt read, before a token was written (its checkpoint is the
-        // prompt's last token but one), is parked as at_ckpt: the same prompt comes back when its request lost slot 0 to another
-        // conversation between the read and the first token (a BGEN refused, the request tried again).
-        // Parked whole, it was as long as the prompt, and park_find's "n - 1 tokens at most" passed it over: 234,341 tokens read
-        // again whole, 130 s, with the conversation in the pool. It keeps the usual parking's right to throw out the oldest (a
-        // whole conversation's, not a prompt park's), and it is a whole conversation's park in the pool too: when the reply is
-        // parked whole after it, it goes as an older form of that, not the oldest other conversation. Q4E_PARK_READ_CKPT=0: as before
-        const bool read_ck = park_as_read(s) && !whole && !hstate && !at_ckpt;
+        // a read prompt (23 Dec): slot 0 parked right after a prompt read, before a token was written, is parked as at_ckpt: the same prompt
+        // comes back when its request lost slot 0 to another conversation between the read and the first token (a BGEN refused, the request
+        // tried again). Parked whole, it was as long as the prompt, and park_find's "n - 1 tokens at most" passed it over: 234,341 tokens read
+        // again whole, 130 s, with the conversation in the pool. Q4E_PARK_READ_CKPT=0: as before
+        const bool read_ck = park_as_read(s) && !whole && !pt && !at_ckpt;
         if (read_ck) at_ckpt = true;
-        if (at_ckpt && (s != 0 || ck_pos < 0 || ck_pos > (int) hist.size())) return;
-        if (hstate && (s != 0 || upto <= 0 || upto > (int) hist.size() || hstate->pos != upto)) return;
-        const int cut = hstate ? upto : (at_ckpt ? ck_pos : (int) slot_hist(s).size());
+        if (at_ckpt && (s != 0 || ck_pos < 0 || ck_pos > (int) hist.size())) return false;
+        if (pt && (s != 0 || pt->pos <= 0 || pt->pos > (int) hist.size())) return false;
+        const int cut = pt ? pt->pos : at_ckpt ? ck_pos : (int) slot_hist(s).size();
         const std::vector<int> h(slot_hist(s).begin(), slot_hist(s).begin() + cut);
         const int npos = (int) h.size();
-        if (npos < pmin || !park_ready()) return;
+        if (npos < pmin || !park_ready()) return false;
+        const bool keep = pt && h == pin_prefix;
         for (Parked& p : park)
             if (p.toks == h) {
-                p.used = ++park_clock;
-                return;
+                shelf_use(p);
+                if (keep) park_mark(p);
+                return true;
             }
+        int up = 0;
+        if (const int ui = park_find(h.data(), npos, up); ui >= 0 && npos - up <= PARK_NEAR && !whole && !keep) return shelf_use(park[(size_t) ui]), true;
         ParkPlan P = park_plan(s, npos);
-        const int np = (npos + PARK_POS - 1) / PARK_POS, ns = park_nst(), need = P.need + ns;
-        if (np + ns > ppool.total) return;
+        const int np = (npos + PARK_POS - 1) / PARK_POS, ns = park_nst(), need = P.need + (pt ? 0 : ns);
+        if (np + ns > ppool.total) return false;
         const auto pt0 = std::chrono::steady_clock::now();
         sync();
-        // Room (11 Dec, two Hermes agents at once: of 9 prompts of the agent with the shorter conversation, 7 were read again
-        // whole, ~35-49 s each, and once the longer one's 128k, 78 s, both thrown out of a pool they fitted in together). When too
-        // few pieces are free, out go first the older forms of this very conversation (park_family; their positions' pieces are mostly
-        // this one's too, so they give back little but their states), then the oldest. Never a
-        // pinned one, nor a kept one (pin='s prefix), nor the one park_touch has just marked (a prompt goes on from it after
-        // this parking). The last prompt parked as read (at_ckpt) is never an older form, only the oldest: when a reply does not
-        // come back as it was written (cut at
-        // the thinking budget and sent again with a wrap-up, a tool call written again in another form), the next prompt goes
-        // on from the turn's prompt only, not from the whole conversation
-        // (17 Dec) a prompt parked as read throws out only older forms of itself, never another conversation: in two_agents.py
-        // with a small pool, the prompt park of the turn a swap had brought in threw out the conversation the swap had just
-        // parked, and that agent's next turn was read whole (Q4E_PARK_PROMPT_EVICT=1: as before)
-        static const bool pevict = [] { const char* e = std::getenv("Q4E_PARK_PROMPT_EVICT"); return e && std::string(e) == "1"; }();
-        const bool any = ((!at_ckpt || read_ck) && !soft) || pevict;
-        std::vector<char> fam;
-        if ((int) ppool.spare.size() < need) fam = park_family(h);
-        for (int pass = 0; (int) ppool.spare.size() < need;) {
-            long o = -1;
-            if (pass < 2) {   // the oldest that may go, of the older forms first
-                for (size_t i = 0; i < park.size(); ++i)
-                    if (!park[i].pin && !park[i].keep && park[i].used != guard && (pass || fam[i]) && (o < 0 || park[i].used < park[(size_t) o].used)) o = (long) i;
-                if (o < 0) {
-                    pass += pass || any ? 1 : 2;
-                    continue;
-                }
-                std::fprintf(stderr, "q4e: parked conversation of %zu tokens thrown out (%s)\n", park[(size_t) o].toks.size(),
-                             fam[(size_t) o] ? "an older form of the one parked now" : "the oldest");
-                park.erase(park.begin() + o), fam.erase(fam.begin() + o);
-                continue;
-            }
-            // the pieces only the other slots still hold (their conversations' parked forms are gone): those are copied whole at their next parking
-            if (pass++ == 2) {
-                for (size_t t = 0; t < plink.size(); ++t)
-                    if ((int) t != s) plink[t] = ParkLink{};
-                continue;
-            }
-            // everything that could go is pinned or kept: the new one is not parked, none evicted
-            // (said only when a pinned or kept one is what stands in the way — with none, this is main's silent return)
+        // Room (11 Dec, two Hermes agents at once: of 9 prompts of the agent with the shorter conversation, 7 were read again whole,
+        // ~35-49 s each, both thrown out of a pool they fitted in together; 31 Dec: by worth). Never a pinned one, nor a kept one (pin='s
+        // prefix), nor the one park_touch has just marked (a prompt goes on from it after this parking)
+        const bool light = (at_ckpt && !read_ck) || (pt && !keep) || soft, aside = (pt && !keep && pt->kind == Parked::POINT) || soft;
+        int room = shelf_room(need, shelf_clock + shelf_rate(npos - up, P.need + ns, aside), light, guard);
+        if (room < 0 && !light) {   // the pieces only the other slots still hold (their conversations' parked forms are gone): those are copied whole at their next parking
+            for (size_t t = 0; t < plink.size(); ++t)
+                if ((int) t != s) plink[t] = ParkLink{};
+            room = (int) ppool.spare.size() >= need;
+        }
+        if (room <= 0) {
+            // everything that could go is pinned or kept: said only when one of those is what stands in the way
             const size_t kept_n =
                 (size_t) std::count_if(park.begin(), park.end(), [](const Parked& p) { return p.pin || p.keep; });
-            if (kept_n)
+            if (kept_n && !light)
                 std::fprintf(stderr, "q4e: slot %d's conversation (%d tokens, %.1f MB a card) not parked: no room, and "
                                      "the %zu parked conversations left are pinned or kept\n",
                              s, npos, park_bytes(npos) / 1e6, kept_n);
-            return;
+            return false;
         }
         Parked p;
-        p.toks = h, p.geo = geo_upto(s, npos), p.used = ++park_clock, p.prompt = at_ckpt && !read_ck;
-        if (hstate) {   // pin='s prefix as an entry of its own: the only one kept (park_find gives it to every branch off the prefix)
-            for (Parked& q : park) q.keep = false;
-            p.keep = true;
-        }
+        p.toks = h, p.geo = geo_upto(s, npos), p.used = ++park_clock, p.aside = aside;
+        p.kind = pt ? pt->kind : at_ckpt ? park_kind(h, npos) : Parked::END;
         p.rows = std::move(P.rows);
         while ((int) p.rows.size() < np) p.rows.push_back(ppool.take());
-        while ((int) p.st.size() < ns) p.st.push_back(ppool.take());
-        const float* const ck[2] = {hstate ? hstate->h[0] : k[0].ck, hstate ? hstate->h[1] : k[1].ck};
-        if (park_checks()) p.sums = park_sums(s, npos, at_ckpt || hstate ? ck : nullptr);
+        const float* const ck[2] = {k[0].ck, k[1].ck};
+        if (pt) p.st = pt->st;   // (the same pieces)
+        else
+            while ((int) p.st.size() < ns) p.st.push_back(ppool.take());
+        if (park_checks()) p.sums = park_sums(s, npos, at_ckpt ? ck : nullptr, pt ? &p.st : nullptr);
         park_rows(s, p.rows, P.from, npos, true, false, [](int) { return false; });
-        park_states(s, p.st, true, at_ckpt || hstate ? ck : nullptr);
+        if (!pt) park_states(s, p.st, true, at_ckpt ? ck : nullptr);
         pcopy.wait();   // (the cards' writes to the host rows are done: sync above)
         sync();
         park_tops(p.rows, P.from, npos);
         ParkLink& L = park_link(s);
         if (npos >= L.low) L.rows = p.rows, L.low = npos;
-        park.push_back(std::move(p));
+        shelf_add(std::move(p));
+        if (keep) park_mark(park.back());   // pin='s prefix as an entry of its own (park_find gives it to every branch off the prefix)
         std::fprintf(stderr, "q4e: slot %d's conversation (%d tokens%s, %.1f MB a card; %d copied) parked in %.1f ms; %zu parked, %.2f GB\n", s, npos,
-                     at_ckpt ? ", its prompt" : (hstate ? ", pin='s prefix" : ""), park_bytes(npos) / 1e6, npos - P.from,
+                     at_ckpt ? ", its prompt" : keep ? ", pin='s prefix" : pt ? ", a point" : "", park_bytes(npos) / 1e6, npos - P.from,
                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pt0).count(), park.size(), ppool.used() / 1e9);
-    }
-    // pin='s prefix as an entry of its own (Strata, the reviewer's second): the rows of the first N positions as they were
-    // read and the recurrent states at N — the host checkpoint the read's chunk at the boundary took (pin_boundary). park_find
-    // then finds it as the start of EVERY branch off the prefix, after any conversation has used slot 0 in between (whose
-    // read overwrites the rows and whose rewind drops the host checkpoint — this entry holds both), and the branch reads only
-    // its question. The keep is this entry's (park_slot's hstate mode). Called after a read that may have passed the
-    // boundary; does nothing without a checkpoint at N (no pin=, a short prompt read in windows, the boundary not crossed)
-    void park_pin_prefix() {
-        const int npos = (int) pin_prefix.size();
-        if (npos == 0 || npos > (int) hist.size()) return;
-        if (!std::equal(pin_prefix.begin(), pin_prefix.end(), hist.begin())) return;
-        const HostCkpt* hc = nullptr;
-        for (const auto& c : hck)
-            if (c.pos == npos) hc = &c;
-        if (!hc) return;
-        park_slot(0, false, false, false, hc, npos);
+        return true;
     }
     // the parked conversation that ids starts with, the longest (-1: none); its length in len
     int park_find(const int* ids, int n, int& len) const {
@@ -5008,7 +5217,7 @@ struct Engine {
         std::stable_sort(o.begin(), o.end(), [&](int a, int b) { return park[(size_t) a].toks.size() > park[(size_t) b].toks.size(); });
         for (int i : o) {
             const std::vector<int>& t = park[(size_t) i].toks;
-            if (!std::equal(t.begin(), t.end(), ids)) continue;
+            if (t.back() != ids[t.size() - 1] || t[t.size() / 2] != ids[t.size() / 2] || !std::equal(t.begin(), t.end(), ids)) continue;   // (the ends first: many share their instructions)
             len = (int) t.size();
             return i;
         }
@@ -5017,7 +5226,7 @@ struct Engine {
     }
     // parked conversation i counts as used now: a park_slot before its unpark throws the others out first. park_slot moves the
     // indices (it erases the oldest), so the conversation is looked up again after it
-    void park_touch(int i) { park[(size_t) i].used = park_guard = ++park_clock; }   // (and the next park_slot keeps it)
+    void park_touch(int i) { shelf_use(park[(size_t) i]), park_guard = park_clock; }   // (and the next park_slot keeps it)
     // the parked conversation that is exactly toks (-1: none); pinned, or not, so no park_slot throws it out meanwhile
     int park_exact(const std::vector<int>& toks) const {
         int len = 0;
@@ -5034,6 +5243,8 @@ struct Engine {
         Parked& p = park[(size_t) i];
         const int npos = (int) p.toks.size();
         if (npos > scap(s)) throw std::runtime_error("q4e: a parked conversation longer than the slot");
+        std::vector<Point> own;
+        if (s == 0) own = points_of(p);
         sync();
         const bool tiered = s == 0 ? kv_tier : ((int) slot_host.size() > s && slot_host[(size_t) s]);
         const bool ident = tiered && npos <= (s == 0 ? kv_cache : slot_cache[(size_t) s]);   // (6 Dec: the cache the identity again, with the rows)
@@ -5051,8 +5262,8 @@ struct Engine {
         sync();
         slot_hist(s) = p.toks;
         set_slot_images(s, p.geo);
-        if (s == 0) adopted();
-        p.used = ++park_clock;
+        if (s == 0) adopted(), points = std::move(own);
+        shelf_use(p), p.aside = false;
         plink[(size_t) s].rows = p.rows, plink[(size_t) s].low = npos;
         park_check(s, p, ident);
         std::fprintf(stderr, "q4e: a parked conversation (%d tokens, %d of its %zu pieces there already) into slot %d in %.1f ms\n", npos, kept, p.rows.size(), s,
@@ -5064,8 +5275,10 @@ struct Engine {
     // each turn's parking threw out the conversation the turn after it needed (13-16 Dec: 420 prompts of up to 368k tokens read
     // again whole, 9.7 hours of reading). 29 Dec: piece by piece, slot 0's rows into free pieces, then the other's rows of the same positions
     // into slot 0, and its pieces are free for the next ones. The same bytes as unpark. Only when parking slot 0's conversation the usual way
-    // would throw out a conversation that is not an older form of it
-    bool park_swap(int i) {
+    // would throw out something. 31 Dec: when the exchange itself lacks room, what goes, in this order: the parked one's own points and earlier
+    // prompts (their states stay, as slot 0's points: it is about to be there itself); its longer forms; of the two conversations' points all but the last
+    // question's prompt; what else is cheap to read again; the last points
+    bool park_swap(int& i) {   // (i follows the conversation when others go)
         static const bool on = [] { const char* e = std::getenv("Q4E_PARK_SWAP"); return !(e && std::string(e) == "0"); }();
         static const int pmin = std::getenv("Q4E_PARK_MIN") ? std::atoi(std::getenv("Q4E_PARK_MIN")) : 256;
         if (!on || !kv_tier || !park_ready() || i < 0 || i >= (int) park.size() || park[(size_t) i].pin || park[(size_t) i].keep) return false;
@@ -5074,39 +5287,71 @@ struct Engine {
         const int na = rc ? ck_pos : (int) hist.size(), nb = (int) park[(size_t) i].toks.size();
         if (na < pmin) return false;
         const std::vector<int> h(hist.begin(), hist.begin() + na);
-        for (const Parked& q : park)
-            if (q.toks == h) return false;   // parked already: park_slot makes no room
+        if (na - park_upto(h, na) <= PARK_NEAR) return false;   // parked already, or as good as: park_slot makes no room
         ParkPlan P = park_plan(0, na);
         const int npa = (na + PARK_POS - 1) / PARK_POS, npb = (int) park[(size_t) i].rows.size(), have = (int) P.rows.size(), ns = park_nst(), all = std::max(npa, npb);
-        // what the usual parking frees without throwing out another conversation: the free pieces and those only the older forms of this one hold
-        auto own = [](const ParkPool::Piece& x) { return x.use_count() == 1; };
-        size_t room = ppool.spare.size();
-        const std::vector<char> fam = park_family(h);
-        for (size_t j = 0; j < park.size(); ++j) {
-            const Parked& q = park[j];
-            if ((int) j == i || q.pin || q.keep || !fam[j]) continue;
-            room += (size_t) (std::count_if(q.rows.begin(), q.rows.end(), own) + std::count_if(q.st.begin(), q.st.end(), own));
-        }
-        if (room >= (size_t) (P.need + ns)) return false;   // the usual way throws out nothing another prompt needs
-        size_t av = ppool.spare.size();   // the exchange tried on paper: a free piece whenever slot 0's conversation needs one
-        for (int j = 0; j < all; ++j) {
-            if (j >= have && j < npa) {
-                if (!av) return false;
-                --av;
+        if ((int) ppool.spare.size() >= P.need + ns) return false;   // the usual way throws out nothing
+        // the exchange tried on paper: a free piece whenever slot 0's conversation needs one; how many are missing
+        auto lack = [&] {
+            const Parked& B = park[(size_t) i];
+            long av = (long) ppool.spare.size(), low = 0;
+            for (int j = 0; j < all; ++j) {
+                if (j >= have && j < npa) low = std::min(low, --av);
+                if (j < npb && B.rows[(size_t) j].use_count() == 1) ++av;
             }
-            if (j < npb && own(park[(size_t) i].rows[(size_t) j])) ++av;
+            return (int) std::max(-low, (long) ns - av);
+        };
+        std::vector<Point> own = points_of(park[(size_t) i]);
+        if (lack() > 0) {
+            size_t room = ppool.spare.size();   // what the usual parking frees without throwing out another conversation
+            for (size_t j = 0; j < park.size(); ++j) {
+                const Parked& q = park[j];
+                if ((int) j != i && !q.pin && !q.keep && shelf_light(q)) room += (size_t) shelf_frees(q);
+            }
+            if (room >= (size_t) (P.need + ns)) return false;
+            const long id = park[(size_t) i].id, used = park[(size_t) i].used;
+            auto find = [&] {
+                for (size_t j = 0; j < park.size(); ++j)
+                    if (park[j].id == id) i = (int) j;
+            };
+            for (size_t j = park.size(); j-- > 0;) {
+                const Parked& q = park[j];
+                if (q.id == id || q.pin || q.keep || !park_starts(park[(size_t) i], q)) continue;
+                shelf_drop(j), find();
+            }
+            auto few = [](std::vector<Point>& v) {   // the last question's prompt, else the last one
+                if (v.empty()) return;
+                size_t o = v.size() - 1;
+                while (o > 0 && v[o].kind != Parked::ASK) --o;
+                if (v[o].kind != Parked::ASK) o = v.size() - 1;
+                const Point p = v[o];
+                v.assign(1, p);
+            };
+            for (size_t j = park.size(); j-- > 0 && lack() > 0;) {   // the forms that went on from it another way (the prompt leaves them there)
+                const Parked &q = park[j], &B = park[(size_t) i];
+                if (q.id == id || q.pin || q.keep || (q.toks.size() - B.toks.size()) * 4 > B.toks.size() || !park_starts(q, B)) continue;
+                shelf_drop(j), find();
+            }
+            if (lack() > 0) few(own), few(points);
+            if (const int l = lack(); l > 0) shelf_room((int) ppool.spare.size() + l, 1e300, true, used), find();
+            if (lack() > 0) own.clear(), points.clear();
+            if (lack() > 0) return false;
         }
-        if (av < (size_t) ns) return false;
         const auto t0 = std::chrono::steady_clock::now();
         sync();
         Parked a, b = std::move(park[(size_t) i]);
-        park.erase(park.begin() + i);
+        shelf_drop((size_t) i);
         a.toks = h, a.geo = geo_upto(0, na), a.rows = P.rows;
         P.rows.clear();
         const ParkLink L = park_link(0);
         const bool ident = nb <= kv_cache;
         const float* const ck[2] = {k[0].ck, k[1].ck};
-        if (park_checks()) a.sums = park_sums(0, na, rc ? ck : nullptr);
+        if (park_checks()) {
+            a.sums = park_sums(0, na, rc ? ck : nullptr);
+            for (Point& p : points) p.sums = park_sums(0, p.pos, nullptr, &p.st);
+        }
+        ParkLink still;   // the first pieces of b that others hold too (its instructions): still parked when b is in slot 0
+        while ((still.low + PARK_POS) <= nb && b.rows[still.rows.size()].use_count() > 1) still.rows.push_back(b.rows[still.rows.size()]), still.low += PARK_POS;
         auto there = [&](int j) {
             return (size_t) j < L.rows.size() && L.rows[(size_t) j] == b.rows[(size_t) j] && std::min((j + 1) * PARK_POS, nb) <= L.low - PARK_LAG;
         };
@@ -5130,14 +5375,22 @@ struct Engine {
         park_states(0, b.st, false);   // (behind it on each card's stream)
         sync();
         park_tops(a.rows, P.from, na);
-        a.used = ++park_clock;
-        park.push_back(std::move(a));
+        a.used = ++park_clock, a.kind = rc ? park_kind(h, na) : Parked::END;
+        for (Point& p : points) {   // (their rows are its first ones)
+            if (p.pos < pmin || p.pos >= na || point_in(park, p)) continue;
+            Parked q;
+            q.toks.assign(h.begin(), h.begin() + p.pos), q.geo = geo_upto(0, p.pos), q.st = std::move(p.st), q.sums = std::move(p.sums);
+            q.rows.assign(a.rows.begin(), a.rows.begin() + (p.pos + PARK_POS - 1) / PARK_POS);
+            q.used = ++park_clock, q.kind = p.kind, q.aside = p.kind == Parked::POINT;
+            shelf_add(std::move(q));
+        }
+        shelf_add(std::move(a));
         if (!(ident && kv_reident_slot(0, nb, false))) kv_empty();
         sync();
         hist = b.toks;
         set_slot_images(0, b.geo);
-        adopted();
-        plink[0] = ParkLink{};   // (nothing of it is parked now)
+        adopted(), points = std::move(own);
+        plink[0] = std::move(still);
         park_check(0, b, ident);
         std::fprintf(stderr, "q4e: slot 0's conversation (%d tokens) parked and a parked one (%d tokens) into slot 0 in %.1f ms, piece by "
                              "piece (parking first would have thrown out another)\n", na, nb,
@@ -6128,6 +6381,50 @@ class Served : public ServeEngine {
     // the next read's pictures: the read gives them to the slot it reads in (prefill: engine slot 0, read_in_slot: its slot),
     // after the conversations moved; the rows go after the read
     void set_images(const std::vector<Image>& images) override { pimg = images; }
+    // VIS: a picture's rows on both cards, in the reader's scratch (Reader::quiet) and on streams of their own; the weights wait in page-locked RAM
+    std::unique_ptr<Vit> vit;
+    cudaStream_t vst[2] = {}, vcp[2] = {};   // [card] the encoder's work, its copies
+    void start_pictures(const std::string& mmproj) {
+        if (!en.pf) throw std::runtime_error("the picture encoder works in the chunked read's memory (Q4E_PF)");
+        const auto t0 = std::chrono::steady_clock::now();
+        std::unique_ptr<Vit> v(new Vit(mmproj));
+        v->load();
+        for (int c = 0; c < 2; ++c) {
+            CK(cudaSetDevice(en.k[c].dev));
+            CK(cudaStreamCreateWithFlags(&vst[c], cudaStreamNonBlocking));
+            CK(cudaStreamCreateWithFlags(&vcp[c], cudaStreamNonBlocking));
+        }
+        CK(cudaSetDevice(en.k[0].dev));
+        std::fprintf(stderr, "q4e: pictures on the cards (VIS): %.2f GB of weights in page-locked RAM (%.1f s), up to %.2f GB a card lent by the reader\n", v->ram_bytes() / 1e9,
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), std::min(en.pf->pool_n[0], en.pf->pool_n[1]) / 1e9);
+        vit = std::move(v);
+    }
+    bool pictures() const override { return vit != nullptr; }
+    void picture(const std::string& pixels, const std::string& rows, int& nx, int& ny) override {
+        struct File {
+            std::FILE* f;
+            ~File() {
+                if (f) std::fclose(f);
+            }
+        } in{std::fopen(pixels.c_str(), "rb")};
+        int32_t h[3] = {};
+        if (!in.f || std::fread(h, 4, 3, in.f) != 3 || h[0] != 0x31424752) throw std::runtime_error(pixels + " is not a prepared picture");
+        if (const char* why = Vit::bad_grid(h[1], h[2])) throw std::runtime_error(why);
+        Vit::Card k[2];
+        for (int c = 0; c < 2; ++c) k[c] = {en.k[c].dev, vst[c], vcp[c], en.pf->pool[c], en.pf->pool_n[c]};
+        if (Vit::need(h[1], h[2], 2) > std::min(k[0].bytes, k[1].bytes)) throw std::runtime_error("a picture of " + std::to_string(Vit::rows(h[1], h[2])) + " rows needs more memory than the reader lends");
+        std::vector<uint8_t> px((size_t) h[1] * h[2] * 768);
+        if (std::fread(px.data(), 1, px.size(), in.f) != px.size()) throw std::runtime_error(pixels + " is too short");
+        nx = h[1] / 2, ny = h[2] / 2;
+        std::vector<float> out((size_t) nx * ny * Vit::width());
+        en.pf->quiet();
+        vit->run(k, 2, px.data(), h[1], h[2], out.data());
+        CK(cudaSetDevice(en.k[0].dev));
+        const int32_t hd[5] = {0x31455653, nx * ny, nx, ny, Vit::width()};
+        File to{std::fopen(rows.c_str(), "wb")};
+        const bool ok = to.f && std::fwrite(hd, sizeof hd, 1, to.f) == 1 && std::fwrite(out.data(), 4, out.size(), to.f) == out.size() && std::fflush(to.f) == 0;
+        if (!ok) throw std::runtime_error("cannot write " + rows);
+    }
     void set_pin_prefix(const int* ids, int n) override { en.set_pin_prefix(ids, n); }
     std::vector<Image> pimg;
     bool is_eos(int t) const override { return t == 248046 || t == 248044; }
@@ -6143,8 +6440,20 @@ class Served : public ServeEngine {
         en.reset();
         return 0;
     }
+    // where the opening of the reply begins in a prompt's last tokens (<|im_start|>assistant and its <think> ...; the messages that
+    // begin in the last TMAX tokens): the prompt's checkpoint goes there (31 Dec). It lay before the last token until now, and a prompt
+    // whose reply came back written another way went on from nothing: one program's empty closing message parted 6 tokens before the end,
+    // and all of its 41,000 tokens were read again. Q4E_REPLY_HEAD=0: as before
+    static int reply_head(const int* ids, int n) {
+        static const bool on = [] { const char* e = std::getenv("Q4E_REPLY_HEAD"); return !(e && std::string(e) == "0"); }();
+        int at = n - 1;
+        for (int i = n - 1; on && i >= 0 && i >= n - TMAX; --i)
+            if (ids[i] == 248045) at = i;   // <|im_start|>
+        return at;
+    }
     int prefill(const int* ids, int n, const std::function<bool(int)>& chunk_done) override {
         en.settle();
+        en.read_end = -1, ++en.park_turn;
         mout_gone();
         d2_reply();
         drate.reply(), have_com = false;
@@ -6165,34 +6474,31 @@ class Served : public ServeEngine {
         catch_up(ids[0]);
         const int pos0 = (int) en.hist.size();
         if (pos0 + n > MAXPOS) throw std::runtime_error("q4e serve: past the KV's " + std::to_string(MAXPOS) + " positions");
+        const int head = reply_head(ids, n);
         int nxt = -1, start = 0;
-        if (en.pf && n - 1 >= en.pf_min) {   // all but the last token in chunks (with the MTP layer's cache of their pairs)
+        if (en.pf && head >= en.pf_min) {   // all but the last few tokens in chunks (with the MTP layer's cache of their pairs)
             il_ok = reading0;   // a batch slot's read: the other slots' windows may go between its chunks (none at its end)
             struct Il {
                 bool& f;
                 ~Il() { f = false; }
             } il_end{il_ok};
-            if (!en.pf->read(ids, n - 1, pos0, chunk_done)) {
+            if (!en.pf->read(ids, head, pos0, chunk_done)) {
                 pend.on = false;
                 d0 = -1;
+                en.park_points();
                 return -1;
             }
-            start = n - 1;
+            start = head;
         }
-        // pin='s prefix as an entry of its own (Strata): the checkpoint the read's chunk at the boundary took (pin_boundary)
-        // becomes a parked entry — rows 0..N and the states at N — that park_find gives every branch off the prefix, kept
-        // out of the eviction. Does nothing without pin= or without a checkpoint at the boundary (a short prompt read in
-        // windows has none)
-        en.park_pin_prefix();
-        // windows of TMAX up to the last token, a checkpoint, then the last token alone (the same bits as any split). The last token
+        // windows of TMAX up to the opening of the reply, a checkpoint, then the rest in one (the same bits as any split). The last token
         // read alone (the rest kept: a parked prompt back, the same prompt again) checkpoints too when there is none just before it:
         // Strata's server cuts a reply at its thinking budget and sends the prompt again with the thinking, which goes back there
         // (11 Dec: without it a parked prompt that came back read all 15,845 tokens again, 9 s, instead of the thinking's 1,007)
         bool ck_new = false;
         memlog("the read done");
         for (int i = start; i < n;) {
-            if (i == n - 1 && (n > 1 || en.ck_pos != pos0)) en.save_ckpt(), ck_new = true, memlog("the checkpoint saved");
-            const int T = i < n - 1 ? std::min(TMAX, n - 1 - i) : 1;
+            if (i == head && en.ck_pos != pos0 + head) en.save_ckpt(), ck_new = true, memlog("the checkpoint saved");
+            const int T = i < head ? std::min(TMAX, head - i) : n - i;   // (the last window from the checkpoint to the end: at most TMAX)
             en.window(ids + i, T, pos0 + i, nx.data(), nullptr);
             if (en.d2) en.d2->keep(0, T, en.hist);
             nxt = nx[T - 1];
@@ -6207,15 +6513,18 @@ class Served : public ServeEngine {
             if (!chunk_done(i + T)) {
                 pend.on = false;
                 d0 = -1;
+                en.park_points();
                 return -1;
             }
             i += T;
         }
-        // the conversation as read up to the prompt's last token but one (its checkpoint) parked, for the same prompt sent again or a
+        en.read_end = (int) en.hist.size();
+        // the conversation as read up to the opening of the reply (its checkpoint) parked, for the same prompt sent again or a
         // longer one that goes on from it (Q4E_PARK_PROMPT_MAX: of up to so many positions; 32768 until 29 Dec, when its copy came down to its new rows and its states: then a longer
         // conversation whose reply did not come back as it was written was read again from the last 65536 on, or whole when another one had been in slot 0)
         static const int ppmax = std::getenv("Q4E_PARK_PROMPT_MAX") ? std::atoi(std::getenv("Q4E_PARK_PROMPT_MAX")) : INT_MAX;
         if (ck_new && en.ck_pos > 0 && en.ck_pos <= ppmax && !en.k[0].slots.empty()) en.park_slot(0, true);
+        en.park_points();   // (their rows are the prompt's: only its states each)
         return nxt;
     }
     void verify(const int* win, int n, int* next) override {
@@ -6353,7 +6662,7 @@ class Served : public ServeEngine {
         if (h0 + slot_spare() > cap(k)) return 0;
         // swap: this one parked, slot 0's moved over it, this one back into slot 0
         const std::vector<int> mine = en.slot_hist(k);
-        en.park_slot(k);
+        en.park_slot(k, false, false, true);
         int plen = 0;
         const int pi = en.park_find(mine.data(), h, plen);
         if (pi < 0 || plen != h) return 0;   // (not parked: the host pool has no room for it)
@@ -6386,8 +6695,10 @@ class Served : public ServeEngine {
         // (11 Dec: one that shares the prompt but has no checkpoint there keeps nothing; it beat the parked prompt, which then
         // was read again whole). The prompt's last token is always read, so a slot or a parked conversation is of use only up to
         // n - 1 tokens
-        // (17 Dec) the prompt goes on from 90 % or more of slot 0's conversation: its tail is a dead branch, parked softly
-        const bool soft = (long) own * 10 >= (long) en.hist.size() * 9;
+        // (17 Dec) the prompt goes on from 90 % or more of slot 0's conversation: its tail is a dead branch, parked softly (31 Dec: not when
+        // they share only their program's instructions, pin='s prefix: a short conversation is mostly those; and when they share half of what follows those)
+        const long over = (long) own - (long) en.pin_prefix.size(), rest = (long) en.hist.size() - (long) en.pin_prefix.size();
+        const bool soft = over > 0 && ((long) own * 10 >= (long) en.hist.size() * 9 || (!en.pin_prefix.empty() && over * 2 >= rest));
         const int upto = std::min(own, n - 1);
         const int keep = upto >= (int) en.hist.size() ? (int) en.hist.size() : en.best_ckpt(upto);
         int best = -1, bl = keep;
@@ -6402,6 +6713,7 @@ class Served : public ServeEngine {
         bool from_park = pi >= 0 && plen > (best >= 0 ? bl : keep + 64);
         if (best < 0 && !from_park) {
             if (own < (int) en.hist.size()) en.park_slot(0, false, soft);   // the read keeps only the shared start of slot 0's conversation
+            else en.park_end();
             return;
         }
         bool swapped = false;
@@ -6450,7 +6762,8 @@ class Served : public ServeEngine {
         const std::vector<int>& hk = en.slot_hist(k);
         int plen = 0;
         int pi = en.park_find(ids, n - 1, plen);
-        if (!(common(hk) == (int) hk.size() && (int) hk.size() < n && (int) hk.size() >= plen)) {
+        // (31 Dec: an empty slot too. move_engine leaves the states of a conversation that went on in slot 0, and the prompt was read on top of them)
+        if (hk.empty() || !(common(hk) == (int) hk.size() && (int) hk.size() < n && (int) hk.size() >= plen)) {
             if (pi >= 0) en.park_touch(pi);
             en.park_slot(k);   // its conversation, before the read writes over it
             pi = en.park_find(ids, n - 1, plen);   // the parking moves the parked conversations' indices
@@ -7097,7 +7410,7 @@ class Served : public ServeEngine {
         return k;
     }
     bool plans_drafts() const override { return by_rate; }
-    std::string info() const override { return std::string("mtp=") + (mtp ? "nextn" : "off") + (by_rate ? " drafts=rate" : ""); }
+    std::string info() const override { return std::string("mtp=") + (mtp ? "nextn" : "off") + (by_rate ? " drafts=rate" : "") + (vit ? " vis=1" : ""); }
     long conversation_cache_mib() const override { return (long) (Engine::park_cap() >> 20); }
 
   private:
@@ -7274,6 +7587,13 @@ int serve_main(int argc, char** argv) {
     b.lookup = std::min(a.lookup, lv ? std::min(std::atoi(lv), TMAX - 1) : TMAX - 1);
     Served s(en, mtp);
     s.mtp_cap = std::max(1, b.spec);
+    if (const char* m = std::getenv("Q4E_VIT"); a.vision && m && *m) {   // the picture encoder's file (mmproj); without it, or when it cannot be used: no VIS
+        try {
+            s.start_pictures(m);
+        } catch (const std::exception& ex) {
+            std::fprintf(stderr, "q4e: no pictures on the cards: %s\n", ex.what());
+        }
+    }
     return serve(s, b);
 }
 }  // namespace q4e

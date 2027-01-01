@@ -106,6 +106,28 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **31 Dec 2026 (evening):** ⚡ **Qwen4-35B-A3B on q4e stops reading the same prompt again, and the cards encode its pictures.** Strata's server, two P100 at 125 W (185 W during long reads), against the build of 30 December.
+  - **Prompts that go back.** Most of the model's layers are recurrent, so the engine can go back in a conversation only to a place where it saved their states. A prompt had one, right before its last token, and one every 65,536 tokens. A program that changed the
+    last few tokens had everything read again: an assistant on our server did it with each of its steps, 41,000 tokens and 17 s. Now the states are saved before the opening of the reply and at points along the read, 4,096 tokens apart near the end and farther
+    apart behind. That assistant's next step begins after 0.31-0.34 s, a chat app's next question with the time in it after 0.4-0.6 s (~4), the next question on a 27,000-token document after 1.4-1.8 s (~14).
+  - **Instructions read once.** With `"auto_pin": true` the server marks a system prompt with its tools as a shared prefix (stein3's `pin=`, [#54](https://github.com/Megla123/Scream-P100/pull/54)), and the engine keeps several of them instead of one. A new conversation behind
+    22,500 tokens of instructions begins after 0.19 s instead of 9-10.
+  - **A full pool gives up what is cheapest to read again.** It used to throw out older forms of the conversation it was parking, the very places a prompt goes back to.
+  - **Pictures on the cards** (`src/q4e_vit.cu`): 640 × 480 in 0.21 s instead of 5.1 on our 16 cores, a screenshot of 1280 × 800 in 0.84-0.90 s instead of 24, the same bits on one card as on two, and several hundred times closer to double precision than the CPU's encoder. The weights stay in RAM and the
+    encoder works in the memory that a prompt's chunk uses, so the K/V cache loses nothing. A picture goes in between two windows of another chat's reply. `strata-vision` on the CPU stands by, and other cards still use it.
+  - **Repaired:** since 10 December a short new prompt read in an extra slot that a longer conversation had just left went on from that conversation's recurrent states. It took the four-chat config and a very long conversation being written in slot 0.
+  - The kernels that read and write text are the ones from before. Pull, rebuild, run `setup.sh` again; a config from before needs [a few lines](Q4E.md#pictures). [How it works](Q4E.md#a-prompt-that-goes-back-31-dec-2026).
+- **31 Dec 2026:** 🤝 **Two contributions merged, and reports from other cards.**
+  - **q4e with 64 GB of RAM or less** (willtejeda, [#134](https://github.com/Megla123/Scream-P100/pull/134)): while the weights are read, the kernel moved part of the token table into swap, and nothing said so. `setup.sh` now has the table page-locked on such machines.
+    Two P100 with 48 GB: q4e had 5.9 GB in swap and now 0.5, the first 20k prompt after a start 817 -> 1,266 tok/s, a story 187 -> 218. The same bits. A config from before needs the line by hand
+    ([how](Q4E.md#parked-conversations)).
+  - **Newer Linux** (guylain-lavoie, [#136](https://github.com/Megla123/Scream-P100/pull/136)): with glibc 2.41 (Debian 13) CUDA 12.8 does not compile. q4e's build has had a way around that since 27 Dec; now the builds of Mistral, Glimmer, Hy4.1, DeepSeek and Inkling
+    have it, too. Where the compiler works without it, nothing changes. We compiled the sources of all five with the new flags on Ubuntu 24.04; on Debian 13 the contributor ran the check and the host files, and nobody has
+    reported a whole build there yet. Flash-Next's own build (`build.sh`) and the picture encoders do not have it.
+  - **404 Engine's launch for the experts on P40, Titan Xp and P5000** (from spamferkel's numbers, [#131](https://github.com/Megla123/Scream-P100/issues/131)): it added in f16 for every weight of a Q6_K matrix, which these cards do at 1/64 of the f32 rate. Now it adds in f32
+    there, to the same bits; the P100's code is the one from before. Not measured on a card yet ([more](Q4E.md#tesla-p40-sm_61-24-gb-cards)).
+  - **Reports:** Mistral 5 Nano's build of 31 Dec on two Titan Xp (dexmac221) and on two P40 (spamferkel; both [#81](https://github.com/Megla123/Scream-P100/issues/81), [numbers](../engine-m5n/README.md#other-cards)), q4e's new switches on two P40 without peer access (spamferkel), and two forks that run
+    q4e and m5n on V100 ([#135](https://github.com/Megla123/Scream-P100/issues/135), [#137](https://github.com/Megla123/Scream-P100/issues/137)).
 - **30 Dec 2026 (afternoon and evening):** 🤝 **Seven contributions merged.**
   - **q4e without P2P** (spamferkel, [#129](https://github.com/Megla123/Scream-P100/pull/129)): the 4-bit head that came with 404 Engine's kernels wrote into the other card's memory, so where the cards cannot reach each other the engine ended at its first token
     ([#128](https://github.com/Megla123/Scream-P100/issues/128)). It stays off there now. With the exchange through host memory our two cards wrote the same 23 texts as card to card.

@@ -68,14 +68,87 @@ else
   done
   [ -n "${HOST_CXX:-}" ] || { echo "build.sh: no host C++ compiler CUDA $CUDA_VER accepts (gcc $gcc_max at most)" >&2; exit 1; }
 fi
+NV=("$NVCC" -O2 -std=c++17 -arch=$ARCH "${P5000_DEF[@]}" -ccbin "$HOST_CXX")
+# The CUDA translation units get a toolchain probe first:
+#   - glibc 2.41 declares C23 cospi/sinpi/cospif/sinpif, whose noexcept specification conflicts with CUDA 12.8's
+#     declarations; -U_GNU_SOURCE keeps glibc's declarations out of the CUDA compile, but also hides the GNU pthread
+#     and CPU-affinity declarations this engine uses, hence the shared compatibility header;
+#   - the default flags are tried first so that, once a CUDA toolkit guards its declarations against glibc's C23
+#     ones, the workaround stops being applied automatically (no glibc/CUDA version table here).
+# gguf_min.cpp compiles in the same nvcc commands, so the fallback flags and the compatibility header apply to it too.
+NV_PROBE=("${NV[@]}")
+probe_src="$B/.ink2_toolchain_probe.cu"
+probe_obj="$B/.ink2_toolchain_probe.o"
+probe_log="$B/.ink2_toolchain_probe.log"
+probe_cleanup() { rm -f -- "$probe_src" "$probe_obj"; }
+trap probe_cleanup EXIT
+cat > "$probe_src" <<'EOF'
+// build.sh toolchain probe: CUDA headers must coexist with glibc's C23 math declarations, libstdc++'s pthread clock
+// functions and the CPU-affinity declarations inkling2 pins its threads with (the two sides of the glibc/CUDA flag split).
+#include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <math.h>
+#include <cmath>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <pthread.h>
+#include <sched.h>
+__global__ void ink2_probe_kernel(float* p) { p[0] = 1.f; }
+int main() {
+    std::atomic<int> a{0};
+    (void)a.load();
+    std::thread t([]{});
+    t.join();
+    std::timed_mutex tm;
+    std::recursive_timed_mutex rtm;
+    (void)tm.try_lock_for(std::chrono::milliseconds(1));
+    (void)rtm.try_lock_for(std::chrono::milliseconds(1));
+    std::mutex m;
+    std::condition_variable cv;
+    std::unique_lock<std::mutex> l(m);
+    cv.wait_for(l, std::chrono::milliseconds(1));
+    cv.wait_until(l, std::chrono::steady_clock::now());
+    cpu_set_t s;
+    CPU_ZERO(&s);
+    CPU_SET(0, &s);
+    (void)CPU_ISSET(0, &s);
+    (void)CPU_COUNT(&s);
+    (void)CPU_SETSIZE;
+    (void)pthread_setaffinity_np(pthread_self(), sizeof s, &s);
+    (void)pthread_getaffinity_np(pthread_self(), sizeof s, &s);
+    (void)sched_setaffinity(0, sizeof s, &s);
+    (void)sched_getaffinity(0, sizeof s, &s);
+    return 0;
+}
+EOF
+: > "$probe_log"
+if "${NV_PROBE[@]}" -c -o "$probe_obj" "$probe_src" >> "$probe_log" 2>&1; then
+  NVC=("${NV_PROBE[@]}")
+  echo "build: CUDA toolchain probe: default CUDA flags work"
+else
+  printf '\n--- retrying with the glibc/CUDA compatibility flags ---\n' >> "$probe_log"
+  NVC=("${NV_PROBE[@]}" -U_GNU_SOURCE -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -include "$H/../scripts/glibc_cuda_compat.h")
+  if "${NVC[@]}" -c -o "$probe_obj" "$probe_src" >> "$probe_log" 2>&1; then
+    echo "build: CUDA toolchain probe: using -U_GNU_SOURCE + scripts/glibc_cuda_compat.h (glibc C23 math vs CUDA headers)"
+  else
+    cat "$probe_log" >&2
+    echo "build: CUDA toolchain probe failed with default flags and with the glibc compatibility flags (log: $probe_log)" >&2
+    exit 1
+  fi
+fi
+rm -f -- "$probe_src" "$probe_obj" "$probe_log"
+trap - EXIT
 echo "== ink2_v1 (nvcc $ARCH, host compiler $HOST_CXX)"
-(cd src && "$NVCC" -O2 -std=c++17 -arch=$ARCH "${P5000_DEF[@]}" -ccbin "$HOST_CXX" -o "$B/ink2_v1" ink2_v1.cu gguf_min.cpp -lcublas)
+(cd src && "${NVC[@]}" -o "$B/ink2_v1" ink2_v1.cu gguf_min.cpp -lcublas)
 echo "== ink2_1c (one card, nvcc $ARCH, host compiler $HOST_CXX)"
-(cd src && "$NVCC" -O2 -std=c++17 -arch=$ARCH "${P5000_DEF[@]}" -ccbin "$HOST_CXX" -DINK2_NC=1 -DINK2_RING=2048 -o "$B/ink2_1c" ink2_v1.cu gguf_min.cpp -lcublas)
+(cd src && "${NVC[@]}" -DINK2_NC=1 -DINK2_RING=2048 -o "$B/ink2_1c" ink2_v1.cu gguf_min.cpp -lcublas)
 echo "== ink2_tpb (several conversations at once: slots and batches, nvcc $ARCH, host compiler $HOST_CXX)"
-(cd src-tpb && "$NVCC" -O2 -std=c++17 -arch=$ARCH "${P5000_DEF[@]}" -ccbin "$HOST_CXX" -I../src -o "$B/ink2_tpb" ink2_tpb.cu ../src/gguf_min.cpp -lcublas -lpthread)
+(cd src-tpb && "${NVC[@]}" -I../src -o "$B/ink2_tpb" ink2_tpb.cu ../src/gguf_min.cpp -lcublas -lpthread)
 echo "== ink2_pp (several conversations at once: a pipeline over the two cards, nvcc $ARCH, host compiler $HOST_CXX)"
-(cd src-pp && "$NVCC" -O2 -std=c++17 -arch=$ARCH "${P5000_DEF[@]}" -ccbin "$HOST_CXX" -DINK2_RING=2048 -I../src -o "$B/ink2_pp" ink2_pp.cu ../src/gguf_min.cpp   -lcublas -lpthread)
+(cd src-pp && "${NVC[@]}" -DINK2_RING=2048 -I../src -o "$B/ink2_pp" ink2_pp.cu ../src/gguf_min.cpp   -lcublas -lpthread)
 LC=690b87d; LB=$B/llama.cpp
 if [ ! -f "$LB/CMakeLists.txt" ] && [ "$MODE" = --p5000 ] && [ -d "$H/build/llama.cpp" ]; then
   ln -s "$H/build/llama.cpp" "$LB"   # CPU-only tokenizer/vision tools are shared with the default build

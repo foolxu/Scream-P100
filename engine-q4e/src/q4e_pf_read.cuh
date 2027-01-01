@@ -497,7 +497,8 @@ struct Bufs {
     __half *mxn = nullptr, *mlo = nullptr;
     void alloc(int tm, cudaStream_t s, bool mtp) { alloc_card(this, 1, tm, s, mtp); }
     // a card's nh halves of up to tm tokens, all on its main stream s
-    static void alloc_card(Bufs* b, int nh, int tm, cudaStream_t s, bool mtp) {
+    // -> its scratch: one allocation, of which a chunk writes every buffer before it reads it (so it can be lent between two chunks: Reader::quiet)
+    static std::pair<char*, size_t> alloc_card(Bufs* b, int nh, int tm, cudaStream_t s, bool mtp) {
         for (int h = 0; h < nh; ++h) {
             Bufs& x = b[h];
             x.TM = tm;
@@ -510,8 +511,10 @@ struct Bufs {
         }
         Carve n;
         lay(n, b, nh, tm, mtp);
-        Carve c{dmal<char>(n.used + (2u << 20))};   // k_gemm3 reads token rows up to a whole tile (their sums are not written)
+        const size_t all = n.used + (2u << 20);
+        Carve c{dmal<char>(all)};   // k_gemm3 reads token rows up to a whole tile (their sums are not written)
         lay(c, b, nh, tm, mtp);
+        return {c.base, all};
     }
     // the bytes of a card's two halves of tm tokens (all but a few small ones: make_reader's choice of the chunk)
     static size_t card_bytes(int tm, bool mtp) {
@@ -986,6 +989,8 @@ struct Reader {
     int TM = 2048;             // a chunk's tokens
     bool mtp = false;          // the MTP layer's cache over the pairs too
     Bufs b[2][2];              // [card][half]
+    char* pool[2] = {};        // [card] their memory, and its bytes
+    size_t pool_n[2] = {};
     Stage stage[2];            // [card] (two tiers)
     cudaStream_t xs[2];        // each card's exchange stream
     cudaEvent_t P[2][2], X[2][2];
@@ -1012,7 +1017,7 @@ struct Reader {
         ReadPower::get().at_start();   // Q4E_READ_POWER: a limit left at W by an engine that was killed mid-read goes back
         for (int c = 0; c < 2; ++c) {
             CK(cudaSetDevice(en.k[c].dev));
-            Bufs::alloc_card(b[c], 2, (TM + 1) / 2 + 4, en.k[c].st, mtp);
+            std::tie(pool[c], pool_n[c]) = Bufs::alloc_card(b[c], 2, (TM + 1) / 2 + 4, en.k[c].st, mtp);
             for (int h = 0; h < 2; ++h) {
                 CK(cudaEventCreateWithFlags(&P[c][h], cudaEventDisableTiming));
                 CK(cudaEventCreateWithFlags(&X[c][h], cudaEventDisableTiming));
@@ -1073,6 +1078,17 @@ struct Reader {
             CK(cudaHostAlloc(&h_pemb[s], (size_t) TM * N * 4, cudaHostAllocPortable));
             CK(cudaHostAlloc(&h_memb[s], (size_t) TM * N * 4, cudaHostAllocPortable));
         }
+    }
+    // everything queued on both cards ends, the reader's side streams' too: until the next chunk the scratch (pool) is free
+    void quiet() {
+        en.sync();
+        for (int c = 0; c < 2; ++c) {
+            CK(cudaSetDevice(en.k[c].dev));
+            CK(cudaStreamSynchronize(xs[c]));
+            if (gs[c]) CK(cudaStreamSynchronize(gs[c]));
+            if (stage[c].cs) CK(cudaStreamSynchronize(stage[c].cs));
+        }
+        CK(cudaSetDevice(en.k[0].dev));
     }
     void mark(const char* name) {
         if (!timing) return;
@@ -1606,17 +1622,16 @@ struct Reader {
         }
         d2_from = std::max(pos0, pos0 + n - D2WIN);
         int prev = -1, ps = 0;   // the chunk before: its end (tokens), its set
-        // pin='s prefix end inside this read (pin=): the chunk that would cross it ends there and a host checkpoint is
-        // taken there (Strata's checkpoint at the boundary); -1: this read does not pass it
+        // pin='s prefix end inside this read (pin=): the chunk that would cross it ends there and a point is taken there
+        // (Strata's checkpoint at the boundary); -1: this read does not pass it
         const int pe = en.pin_boundary(ids, n, pos0);
         for (int i = 0; i < n;) {
             int T = std::min(TM, n - i);
             if (pe > 0 && pos0 + i < pe && pe < pos0 + i + T) T = pe - (pos0 + i);
             const int s = nchunk & 1;
             chunk(ids + i, T, pos0 + i);
-            const int ce = Engine::ckp_every();   // a host checkpoint at the chunk that crosses a multiple of ce positions,
-            if ((pe > 0 && pos0 + i + T == pe) || (ce > 0 && (pos0 + i + T) / ce > (pos0 + i) / ce))   // or at pin='s boundary
-                en.save_hckpt();
+            const bool pin = pe > 0 && pos0 + i + T == pe;   // a point at pin='s boundary, or where one is due
+            if (pin || en.ckpt_due(pos0 + i, pos0 + i + T, pos0 + n)) en.save_point(pin);
             collect();
             i += T;
             if (prev >= 0) {

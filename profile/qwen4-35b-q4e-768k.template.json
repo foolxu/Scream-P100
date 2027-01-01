@@ -2,6 +2,7 @@
  "tokenizer": "{{TOKENIZER}}",
  "model_name": "qwen4-35b-a3b-ud-q4_k_xl",
  "family": "qwen4",
+ "auto_pin": true,
  "port": 8080,
  "gpu": "0,1",
  "drafting": "mtp",
@@ -15,6 +16,8 @@
   "model": "{{MODELS}}/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
   "gpu": false,
   "max_tokens": 1024,
+  "engine": true,
+  "prep": "{{Q4E_VIS}}",
   "cuda_device": 0
  },
  "args": [
@@ -48,6 +51,7 @@
   "Q4E_PF_QSA2": "1",
   "Q4E_ON": "qhead,rec,att1,joint,gdns,leap,leapflow@1-5,mix5,moez,solo,ehw,khead,dhead,kdense,kple,i2f@2-8,routerw,ehtwo,couple",
   "Q4E_COUPLE": "1",
-  "Q4E_DRAFT_RATE": "1"
+  "Q4E_DRAFT_RATE": "1",
+  "Q4E_VIT": "{{MODELS}}/mmproj-F16.gguf"
  }
 }

@@ -192,7 +192,63 @@ the thinking were provoked: `</think>` was forbidden and `<tool_call>` made like
 An earlier turn's thinking that a client sends back as `reasoning` (vLLM's and OpenRouter's name) is read like
 `reasoning_content`. v0.2.9 dropped it, so the model did not see its own earlier thoughts.
 
-**To get this on an installed q4e**, pull and run the patch again on the Strata folder, then restart the server. No rebuild:
+### Loops
+
+(31 Dec 2026) An agent on Qwen4 sometimes runs the same tool call again and again and gets the same result every time. Each step is a
+correct request of its own, so nothing in v0.2.9 sees it. Every copy in the context makes the next one likelier, so the model
+seldom leaves by itself (QwenLM/Qwen4 #16 and #34, other engines too). The server now has a guard, `engine-q35/serve_extra/loops.py`:
+
+| What repeats | When it counts | What happens |
+|---|---|---|
+| the same calls with the same results | 3 steps in a row | the model gets a note after the result: what repeats, and to do something else |
+| the same, but the results differ in numbers, times or ids | 4, 8, 16 ... steps in a row | a note; nothing is left out, as the numbers may be a job's progress |
+| a long call (a script) with a word changed, the same results | 4 steps in a row | the same note |
+| a cycle of 2-5 steps, the same calls and results | 2 rounds (4 when numbers in the results differ) | the same note |
+| the same results again after the note | 1 or 2 more | the model sees only the first copy and the note; the repeats are left out of its prompt |
+| the same block of the thinking | 3 times over 2,000 characters | the thinking is closed and the model answers |
+| the same block of the answer, or of a call's arguments | 8 times over 16,000 or 40,000 characters | the reply ends with `finish_reason: length` |
+
+- The guard is on for `"family": "qwen4"`. `"loop_guard": false` in the config turns it off.
+- A conversation without a loop gets the same prompt as before, and its reply is not touched.
+- The client's own history stays as it is. Only the prompt changes, and only as a function of the messages, so the next request has the
+  same prompt again. Leaving the repeats out changes the prompt once per loop, and the engine reads it again that one time.
+- The server says so on stderr each time: `loop guard: bash: 4 times the same result (same): the model gets a note, the repeats are left out`.
+- An agent that waits for a job by asking for its status gets the note too: it says to wait longer before the next look.
+
+Measured with the real model (Q4_K_XL, 125 W a card, the model card's sampling) on loops from real agent work, 9,500-35,000 tokens
+long. The table counts the replies that ran the looped call once more, half of them with thinking:
+
+| The loop so far | Without the guard | A note alone (a system message) | The guard as it is |
+|---|---|---|---|
+| a script or a search, 3 times | 15 of 16 | 2 of 16 | 1 of 24 |
+| the same script, 21 times | 8 of 8 | 8 of 8 | 0 of 12 |
+| three loops of 5 or 6 times | | | 0 of 36 |
+
+- An agent set in front of the first loop, thinking off, went on for 8 or 9 steps, three times each way. Without the guard every step
+  was the same script again. With it the agent repeated it once and did something else in all the other steps.
+- An agent told to wait for a build that never ends, thinking off, asked for its status up to 8 times in a row and never waited in
+  between. With the guard it asked at most 3 times in a row and put `sleep 30`, `60`, `120` between the looks (two runs each way).
+- A thinking that could not end (`</think>` forbidden) went round in circles after about 2,800 tokens. The guard closed it, and the
+  answer was right. An answer that wrote one line without end was stopped after 3,876 tokens.
+- In six replies to three hard questions and in three greedy agent steps, all without a loop, the guard did nothing.
+- A search over about 4,000 steps of real agent work with Qwen4 found one conversation with a loop and no false alarm.
+
+The guard breaks a loop, it does not keep the model from starting one.
+
+Strata's own `"reasoning_loop_recovery"` stays off. It looks for passages of 12 words that come back anywhere in the last 2,000
+words, and a long normal thinking about code has those.
+
+### Two parts for q4e only
+
+(31 Dec 2026) They sit behind config keys of their own, and [q4e](Q4E.md) has to be rebuilt for them:
+
+- `"auto_pin": true`: the server marks the system prompt with its tools, from 1,024 tokens on, as the shared prefix of every request without
+  pictures that names none itself (`pin=N`; [what q4e does with it](Q4E.md#a-prompt-that-goes-back-31-dec-2026)).
+- `"engine": true` and `"prep"` in the `vision` part: q4e encodes the pictures on the cards, and `strata-vision` is started only for one that the
+  cards cannot take ([more](Q4E.md#pictures)).
+
+**To get the parser rules and the loop guard on an installed q4e**, pull and run the patch again on the Strata folder, then restart the server.
+No rebuild:
 
 ```bash
 git pull
@@ -204,7 +260,7 @@ The tests are in `engine-q35/serve_tests/`. Copy them into the taught checkout's
 ```bash
 cp engine-q35/serve_tests/test_*.py "$STRATA/serve/"
 (cd "$STRATA" && .venv/bin/python -m unittest serve.test_tool_name_case serve.test_parser_think_end_quotes \
-  serve.test_closing_tag_stub serve.test_parser_other_families serve.test_call_in_thinking)
+  serve.test_closing_tag_stub serve.test_parser_other_families serve.test_call_in_thinking serve.test_loop_guard)
 ```
 
 ## A DFlash 2 drafter beside the MTP layer (`FNX_DFLASH2`, off by default)

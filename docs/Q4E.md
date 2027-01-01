@@ -198,6 +198,8 @@ can keep. Through Strata's server, 125 W, a 14,768-token prompt, 1,500 tokens (c
 | sampled (0.7), slot 0 holding the last cut's resubmission | 20.4 s, first token after 8.7 s | **12.0 s**, first token after 0.3 s |
 | answers (greedy and seeded) | | the same, character for character |
 
+Since 31 Dec there are more places to go back to: [A prompt that goes back](#a-prompt-that-goes-back-31-dec-2026).
+
 ### Two agents' long conversations parked (11 Dec 2026, evening)
 
 Two Hermes agents at once with conversations past 32k (a main agent at 60-100k, a delegated one at 130-150k) both run in
@@ -210,7 +212,8 @@ tokens, 35-49 s each), and the delegated agent's 145k once (128k read again, 78 
 Now, when no gap fits, the pool is compacted if the room is there in all (a memmove a card, a thread each). When it is
 not, a parked conversation's older forms go first (one that shares at least 90 % of itself with the conversation parked
 now: the turn it goes on from), then the oldest. A prompt parked as read (up to `Q4E_PARK_PROMPT_MAX`) is never an older
-form: when a reply does not come back as the model wrote it, the next prompt goes on from that prompt only.
+form: when a reply does not come back as the model wrote it, the next prompt goes on from that prompt only. (Since 31 Dec a
+full pool [gives up what is cheapest to read again](#a-prompt-that-goes-back-31-dec-2026).)
 
 `bench/two_agents.py`: two agents, each a system prompt, one task and a tool that returns the next lines of a source file
 (500 and 380 lines a call), the replies sent back as they came (reasoning included), 8 turns each, one at a time, greedy,
@@ -530,7 +533,8 @@ bash setup.sh DATA --model qwen4_35b --engine q4e --p5000   # the 768k profile; 
 bash run.sh DATA
 ```
 
-Pictures are the P100's CPU encoder: `setup.sh` builds `strata-vision` and downloads the projector unless
+Pictures are encoded on the CPU (the P100's [encoder on the cards](#pictures) has not run on a P5000 yet): `setup.sh` builds
+`strata-vision` and downloads the projector unless
 `--no-pictures`; on the CPU path the encoder hides the cards before CUDA starts, so the P5000's sm_61 does not matter.
 `--pictures-gpu` (the encoder on a card) is not enabled for `--p5000`. mdh-technics checked the CPU path on 15 Dec 2026:
 a 64 x 64 red square came back as "Red" with the encoder on the CPU.
@@ -614,16 +618,19 @@ the P100's kernels and bits.
 | `Q4E_SLOT_TIER` | auto | extra slots' K/V: `auto` keeps a slot on the cards when it fits beside slot 0's least cache, else host-tiers it (and moves the slot's pooled keys to host memory if needed); `host`/`1`/`on` forces host tiers; `card`/`0`/`off` keeps the old card-resident plan and drops slots that do not fit |
 | `Q4E_KV_KEEP_TIER_MIB` | 2000 (four chats 1400, one chat 1500) | card memory left beside K/V with two tiers (slot 0's cache and host-tiered extra slots' caches) |
 | `Q4E_KV_MIN_CACHE` | 65536 (20480) | the least positions of slot 0's cache on the cards; fewer extra slots if they would make it smaller (a host-tiered extra slot keeps at least 4 × `KV_MISS` positions, or its context if smaller) |
-| `Q4E_PARK_MIB` | 4000 | host memory a card for parked conversations (0: none; ~15 KB a token a card, shared by the forms of one conversation since [30 Dec](#shared-pieces-30-dec-2026)). Full: a parked conversation's older forms go first, then the oldest |
+| `Q4E_PARK_MIB` | 4000 | host memory a card for parked conversations (0: none; ~15 KB a token a card, shared by the forms of one conversation since [30 Dec](#shared-pieces-30-dec-2026)). Full: what is cheapest to read again for the room it gives back goes first ([since 31 Dec](#a-prompt-that-goes-back-31-dec-2026)) |
 | `Q4E_PARK_CHECK` | 0 | (30 Dec, a test) 1: every parked piece is summed when it is parked and when it comes back; differences are counted in the log |
 | `Q4E_PARK_THREADS` | 8, or half the machine's | (30 Dec) threads a card for the copies in RAM |
 | `Q4E_PAGEABLE_CCACHE=1` | off | the park pool (`--conversation-cache-mib` / `Q4E_PARK_MIB`, the conversation cache) is ordinary pageable host memory, committed as conversations are parked and swappable, instead of CUDA's page-locked allocation; CUDA copies through it take the pageable staging path. For a machine short of RAM. On our cards (29 Dec 2026) parking a 27k-token conversation (435 MB a card) takes 1.4 s where the pool's memory is used for the first time and 0.14-0.17 s after that; page-locked 0.12 s |
 | `Q4E_TABLES_RAM` | 1 | PLE's table (~11 GB) copied into the engine's own RAM at load; 0: read from the model file's mapping, a row at a time without read-ahead, all rows of a window or a chunk asked for at once (30 Dec: a Q8_0 table of 21.8 GB on a SATA SSD, 48 GB of RAM: new text 39-89 -> 169-293 tok/s, a first read of 38.8k tokens ~390 -> ~1,410) |
-| `Q4E_TABLES_PIN` | 0 (M40: 1) | 1: that copy is page-locked, so the kernel cannot swap it out when RAM runs short ([below](#parked-conversations)); the same bits |
+| `Q4E_TABLES_PIN` | 0 (M40, and `setup.sh` with 64 GB of RAM or less: 1) | 1: that copy is page-locked, so the kernel cannot swap it out when RAM runs short ([below](#parked-conversations)); the same bits |
 | `Q4E_PARK_MIN` | 256 | shorter conversations are not parked |
 | `Q4E_PARK_PROMPT_MAX` | no limit (32768 before 30 Dec) | prompts of up to this many positions are parked as read |
+| `Q4E_REPLY_HEAD` | 1 | (31 Dec) 0: a prompt's states are saved before its last token, as before, not before the opening of the reply ([below](#a-prompt-that-goes-back-31-dec-2026)) |
+| `Q4E_PARK_STEP` | 512 | (31 Dec) a conversation that has grown by this many tokens since it was last parked is parked at its end as well when the next prompt goes on from it, for one that goes back later; 0: not |
 | `Q4E_PARK_READ_CKPT` | 1 | (23 Dec) 0: a longer prompt slot 0 loses between its read and its first token is parked whole, as before, and read again whole ([below](#parked-conversations)) |
 | `Q4E_PICK_TOP` | 1 | (22 Dec) 0: a sampled or biased pick reads its whole row of logits on the host, as before, instead of the cards' candidates ([below](#sampled-replies-and-a-smaller-reader-22-dec-2026)); the same tokens |
+| `Q4E_VIT` | none (the model's `mmproj-F16.gguf`) | (31 Dec) the file of the picture encoder, which then runs on the cards ([below](#pictures)); needs `"engine": true` and `"prep"` in the config's `vision` part |
 | `Q4E_FIX_DRAFTS` | 1 | (22 Dec) 0: after a sampled token other than the row's greedy one the MTP layer's pair is not read again with it, as before; the same tokens |
 | `Q4E_DFLASH2` | none | a DFlash 2 drafter's Q8_0 GGUF beside the MTP layer (P100 build; [below](#sampled-replies-and-a-smaller-reader-22-dec-2026)): not recommended for this engine as it is |
 | `Q4E_BATCH_DRAFTS` | 1 | 0: one token a conversation a window, no drafts |
@@ -637,7 +644,7 @@ the P100's kernels and bits.
 | `Q4E_CKP_LOAD=0` | at load | the recurrent states' checkpoint (~33 MB a card) taken at the first prompt read's end, as before 13 Dec (issue #56: on a card the K/V and the slots had filled, that allocation failed) |
 | `Q4E_MEMLOG=1` | off | the cards' free memory after a prompt read and after its checkpoint, on stderr |
 | `CUDA_MODULE_LOADING` | `EAGER` | q4e sets `EAGER` unless the environment says otherwise: every kernel's code (~40 MB a card) is on the cards before the K/V cache takes what is left, not loaded during the first prompt read |
-| `Q4E_CKP_EVERY` | 65536 | positions between host checkpoints of a read |
+| `Q4E_CKP_EVERY` | 4096 (65536 without the pool; before 31 Dec always) | positions between the places of a chunked read that a later prompt can go back to; with the pool of parked conversations they lie farther apart the farther they are from the prompt's end ([below](#a-prompt-that-goes-back-31-dec-2026)). 0: none |
 | `Q4E_PF_CHUNK` | by free memory | the read's chunk (4096 / 3072 / 2048; 2048 with `--batch` above 1) |
 | `Q4E_PF_DP4A` | 0 (off) | 1: the sm_61 build's 32-token prompt products (Dense8, HcUp, MoeGU, MoeDown) on int8 activations (q8 per 32) and native DP4A, **lossy** against the f32 path; 2: only MoeGU/MoeDown, Dense8/HcUp stay f32. Read 8192 in 4096-chunks: 865 → 1185 tok/s (`=1`) or 951 (`=2`); `=1` gives KL median 2.7e-2 against the windows on four short prompts, `=2` 2.2e-2; 16 greedy tokens identical to f32 chunks on all 9 long/short test prompts (`=1`). Only the sm_61 build has it |
 | `Q4E_PF_XHALF` | 0 (off) | for cards on a narrow link (x4, x8, Gen2), with `Q4E_PF_HCSPLIT`: the read's exchanges in f16. 1: the partial sums (3/4 of the bytes over the link); 2: the mixed rows too (half of them), the faster one. **Not the same bits** ([below](#cards-on-a-narrow-link-the-reads-exchange-in-f16-30-dec-2026)) |
@@ -868,12 +875,16 @@ the 30k reads.
 | 12 texts of 3k-9k tokens (docs, Go, Python, Svelte): median / mean | 0.0025 / 0.0041 | 0.0024 / 0.0043 |
 | 40 codes hidden in a 113.6k document, found (greedy, no thinking) | 33 | 35 |
 
-Off, the logits of 24 texts are `main`'s to the bit. On two x16 links it has not been measured; there the read hardly waits, so expect little.
+Off, the logits of 24 texts are `main`'s to the bit. On two x16 links expect nothing: on two P40 without peer access
+(spamferkel, [#131](https://github.com/Megla123/Scream-P100/issues/131)) the cards wait for each other during 2 % of the read, and prompts of 35k and 184k tokens are read at 1,172 and 1,134-1,135 tok/s with it and without. Two P100 on x16, which read
+faster, have not been measured.
 
 ## Parked conversations
 
-> **Since 30 Dec 2026** the pool is made of pieces that the forms of one conversation share ([below](#shared-pieces-30-dec-2026)). What
-> this section says about gaps, compacting and the 32,768 positions describes the pool before it; the budget and its limits are the same.
+> **Since 30 Dec 2026** the pool is made of pieces that the forms of one conversation share ([below](#shared-pieces-30-dec-2026)), and
+> **since 31 Dec** a prompt can go back to many more places in a conversation, and a full pool gives up what is cheapest to read again
+> ([below](#a-prompt-that-goes-back-31-dec-2026)). What this section says about gaps, compacting, the 32,768 positions and the oldest that go
+> first describes the pool before that; the budget and its limits are the same.
 
 A conversation the engine is not reading now goes to host memory instead of being read again. Before a prompt read writes
 over a slot's conversation, the slot's state is copied to a pool of page-locked RAM — a card's worth
@@ -903,7 +914,12 @@ Three things the knobs do not say:
   prompt read at 1,445 tok/s, against 1,719 with 4096 and nothing swapped. Writing looked normal, and nothing was logged.
   With the writing kernels of 30 Dec a token is so short that the swap shows there too: on our server (99 GiB of RAM) the kernel had put about a gigabyte of the
   engine into swap while the weights were read, and fresh answers came at 232 tok/s, with the table page-locked at 249. To check, look at `VmSwap` in `/proc/<pid>/status` of the running `q4e`. If it is more than a few hundred MB, make the pool
-  smaller, or set `Q4E_TABLES_PIN=1` if the RAM holds both.
+  smaller, or set `Q4E_TABLES_PIN=1` if the RAM holds both. `setup.sh` sets it on machines with 64 GB of RAM or less
+  ([#131](https://github.com/Megla123/Scream-P100/issues/131): with 48 GB and a pool of 2 x 2000 MiB, 2.5 GB of q4e were in swap after the
+  start; pinned, the first long read ran at 1,477 instead of 1,066-1,071 tok/s, and a story was written at 228-231 instead of 162-181. With
+  the profile `setup.sh` writes, a pool of 2 x 4000 MiB: 5.9 GB of q4e in swap against 0.5, the first 20k-token read at 817 against 1,266).
+  A config from before keeps its settings: add `"Q4E_TABLES_PIN": "1"` to its `env`. (This is for the 10.7 GB table of the file that `setup.sh` downloads. A Q8_0 table takes 21.8 GB: with less than 64 GB of RAM leave that
+  one in its file, `Q4E_TABLES_RAM=0`, and the pin does nothing.)
 - **Oldest-first takes the largest first.** A 288k-token conversation, the oldest and the largest in a full pool (63
   entries, 10.5 GB a card), was the first to go — and the next turn read it from scratch, 183 s, although the host had
   tens of GB free (measured before 11 Dec; older forms of the conversation being parked now go before it, but past them
@@ -921,8 +937,10 @@ Through Strata's server it is `"strata_prefix": {"messages": 1}` (the first mess
   as an entry of its own. Every later question on it reads only its own tokens, whatever used the slot in between.
   On our cards (29 Dec 2026, 125 W) a question on a 27,144-token document takes 13.7 s the first time and 0.7 s after that, with another
   conversation of the same size read in between each time.
-- **One prefix is kept.** Its entry is not thrown out and not swapped; a `pin=` with another prefix moves the keep there. The
-  conversations that start from it go out by age like any other.
+- **Several prefixes are kept** (until 31 Dec only one): the last ones named, as many as fit into a quarter of the pool together. They are
+  not thrown out and not swapped. The conversations that start from them can be thrown out like any other.
+- **The server names one by itself** (31 Dec) with `"auto_pin": true` in the config: the system prompt with its tools, from 1,024 tokens on,
+  for every request without pictures that names none. Both configs that `setup.sh` writes have it.
 - **The pool has to hold it:** ~16 KB a token a card. In a pool with room for little more than the prefix, the other conversations are
   not parked (the log says so) and are read again.
 - **Requests without it** are parked and read as before.
@@ -942,7 +960,7 @@ server's log that was 420 prompts of up to 368k tokens read again whole: 9.7 hou
 - **Parks that never cost another conversation:** a prompt parked as read, and a dead branch (slot 0's conversation when the
   next prompt shares 90 % or more of it: a turn cut at the thinking budget and sent again with a wrap-up, a tool call written
   again) throw out only older forms of themselves. Before, the dead branch of one agent threw out the other agent's
-  conversation. `Q4E_PARK_PROMPT_EVICT=1`: as before.
+  conversation. (Since 31 Dec also what is cheap to read again or has not been used for long.)
 
 `bench/two_agents.py` (two agents, 8 turns each, one at a time, greedy), through Strata's server, 125 W, our four-chat config:
 
@@ -962,7 +980,8 @@ A parked conversation used to be one run of bytes, written whole each time. Now 
 - **Coming back**, the pieces go straight into the cards' cache, neighbours in one copy: 8k tokens in 14 ms (24 before), 24k in 38 (74),
   41k in 67 (143). The first park of 55k tokens takes 72 ms (156): the copies in RAM run beside those on the cards.
 - **A prompt of any length is parked as it was read** (`Q4E_PARK_PROMPT_MAX` has no limit any more), because it shares its pieces with the
-  conversation that grows from it. When the pool is full, older forms of a conversation still go first, then the oldest conversation.
+  conversation that grows from it. When the pool was full, older forms of a conversation still went first, then the oldest conversation
+  ([until 31 Dec](#a-prompt-that-goes-back-31-dec-2026)).
 - `Q4E_PARK_CHECK=1` sums every piece as it is parked and again as it comes back, and says so in the log: 44 checks in our tests, no byte
   different. `Q4E_PARK_THREADS` is the number of threads for the copies in RAM.
 
@@ -975,16 +994,112 @@ Three agents with conversations of 55k, 66k and 76k tokens that take turns, 15 s
 | of it writing | 4.40 | **2.77** |
 | of it changing the conversation, and the rest | 1.85 | **0.21** |
 
+### A prompt that goes back (31 Dec 2026)
+
+Most of Qwen4's layers are recurrent (GDN). The engine can go back to an earlier place in a conversation only if it saved the recurrent states
+there; the K/V rows are simply cut off. A read used to leave one such place, right before the prompt's last token, and one every 65,536 tokens.
+So a request that was the last one again but for a few tokens near its end was read again from the start:
+
+- a client that opens the reply itself (an empty message to go on from), or sends a reply back in another form than the model wrote it;
+- a chat app that puts the time, or notes it has looked up, into the last question only;
+- a new conversation with the instructions and tools of the one before.
+
+An assistant on our server changed its prompt 6 tokens before the end, so each of its steps read 41,000 tokens again, for 17 seconds.
+
+Now a prompt finds more places to go on from:
+
+- **Before the opening of the reply.** The states are saved in front of `<|im_start|>assistant` (within the prompt's last 16 tokens), not before
+  the last token, and the rest is read in one window. `Q4E_REPLY_HEAD=0`: as before.
+- **Points along a read.** A read in chunks saves the states every 4,096 tokens near the prompt's end and less often farther back: each time the
+  distance to the end doubles, so does the gap. A prompt that parts from this one close to its end reads up to ~5,000 tokens again, one that
+  parts *d* tokens before it up to about 3 *d*. A point shares its conversation's pieces in the pool and costs its states only, ~38 MB a card.
+  `Q4E_CKP_EVERY` sets the 4,096.
+- **A program's instructions.** With `"auto_pin": true` the server marks the system prompt and its tools as a
+  [shared prefix](#a-shared-prefix-kept-parked-pin-stein3s-54), so a new conversation reads only what follows them. The instructions of several
+  programs are kept side by side.
+
+**A full pool gives up something else.** It used to throw out older forms of the conversation it was just parking: the very places a prompt goes
+back to. Now that one goes which saves the least reading for the room it gives back, and what has not been used for long loses its worth. What is
+parked only in case a prompt goes back (points, prompts as read, dead branches) never throws out another agent's conversation that is in use and
+dear to read again. When the rows of a very long conversation do not fit, slot 0 keeps up to 12 points of its own, and two conversations that
+[change places](#swapped-not-thrown-out-17-dec-2026) make the room for it themselves.
+
+The wait before the reply begins, through Strata's server on our two P100 at 125 W (185 W during reads of more than 8,192 tokens, with the opt-in
+`Q4E_READ_POWER=185`), against the build of 30 Dec:
+
+| Request | before | **now** |
+|---|---:|---:|
+| A new conversation behind 22,500 tokens of instructions and tools | 9-10 s | **0.19 s** |
+| An assistant's next step at 41,000-43,000 tokens, the prompt's end changed | 17-18 s | **0.31-0.34 s** |
+| A new conversation behind 7,800 tokens of instructions | 3.9 s | **0.19 s** |
+| A chat app's next question, with the time in the last message only | ~4 s | **0.4-0.6 s** |
+| The next question about a document of 27,000 tokens | ~14 s | **1.4-1.8 s** |
+
+**Checked** with made-up conversations that have facts in them. Nine requests change the end, come back after another conversation, have an old
+message rewritten or their middle left out: nine right answers, and none knows a fact that its text no longer has; the same with both configs that
+`setup.sh` writes, and without direct copies between the cards (`Q4E_XCHG=host`). A prompt that went back to a point inside a picture still read the
+picture right. Without cards, the pool's own code runs with a stand-in for the model whose states are a hash
+of the tokens, so that a wrong return shows at once: random requests with 1,086 changes of places, no error. What has not come up on real cards yet
+is a change of places in a pool that is completely full (three conversations of 250,000-420,000 tokens).
+
+**Repaired on the way**, in q4e since 10 Dec: when a conversation left its extra slot for slot 0, a short new prompt that was read in the emptied
+slot went on from the old conversation's recurrent states. It took the four-chat config and a very long conversation being written in slot 0.
+
 ## Pictures
 
-The profile runs Strata's picture encoder (`strata-vision`, Unsloth's `mmproj-F16.gguf`, on the CPU) as for `strata-split-2`;
-`setup.sh --engine q4e` downloads the projector and builds the encoder unless `--no-pictures`. The engine takes `GENI` /
-`BGENI` (`--vision`): a picture's rows replace the input vectors of its image-pad tokens, PLE reads its cells as the image token,
-and attention and QSA's indexer rotate by the picture's three-part positions (time, height, width: Qwen's interleaved M-RoPE,
+Since 31 Dec 2026 the two P100 encode the pictures, inside the engine. Before, Strata's encoder (`strata-vision`, which runs llama.cpp's `mtmd`)
+did it on the CPU, and it still stands by for what the cards cannot take. The weights are the same, Unsloth's `mmproj-F16.gguf`; `setup.sh`
+downloads them unless `--no-pictures`.
+
+| Picture | Tokens | CPU, 12 threads | **Two P100, 125 W** | The answer begins after |
+|---|---:|---:|---:|---:|
+| 40 x 30 | 12 | 0.26 s | **0.08 s** | 0.2 s |
+| 640 x 480 | 300 | 5.1 s | **0.21 s** | 0.57 s |
+| 768 x 768 | 576 | 11.6 s | **0.39 s** | 1.2 s |
+| 1280 x 800, 1600 x 900, 1920 x 1080 | ~1,000 | 24.1-24.7 s | **0.84-0.90 s** | 1.5-1.7 s |
+
+The CPU column is our server's two Xeon Bronze 3106 (16 cores at 1.7 GHz). The first picture after a load takes 2.6 s.
+
+- **A picture does not wait for another chat's reply.** The engine takes it between two windows of a reply or two chunks of a read. Beside a
+  reply the answer to a 640 x 480 picture begins after 0.55-0.61 s, and the reply stands still for 0.36 s at most. Beside a long read the picture
+  is encoded at once as well, but its question is read after that prompt, as before.
+- **No VRAM of its own.** The weights (0.9 GB) wait in page-locked RAM and cross PCIe a block at a time. Everything else happens in the memory that
+  a prompt's chunk uses while it is read, 0.1-0.3 GB a card. The K/V cache stays as large as it was.
+- **Closer to the exact result.** Against a computation in double precision the encoder's rows are off by 3.7e-6 to 2.3e-5 (relative), those of
+  `strata-vision` on the CPU by 2.2e-3 to 2.0e-2: it multiplies in lower precision. One card or two, a P100 or a GTX 1660 SUPER, the bits are the
+  same (11 pictures).
+- **`q4e_vis`**, a small program that `build.sh` makes beside `q4e`, unpacks a picture and scales it to the encoder's size, byte for byte as
+  `mtmd` does (292 pictures). It has no weights and no card, so a broken file never reaches the engine.
+- **What the cards cannot take** `strata-vision` reads on the CPU, started for that one picture and ended after it: a picture that needs more
+  memory than a chunk lends, or an engine that started without the encoder.
+- **Other cards** stay with the CPU, and so does UD-Q5_K_XL: its chunks of 1,024 tokens lend too little for a screenshot. The encoder compiles for
+  sm_52 and sm_61 but has never run there. To try it, add the lines below to the config, and please tell us how it went. For the CPU,
+  `"threads"` in the config's `vision` part is worth a try: by itself `strata-vision` takes half of the machine's threads, on our 16 cores 8
+  and 7.7 s for a 640 x 480 picture; 12 take 5.1 s.
+
+**A config from before 31 Dec 2026** stays as it is, with the pictures on the CPU. Pull, build and run `setup.sh` again, which also teaches the
+server. Then either delete `profile.json` and `profile-one.json` and run it once more, or add this to them:
+
+```json
+"auto_pin": true,
+"vision": { "engine": true, "prep": "/path/to/Scream-P100/engine-q4e/build/q4e_vis" },
+"env": { "Q4E_VIT": "/data/qwen4-35b/models/mmproj-F16.gguf" }
+```
+
+(`"auto_pin"` beside `"family"`, the others inside the `vision` and `env` that are there; the projector's path is the one of `"mmproj"`.)
+
+**In the engine** (`--vision`, the requests `GENI` / `BGENI`) a picture's rows replace the input vectors of its image-pad tokens, PLE reads its cells
+as the image token, and attention and QSA's indexer rotate by the picture's three-part positions (time, height, width: Qwen's interleaved M-RoPE,
 sections 11 / 11 / 10). Each conversation slot keeps its pictures' positions, so a conversation with pictures may move between
 slots or be parked and come back. Text without pictures runs the same values as before (the same bits).
 
-Checked on 7 Dec 2026 (125 W, the 768k profile): the 12 picture requests of PR #26's test (a receipt, shapes, a chart with and
+Checked on 31 Dec 2026 with the encoder on the cards: numbers on 17 pictures of 1,400 x 90 to 4,000 x 3,000 pixels were all read right, two of the
+pictures in one question, five while a prompt of 36,800 tokens was being read, four beside a reply of 1,500 tokens. A text question had the same
+answer before and after them, to the character. The published build passed the same checks with both configs that `setup.sh` writes, the four-chat one
+also without direct copies between the cards (`Q4E_XCHG=host`); none of its 42 pictures went to the CPU. Without cards: `serve/test_pictures.py` (the engine's line `VIS`) and
+`serve/test_strata_pictures.py` (Strata's server, the CPU standing by, the shared prefix), both over `q4e-mock`.
+
+Checked on 7 Dec 2026 (125 W, the 768k profile, the encoder on the CPU): the 12 picture requests of PR #26's test (a receipt, shapes, a chart with and
 without reasoning, two pictures in one request, a follow-up question, a 1920 x 1080 screenshot, a tool call from it, a dense
 1600 x 900 card, a picture inside 170,000 characters of text) all answered right, as with `strata-split-2`; 6 of the 12 answers
 are the same to the character, the others part after a few tokens, as text does between the two engines. Picture requests
@@ -1129,6 +1244,12 @@ the four open prompts clean. 41,303 tokens in the two runs, 115.3 and 162.9 tok/
 docs/GUIDE.md's 41/41 and 15/15 — that is `strata-split-2` on P100 cards — but they are the same tasks and the same
 runner, and they are the first `bench/coding` numbers we have seen for q4e.
 
+**404 Engine's writing kernels without peer access** (spamferkel, 30 Dec 2026, [#131](https://github.com/Megla123/Scream-P100/issues/131)): `Q4E_ON=joint,kdense,khead,moetg,rt1` writes 5 % faster at every depth, 113.0 → 118.7 tok/s in a short
+conversation and 100.9 → 105.8 after 29,693 tokens, with the same bits. (`joint` needs cards that reach each other and stays off here.) `leap`, which the Titan Xp's line above has as well, cost 17 % on this pair. It brings
+one launch for the experts' three matrices (`leapmoe`), and that one took the offset off Q6_K's weights with an f16 addition for each of them, which GP102 does at 1/64 of the f32 rate. This profile keeps Q6_K
+(`Q4E_KEEP_Q6K=1`); the Titan Xp's makes Q5_K of it, which has no such addition. Since 31 Dec these builds add in f32, to the same bits. **Nobody has measured that on a card yet**, so leave `leap` out, or try it and tell
+us. `Q4E_OFF=leapmoe` now takes that one launch out of `leap`.
+
 Two things worth knowing before running one for a week:
 
 - `restart: unless-stopped` brings the server back when the engine dies inside the container (serving again in about a
@@ -1242,4 +1363,6 @@ after a load), 155 MB more a card, writing unchanged. Not the same bits: one 15k
 **[404 Engine](https://github.com/junkgpulab/404-engine)** by **Junk GPU Lab** (MIT): the writing kernels of 30 Dec 2026
 ([more](#the-writing-kernels-of-404-engine-30-dec-2026)). [Strata](https://github.com/Niko1221/Strata)'s server and engine protocol serve q4e; the split engine of
 [sFNX](https://github.com/johnfink8/sfnx) and Strata showed what two cards can do together on one layer. llama.cpp is the
-reference q4e is checked against.
+reference q4e is checked against, and the picture encoder follows its `mtmd`; `q4e_vis` unpacks pictures with Sean Barrett's
+[stb_image](https://github.com/nothings/stb). The shared prefixes (`pin=`) are stein3's
+([#54](https://github.com/Megla123/Scream-P100/pull/54)).

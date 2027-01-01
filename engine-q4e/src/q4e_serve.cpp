@@ -393,6 +393,8 @@ struct Input {
     std::condition_variable cv;
     std::deque<std::pair<std::string, long>> lines;
     bool eof = false;
+    std::deque<std::string> pics;     // VIS lines: taken at the engine's next boundary, past the requests
+    std::atomic<int> npics{0};
     long seq = 0, running = 0;
     long solo_seq = 0, slot_seq[MAX_SLOTS] = {};
     std::atomic<long> stop_upto{0}, solo_yield_upto{0}, bstop_upto[MAX_SLOTS], yield_upto[MAX_SLOTS];
@@ -425,6 +427,12 @@ struct Input {
                 continue;
             }
             const std::string cmd = line.substr(0, line.find(' '));
+            if (cmd == "VIS") {
+                std::lock_guard<std::mutex> lk(mu);
+                pics.push_back(line), ++npics;
+                cv.notify_one();
+                continue;
+            }
             const bool request = cmd == "GEN" || cmd == "GENI" || cmd == "BGEN" || cmd == "BGENI";
             std::lock_guard<std::mutex> lk(mu);
             long n = 0;
@@ -445,17 +453,27 @@ struct Input {
     // only if one is there
     bool next(std::string& line, long& n, bool wait = true, int wait_ms = -1) {
         std::unique_lock<std::mutex> lk(mu);
-        if (wait && wait_ms >= 0) cv.wait_for(lk, std::chrono::milliseconds(wait_ms), [&] { return !lines.empty() || eof; });
-        else if (wait) cv.wait(lk, [&] { return !lines.empty() || eof; });
+        const auto some = [&] { return !lines.empty() || !pics.empty() || eof; };   // (a picture ends the wait too: false then, and the loop takes it)
+        if (wait && wait_ms >= 0) cv.wait_for(lk, std::chrono::milliseconds(wait_ms), some);
+        else if (wait) cv.wait(lk, some);
         if (lines.empty()) return false;
         line = std::move(lines.front().first);
         n = lines.front().second;
         lines.pop_front();
         return true;
     }
+    // a picture's line, if one waits
+    bool picture(std::string& line) {
+        if (npics.load(std::memory_order_relaxed) == 0) return false;
+        std::lock_guard<std::mutex> lk(mu);
+        if (pics.empty()) return false;
+        line = std::move(pics.front());
+        pics.pop_front(), --npics;
+        return true;
+    }
     bool closed() {
         std::lock_guard<std::mutex> lk(mu);
-        return eof && lines.empty();
+        return eof && lines.empty() && pics.empty();
     }
     void begin(long n) {
         std::lock_guard<std::mutex> lk(mu);
@@ -1055,6 +1073,32 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
             if (go) slot_put(lanes[(size_t) i], nxt[(size_t) i]);
         }
     };
+    // VIS <id> <pixels> <rows> (31 Dec 2026): a picture's rows from the engine's own encoder, for a GENI to come. Not a request: it is taken at the next
+    // boundary whatever runs there (between two windows of a reply, two chunks of a read), so a picture waits for no long reply or read. Answers
+    // VIS <id> <rows> <nx> <ny> <ms>, or ERR VIS <id>: <why> and the engine is as it was
+    auto pictures = [&] {
+        std::string l;
+        while (inp->picture(l)) {
+            std::istringstream is(l);
+            std::string cmd, id, px, rows, more;
+            is >> cmd >> id >> px >> rows >> more;
+            try {
+                if (rows.empty() || !more.empty()) throw std::runtime_error("expected: VIS <id> <pixels> <rows>");
+                if (!e.pictures()) throw std::runtime_error("the engine was started without its picture encoder");
+                const auto t0 = Clock::now();
+                int nx = 0, ny = 0;
+                e.picture(px, rows, nx, ny);
+                const double ms = ms_since(t0);
+                char buf[128];
+                std::snprintf(buf, sizeof buf, " %d %d %d %.0f", nx * ny, nx, ny, ms);
+                o.say("VIS " + id + buf);
+                std::fprintf(stderr, "q4e serve: a picture of %d rows (%d x %d) in %.0f ms\n", nx * ny, nx, ny, ms);
+            } catch (const std::exception& ex) {
+                o.say("ERR VIS " + (id.empty() ? std::string("0") : id) + ": " + ex.what());
+                std::fprintf(stderr, "q4e serve: a picture refused: %s\n", ex.what());
+            }
+        }
+    };
     // live: between a prompt read's chunks (the slots whose conversation sits in an extra engine slot, batch_live)
     auto decode_step = [&](bool live = false) {
         std::vector<int> rows, toks;
@@ -1115,6 +1159,7 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
         try {
             e.set_images(r.with_rows(e.image_width()));   // the prompt's pictures for the slot the read takes
             first = e.batch_read(i, r.ids.data(), total, kept, [&](int done) {
+                pictures();
                 if (turn_ms > 0 && e.batch_interleave_ok() && ms_since(slice_t0) >= slice_ms) {
                     bool any = false;
                     for (int j = 0; j < nbatch; ++j) any = any || (j != i && bs[(size_t) j].decoding && !bs[(size_t) j].full && e.batch_live(j));
@@ -1200,6 +1245,7 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
     std::string line;
     long seq = 0;
     for (;;) {
+        pictures();
         // requests first; the decoding slots' window when none is waiting (held slots only: a look every 50 ms, a BSTOP wakes no one)
         const bool busy = any_decoding();
         bool held = false;
@@ -1285,6 +1331,7 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
                 }
             } quiet{e, r.couple.has_value()};
             const int first = e.prefill(r.ids.data() + kept, total - kept, [&](int done) {
+                pictures();
                 read = done;
                 if (done >= total - kept || ms_since(last_pp) >= PP_EVERY_MS) {
                     last_pp = Clock::now();
@@ -1308,7 +1355,10 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
             const Finish f = generate(e, first, r, drafts, [&](int t) {
                 o.say("T " + std::to_string(t));
                 return true;
-            }, [&] { return inp->stop_now.load(); }, st);
+            }, [&] {   // (asked before every window)
+                pictures();
+                return inp->stop_now.load();
+            }, st);
             std::snprintf(buf, sizeof buf, "DONE %d %d %.1f %.1f %s %ld %ld %d", st.generated, total, prompt_ms, st.decode_ms, finish_name(f),
                           st.drafts_accepted, st.drafts_offered, kept);
             o.say(buf);
