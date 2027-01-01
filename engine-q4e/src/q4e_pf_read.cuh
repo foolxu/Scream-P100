@@ -15,7 +15,9 @@
 #include <condition_variable>
 #include <functional>
 #include <mutex>
+#include <tuple>       // std::tie (Reader::init, 31 Dec): MSVC does not pull it in through <map>/<functional>
 #include <type_traits>
+#include <utility>     // std::pair (Bufs::alloc_card)
 #ifdef Q4E_PF_CUBLAS
 #ifndef Q4E_TITAN
 #error "Q4E_PF_CUBLAS is for the f32 prompt path only (Q4E_TITAN: sm_52, sm_61 Titan Xp, sm_35); build with CUBLAS=1 and one of those ARCH"

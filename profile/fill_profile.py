@@ -263,7 +263,7 @@ def main():
               "{{MODELS}}": str(Path(a.models).resolve()), "{{MTP}}": str(Path(a.mtp).resolve()),
               "{{TOKENIZER}}": str(Path(a.tokenizer).resolve()), "{{LOGS}}": str(Path(a.logs).resolve()),
               "{{VISION_EXE}}": str(Path(a.vision_exe).resolve()) if a.vision_exe else "", "{{ROUTE_PRIOR}}": a.route_prior,
-              "{{Q4E_VIS}}": str(Path(a.exe).resolve().parent / "q4e_vis")}   # beside q4e: engine-q4e/build.sh makes both
+              "{{Q4E_VIS}}": str(Path(a.exe).resolve().parent / ("q4e_vis.exe" if sys.platform == "win32" else "q4e_vis"))}   # beside q4e: engine-q4e/build.sh (build-win.bat on Windows) makes both
 
     def fill(x):
         if isinstance(x, str):

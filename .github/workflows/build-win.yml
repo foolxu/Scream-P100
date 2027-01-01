@@ -44,19 +44,23 @@ jobs:
           Q4E_SASSFIX: ${{ inputs.sassfix && '1' || '0' }}
         run: engine-q4e\build-win.bat
 
-      - name: Check the binary exists
+      - name: Check the binaries exist
         shell: pwsh
         run: |
-          if (-not (Test-Path "engine-q4e\build\q4e.exe")) {
-            Write-Error "q4e.exe was not produced"
-            exit 1
+          foreach ($f in @("engine-q4e\build\q4e.exe", "engine-q4e\build\q4e_vis.exe")) {
+            if (-not (Test-Path $f)) {
+              Write-Error "$f was not produced"
+              exit 1
+            }
+            Get-Item $f | Select-Object FullName, Length
           }
-          Get-Item "engine-q4e\build\q4e.exe" | Select-Object FullName, Length
 
-      - name: Upload q4e.exe
+      - name: Upload q4e.exe and q4e_vis.exe
         uses: actions/upload-artifact@v4
         with:
           name: q4e-windows-sm60
-          path: engine-q4e/build/q4e.exe
+          path: |
+            engine-q4e/build/q4e.exe
+            engine-q4e/build/q4e_vis.exe
           if-no-files-found: error
           retention-days: 90

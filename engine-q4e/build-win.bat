@@ -51,6 +51,14 @@ if errorlevel 1 exit /b 1
 nvcc %NVFLAGS% -c -o "%B%\q4e_head.obj" "%HERE%src\q4e_head.cu"
 if errorlevel 1 exit /b 1
 
+echo q4e build: compiling src\q4e_vit.cu (picture encoder, 31 Dec)
+nvcc %NVFLAGS% -c -o "%B%\q4e_vit.obj" "%HERE%src\q4e_vit.cu"
+if errorlevel 1 exit /b 1
+
+echo q4e build: compiling src\q4e_vis.cpp (picture decoder/prep, beside q4e.exe)
+cl /nologo /O2 /std:c++17 /EHsc /D_CRT_SECURE_NO_WARNINGS /I "%HERE%third_party" /Fo"%B%\q4e_vis.obj" /Fe"%B%\q4e_vis.exe" "%HERE%src\q4e_vis.cpp"
+if errorlevel 1 exit /b 1
+
 REM Windows sassfix driver is opt-in (Q4E_SASSFIX=1): +2.5 % reading. build-win-sassfix.py replays
 REM nvcc's dryrun steps as argv lists with no shell involved; default is the plain nvcc build.
 if not "%Q4E_SASSFIX%"=="1" goto plain_q4e
@@ -67,9 +75,9 @@ if errorlevel 1 exit /b 1
 :after_q4e
 
 echo q4e build: linking
-nvcc %NVFLAGS% -o "%B%\q4e.exe" "%B%\q4e.obj" "%B%\gguf_min.obj" "%B%\q4e_serve.obj" "%B%\q4e_d2.obj" "%B%\q4e_leap.obj" "%B%\q4e_long.obj" "%B%\q4e_head.obj"
+nvcc %NVFLAGS% -o "%B%\q4e.exe" "%B%\q4e.obj" "%B%\gguf_min.obj" "%B%\q4e_serve.obj" "%B%\q4e_d2.obj" "%B%\q4e_leap.obj" "%B%\q4e_long.obj" "%B%\q4e_head.obj" "%B%\q4e_vit.obj"
 if errorlevel 1 exit /b 1
 
-echo q4e build: done: %B%\q4e.exe
+echo q4e build: done: %B%\q4e.exe and %B%\q4e_vis.exe
 echo q4e build: next, see docs\WINDOWS.md for setup (model, tokenizer, profile) and run.
 endlocal
